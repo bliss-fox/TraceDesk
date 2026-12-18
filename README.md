@@ -129,3 +129,7 @@ G17’s passing run remains available. G18 covers cancellation while queued and 
 **产品评估 / Product evaluation**　对照现有脚本、任务文件与完整工作台，固定验收标准，比较整理耗时、交接往返次数和复现成功率。混入过期构建、缺项和正常对照，分别统计错误放行与误报。
 
 Compare scripts, file-based handoffs, and the full workbench under the same acceptance criteria. Measure preparation time, handoff rounds, and reproduction success. Include stale builds, missing checks, and valid controls to measure false approvals and false alarms separately.
+
+## 维护与交接 · Project handoff
+
+[项目愿景 / Vision](docs/PROJECT_VISION.md) · [技术取舍与经验 / Engineering memory](docs/PROJECT_MEMORY.md) · [当前交接 / Current handoff](docs/CURRENT_HANDOFF.md) · [换机核对 / Migration](docs/PROJECT_MEMORY.md#move) · [接手约定 / Agent guide](AGENTS.md)
