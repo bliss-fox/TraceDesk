@@ -1,35 +1,52 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="282" viewBox="0 0 940 282" role="img" aria-labelledby="title desc">
   <title id="title">TraceDesk · 构建与证据</title>
-  <desc id="desc">示例 G18 只在排队中取消有验证，运行中取消沿用旧构建会造成误判。</desc>
-  <style>
-    text { font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif; font-size:25px; font-weight:600; text-anchor:middle; fill:#254937 }
-    .hint { font-size:21px; font-weight:500; fill:#4b6b5b }
-    .paper { fill:#f7f6e9 } .line { stroke:#b7c8b8; stroke-width:2 }
-    .block { fill:#e6ebdb } .gold {fill:#f8d892} .blue {fill:#c7e6e6}
-    .emph {fill:#92500c} .leaf {fill:#256044} .ok {fill:#d7ebc9}
-    .mono {font-family:ui-monospace,Consolas,monospace; font-weight:700; font-size:27px}
-    @media(prefers-color-scheme:dark) {
-      text { fill:#e8f1e5 } .hint {fill:#b3cabc} .paper {fill:#142920}
-      .line {stroke:#486254} .block{fill:#243f33} .gold {fill:#664421}
-      .blue {fill:#1b5054} .emph {fill:#ffd185} .leaf {fill:#b8e7be} .ok {fill:#265239}
-    }
-  </style>
-  <rect class="paper" width="940" height="282" rx="22"/>
-  <text x="33" y="44" style="text-anchor:start">任务 G-18　·　取消比较试验</text>
-  <text class="hint" x="906" y="44" style="text-anchor:end">示例　/　候选构建 G18</text>
-  <path class="line" d="M31 66H909 M31 184H909"/>
-  <text class="hint" x="146" y="102">验收条款</text>
-  <text class="hint" x="383" y="102">记录来自</text>
-  <text class="hint" x="570" y="102">当时结果</text>
-  <text class="hint" x="788" y="102">今天的 G18</text>
-  <text x="146" y="154">排队中取消</text>
-  <text class="mono" x="383" y="154">G18</text>
-  <text class="leaf" x="570" y="154">通过</text>
-  <rect class="ok" x="672" y="121" width="232" height="50" rx="16"/>
-  <text class="leaf" x="788" y="154">已验证</text>
-  <text x="146" y="237">运行中取消</text>
-  <text class="mono emph" x="383" y="237">G17</text>
-  <text class="leaf" x="570" y="237">通过</text>
-  <rect class="gold" x="672" y="204" width="232" height="50" rx="16"/>
-  <text class="emph" x="788" y="237">缺本版记录</text>
+  <desc id="desc">示例任务 G-18。候选 G18 已验证排队中取消。运行中取消只有 G17 通过的记录，G18 仍缺本版记录。</desc>
+  <defs>
+    <linearGradient id="spectrum" x2="100%" y2="0%">
+      <stop stop-color="#73e5ff"/>
+      <stop offset=".52" stop-color="#768fe8"/>
+      <stop offset="1" stop-color="#ccadff"/>
+    </linearGradient>
+    <linearGradient id="header" x2="100%" y2="0%">
+      <stop stop-color="#102338"/>
+      <stop offset=".6" stop-color="#151a31"/>
+      <stop offset="1" stop-color="#251c39"/>
+    </linearGradient>
+    <style>
+      text { font: 600 25px system-ui, "Microsoft YaHei", sans-serif; fill:#edf2ff; text-anchor:middle }
+      .label { font-size:22px; font-weight:500; fill:#c2cfea }
+      .id { font: 600 28px ui-monospace, Consolas, monospace }
+      .cyan { fill:#83e3fa } .iris { fill:#cdbeff } .gold { fill:#ffd18f }
+      .rule { stroke:#33405d; fill:none }
+    </style>
+  </defs>
+  <rect width="940" height="282" fill="#0c1020"/>
+  <path fill="url(#header)" d="M0 0h940v64H0z"/>
+  <path d="M0 1.5h940" stroke="url(#spectrum)" stroke-width="3"/>
+  <text x="30" y="43" style="text-anchor:start">任务 <tspan class="cyan">G-18</tspan>　·　取消比较试验</text>
+  <text class="label" x="909" y="43" style="text-anchor:end">示例　/　候选构建 <tspan class="iris" font-weight="600">G18</tspan></text>
+  <path class="rule" d="M0 64.5h940M24 116.5h892M24 198.5h892M268.5 77v189m200-189v189m195-189v189"/>
+  <text class="label" x="146" y="99">验收条款</text>
+  <text class="label" x="369" y="99">记录来自</text>
+  <text class="label" x="566" y="99">当时结果</text>
+  <text class="label" x="794" y="99">今天的 G18</text>
+  <g transform="translate(0 157)">
+    <text x="146" y="9">排队中取消</text>
+    <text class="id iris" x="369" y="10">G18</text>
+    <text x="566" y="9">通过</text>
+    <path fill="#102a3c" d="M685-26h231v52H685z"/>
+    <path fill="#83e3fa" d="M685-26h3v52h-3z"/>
+    <path d="m715 0 8 8 16-17" stroke="#83e3fa" stroke-width="3" fill="none"/>
+    <text class="cyan" x="816" y="9">已验证</text>
+  </g>
+  <g transform="translate(0 239)">
+    <text x="146" y="9">运行中取消</text>
+    <text class="id gold" x="369" y="10">G17</text>
+    <text x="566" y="9">通过</text>
+    <path fill="#2b2324" d="M685-26h231v52H685z"/>
+    <path fill="#ffd18f" d="M685-26h3v52h-3z"/>
+    <path d="M727-13 740 0 727 13 714 0z" fill="none" stroke="#ffd18f" stroke-width="2"/>
+    <path d="M727-6v8m0 2v3" stroke="#ffd18f" stroke-width="2.8"/>
+    <text class="gold" x="816" y="9">缺本版记录</text>
+  </g>
 </svg>
