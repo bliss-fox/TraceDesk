@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="282" viewBox="0 0 940 282" role="img" aria-labelledby="title desc">
+  <title id="title">TraceDesk · 构建与证据</title>
+  <desc id="desc">示例 G18 只在排队中取消有验证，运行中取消沿用旧构建会造成误判。</desc>
+  <style>
+    text { font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif; font-size:25px; font-weight:600; text-anchor:middle; fill:#254937 }
+    .hint { font-size:21px; font-weight:500; fill:#4b6b5b }
+    .paper { fill:#f7f6e9 } .line { stroke:#b7c8b8; stroke-width:2 }
+    .block { fill:#e6ebdb } .gold {fill:#f8d892} .blue {fill:#c7e6e6}
+    .emph {fill:#92500c} .leaf {fill:#256044} .ok {fill:#d7ebc9}
+    .mono {font-family:ui-monospace,Consolas,monospace; font-weight:700; font-size:27px}
+    @media(prefers-color-scheme:dark) {
+      text { fill:#e8f1e5 } .hint {fill:#b3cabc} .paper {fill:#142920}
+      .line {stroke:#486254} .block{fill:#243f33} .gold {fill:#664421}
+      .blue {fill:#1b5054} .emph {fill:#ffd185} .leaf {fill:#b8e7be} .ok {fill:#265239}
+    }
+  </style>
+  <rect class="paper" width="940" height="282" rx="22"/>
+  <text x="33" y="44" style="text-anchor:start">任务 G-18　·　取消比较试验</text>
+  <text class="hint" x="906" y="44" style="text-anchor:end">示例　/　候选构建 G18</text>
+  <path class="line" d="M31 66H909 M31 184H909"/>
+  <text class="hint" x="146" y="102">验收条款</text>
+  <text class="hint" x="383" y="102">记录来自</text>
+  <text class="hint" x="570" y="102">当时结果</text>
+  <text class="hint" x="788" y="102">今天的 G18</text>
+  <text x="146" y="154">排队中取消</text>
+  <text class="mono" x="383" y="154">G18</text>
+  <text class="leaf" x="570" y="154">通过</text>
+  <rect class="ok" x="672" y="121" width="232" height="50" rx="16"/>
+  <text class="leaf" x="788" y="154">已验证</text>
+  <text x="146" y="237">运行中取消</text>
+  <text class="mono emph" x="383" y="237">G17</text>
+  <text class="leaf" x="570" y="237">通过</text>
+  <rect class="gold" x="672" y="204" width="232" height="50" rx="16"/>
+  <text class="emph" x="788" y="237">缺本版记录</text>
+</svg>
