@@ -1,0 +1,37 @@
+.split { display: grid; grid-template-columns: 355px 1fr; gap: 22px; align-items: start }
+.split > * { min-width: 0 }
+.log { padding: 20px 15px }
+.log h2 { margin: 0 9px 13px }
+#timeline a { display: flex; gap: 13px; align-items: center; padding: 9px; border: 1px solid transparent; border-radius: 8px; font-size: 14px }
+#timeline a:hover { background: #f3f7f5 }
+#timeline a[aria-current] { background: var(--wash); border-color: #82b39d; font-weight: 600 }
+#timeline b { font: 600 14px/32px Consolas,monospace; text-align: center; color: var(--accent); background: var(--tint); border-radius: 10px; min-width: 32px }
+#timeline small { font-size: 12px; display: block; color: var(--mute); font-weight: 400 }
+#detail h2 { font-size: 21px; margin: 5px 0 }
+#detail .line { flex-wrap: wrap }
+#detail .panel { margin-bottom: 16px }
+#detail .summary { background: var(--deep); color: white; padding: 25px }
+.summary .eyebrow { color: #9cecc1 }
+.summary p { color: #d3eae2; font-size: 14px }
+.cols { display:grid; grid-template-columns: 1fr 1fr; gap: 16px }
+.cols .panel p, .proof p { font-size: 14px; color: var(--mute) }
+.cols .panel strong { display: block; font-size: 17px; margin: 7px 0 }
+.proof .entry { margin-top: 15px; display: grid; grid-template-columns: 54px 1fr auto; align-items: center; font-size: 14px; border-top: 1px solid var(--line); padding-top: 13px }
+.proof code { font-size: 13px }
+.proof .muted { overflow-wrap: anywhere }
+@media(max-width:990px) {
+  .split { grid-template-columns: 290px 1fr; gap: 12px }
+  .cols { display:block }
+}
+@media(max-width:765px) {
+  .split { display: block }
+  .top { padding-block: 14px }
+  .log { padding: 10px; margin-bottom: 12px }
+  #timeline { display: grid; grid-template-columns: repeat(3,1fr); gap: 3px }
+  #timeline a { padding: 4px; font-size: 12px; align-items: flex-start; gap: 3px; flex-direction: column }
+  #timeline small { display: none }
+  #timeline b { font-size: 11px; line-height: 18px; min-width: 25px }
+  #detail .summary { padding: 17px }
+  #detail h2 { font-size: 19px }
+  .proof .entry { grid-template-columns: 36px 1fr auto; font-size: 12px }
+}

@@ -1,48 +1,74 @@
-# TraceDesk 当前交接｜手工协议可用，本地工作台处于设计阶段
+# TraceDesk 当前交接｜独立客户端与持续复核
 
-2026-12-18 · [接手约定](../AGENTS.md) · [愿景](PROJECT_VISION.md) · [系统设计](design.md) · [长期记忆](PROJECT_MEMORY.md) · [换机](PROJECT_MEMORY.md#move)
+2026-12-19 · 第 4 版 · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [愿景](PROJECT_VISION.md) · [产品形态](product-form.md) · [系统设计](design.md) · [调研与实施](client-study.md) · [复核契约 v0.2](review-contract.md) · [换机](PROJECT_MEMORY.md#move)
 
-**现在能做什么**　在已有的 Codex 窗口中按角色引用一份任务文件。用[空白模板](../templates/handoff.md)记录条款、候选产物、运行与决定。用[合成案例](../examples/cancel.md)演练一次补验，再用[两道 C++20 推演题](field-notes.md)检查异步取消与序列边界。
+## 决定与当前状态
 
-**仍待验证**　没有可安装的桌面端、证据索引、自动采集、项目适配器或可编译实验室。MCP 查询、自动发起 Codex 任务和独立执行复验均为设计选项。尚无真实团队节省时间、降低误判或个人掌握 C++20 的实测结论。
+负责人明确独立客户端方向，要求脱离 Agent 持续感知变化、理解工程语义并重审历史判断。保留提案审阅与独立追查两个时刻。第 3 版 Skill 首发方案已归档。建议 Windows 用户级托盘、Electron 主进程、TypeScript 工作进程与 SQLite 单写入者。技术选型待打包实测。原工具可继续负责开发和复验。
 
-## 如何核对这次交接
+**P0 可复跑。** [九步回放](../examples/client/index.html)留存一次合成实验。程序在临时目录真实读取、监听、对账和持久化，重开后保留争议，完成后清理临时副本。网页只播放结果。没有安装托盘程序或系统服务。真实工作树、专业适配器、权限系统、C++ 索引、实际放行和性能测试尚未实现。演练使用明确给定的事件定义与一条人工关系。没有读取私人项目、调用模型做判断或代签。
 
-[`b9be8e1`](https://github.com/bliss-fox/TraceDesk/commit/b9be8e1fa825404bd1277f5ee530c72fd61c8da8) 引入设计、交接模板、案例与推演题。[`7d3ba5e`](https://github.com/bliss-fox/TraceDesk/commit/7d3ba5ee140c450a9081aa95d88d4c19862d9a4a) 更新双语蓝图。核对时以下四份材料在两次提交间没有内容变化。用 Git 对象标识定位原件，可避免检出时文本换行设置不同造成的误判。
+## 依据与核对
+
+- **仓库身份。** 进入本轮时 `main`、`origin/main`、远端 `main` 均为 `9819587f68f3774cc50cfee156c790fe58953026`。此前未提交工作存在，旧交接 25 份对象全部匹配。本轮延续当前工作区，未修改外部仓库。
+- **公开材料。** Genesis 从先前核对的 `c198164` 变为 `89fff27`。产品与测试 `ae13384`，受测提交 `2cbd2aa`，项目记录 M2.6 独立通过、进入 M3，四项待现场核验。ReplayDelta `ca8d5f6` 仍有四组探针，统一引擎在设计中。[原件、范围和官方技术资料](client-study.md)均为公开资料复核，未运行其项目测试。第 3 版文档引用仅对应原版本。
+- **本地实验。** Codex 以 Node.js 24.20.0、SQLite 3.53.4 运行下方命令。原取消 9 项、时序 6 项、双入口 5 项、客户端 11 项。另一位 Agent 独立复跑 D1–D8 并用内存变体发现异输入违规、分次出现的争议和旧规则缺件问题。写入者修复并增加 D9–D11。未完成独立产品验收。
+- **回放检查。** Codex 使用 Ego 打开离线回放，查看桌面与 390 像素窄屏，切换 9 步，核验从第 06 步回看 r5 的链接。原[提案摘要](../examples/workbench/index.html)和[取消复核页](../examples/review/index.html)继续作为独立推演，不代表正式托盘界面。
+- **未验边界。** 停机无留痕的中间变化无法由端点恢复。实验关闭并重开监视器和数据库连接，未测断电、系统服务、实际撤权、任意工程解析和长期占用。没有真实团队净收益数据。
 
 ```powershell
-git log --oneline 7d3ba5e..HEAD
-git diff --stat 7d3ba5e HEAD -- templates examples docs/design.md docs/field-notes.md
-git ls-tree HEAD -- templates/handoff.md examples/cancel.md docs/design.md docs/field-notes.md
-git status -sb
+node examples/client/demo.mts
+node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
+git diff --check
+git status -sb --untracked-files=all
 ```
 
-| 公开材料 | 本次核对的 Git blob | 支持的判断 |
-| --- | --- | --- |
-| [角色交接模板](../templates/handoff.md) | `0332ec7a2e7d08b87bf85231708a23e9d209028c` | 记录目标、构建、输入、写入范围、各方观察与负责人决定。 |
-| [取消案例](../examples/cancel.md) | `991a6d54ed743a4b8aba2edef6a372fb4c33b398` | 手写示例，包含可以交给验收者的短指令。 |
-| [系统设计](design.md) | `65dd802ef1c7cf99363603d111f06911d997519c` | 界面、有效性规则、权限与集成取舍。 |
-| [C++20 推演题](field-notes.md) | `99d73f5ea11c5b93a1535deb2d45e368675e7477` | 练习判断过期写回与序列缺失，答案可展开。 |
+## 下一项操作与停点
 
-## 接手者可立即做的手工复核
+按[实施计划](client-study.md)先做 P1 的打包运行时验证。固定 Electron 版本，在离线安装产物中验证隔离进程、SQLite 事务与重开。选定合成工作区，销毁窗口后加入反证，重开从待复核页追到原件。另测强杀工作进程、撤权、换分支、清单回退和待保存决定遭遇新证据。未能区分当前未知与历史依据、读到越权材料或错误沿用时，停止扩大接入并修复。真实材料、写入、执行与外发分别按当轮授权。跨项目效益按[试验表](../templates/comparison.md)独立对照。
 
-复制模板到自己的工作区。先看案例中的条款 Q 和 R，写下判断，再展开原文答案。以下是**合成示例**的预期判断，所有版本、阈值和时间都只用于推演。本轮核对了材料和逻辑，没有运行 Genesis 或真实取消测试。
+## 本轮文件身份
 
-愿景与长期记忆中已经讨论过这道题。若评估独立判断能力，另给评审者一份没看过的变体，只提供冻结条款、候选身份和原始观察。先保存对方的判断，再出示参考答案。
+下表为当前工作区内容，不能从上述基线单独恢复。用 `git hash-object -- <相对路径>` 复核。文件变化时先核差异和原结论的适用范围。
 
-| 交给评审者的材料 | 本轮判断与下一步 |
+| 材料 | Git blob |
 | --- | --- |
-| G18 的排队取消 Q 有完整记录，运行中取消 R 只有 G17 的 37 ms 记录 | Q 有依据，G18 的 R 未验。补验 R，保留 G17 历史。 |
-| 假设补验在 42 ms 内确认停止，日志到此结束 | 可核对响应时间。仍缺队列处理结束及最终有效结果，尚不能判 R 通过。 |
-| 正常对照，已确认 B 运行，取消后 250 ms 内确认停止，排空队列后仍显示 A，记录与 G18 对应 | 这组条件支持示例 R。若要求 B 从未短暂显示，还需新增每次写回的检查。 |
-
-工程复验先交给评审者条款、输入、候选与复现方法。个人练习可以晚些再做。`std::stop_token` 用于协作停止，拒绝已入队的旧结果还要检查当前运行身份和写回资格。
-
-## 下一项建议与停点
-
-**先做一次无需聊天记录的交接。** 选择一项获准使用的脱敏任务，冻结条款，指定一个正式写入者。让另一名评审者仅凭交接文件定位到产物和原始断言，写出最小补验请求。在下一轮记录耗时、补问次数、独立复现情况与缺失材料。若没有合适的真实任务，继续用合成材料推演，明确标注来源。
-
-**停点**　评审者能识别旧产物、缺项和正常对照，负责人能沿决定回到原件。若仍需反复手找同一份记录，再评估只读索引原型。接入 Genesis 或 ReplayDelta 前先对齐授权范围、输入身份与比较规则，保留来源项目的验收权。
+| [双语蓝图](../README.md) | `b458e77841ce1ddb9a36d3d4fb8150e47c1690c4` |
+| [愿景](PROJECT_VISION.md) | `a8c977905f4542f24084455a9641c5472c5c97a8` |
+| [价值研究](value-study.md) | `ed6c710b58d942622d76d09b7ab9390d0eee2c32` |
+| [系统设计](design.md) | `adeb043ac047dd7416a5073d56acb13d66d3d9bc` |
+| [复核契约](review-contract.md) | `67129411cfc656b85066566de219ad30b68b794f` |
+| [长期记忆](PROJECT_MEMORY.md) | `50470448eb965ecac1b45c43a9aee31667a0c0e9` |
+| [任务模板](../templates/handoff.md) | `5c75b5950ebc0ef15811814c1f93cbdbe02b6ea5` |
+| [试验记录表](../templates/comparison.md) | `9509ee838e9c91bc65f973b5e887360bd324dcc6` |
+| [时序推演](../examples/timing.md) | `9375298d016df22479e8eb61023511a29d390042` |
+| [时序检查](../examples/timing.test.cjs) | `027600e139d3de89b3cc8999fa16b68788f235c0` |
+| [合入推演](../examples/integration.md) | `783b849d7300b978b810d2a1850674c1c8bb9660` |
+| [取消案例](../examples/cancel.md) | `ab7fe6db658430711483214dd9513f37dda1307e` |
+| [离线页面](../examples/review/index.html) | `dce40d570ff262cc42ad963cef1d6e3e19ed41a1` |
+| [取消示例判断](../examples/review/scenario.js) | `a85eaabb4066eba7517c78a29a2c911eb01c8b49` |
+| [页面逻辑](../examples/review/screen.js) | `a089db50d6fe30e4f2a1179ec98d099d3b8f70a4` |
+| [样式](../examples/review/review.css) | `fdc75538f9d53da018570bf161a59f33035983e4` |
+| [取消示例检查](../examples/review/scenario.test.cjs) | `b86d0541859d29dc41428be2ca5f2ae5fecb9ec9` |
+| [形态研究](product-form.md) | `86f0823ef2219762decded0062130bfca1f37fcb` |
+| [双入口样例](../examples/workbench/index.html) | `e8872f013df7c06853066d30273218be317331c1` |
+| [时序数据与检查逻辑](../examples/workbench/timing.js) | `34f7b9f39ae437bde401f1a13258124811ff8690` |
+| [摘要与影响路径](../examples/workbench/report.js) | `35343655e2b52beb6e6f2fa213773b1867fd7c82` |
+| [命令行预览](../examples/workbench/brief.cjs) | `a4987db2b91c7c7e6fe0f9b35a1595b6986d39eb` |
+| [交付与复核视图](../examples/workbench/desk.js) | `1899b94bb62f6c9a8662e61ce7bdcb3eb074dd29` |
+| [双入口样式](../examples/workbench/desk.css) | `a74acead98d08fd3253c9cad783c46060ec6d8ae` |
+| [双入口检查](../examples/workbench/report.test.cjs) | `04406513fb17a37dd021d698f3e3e4ca74df8e35` |
+| [独立客户端调研与实施](client-study.md) | `f7a57c59256108f1ac1b9240a1ba7aa6757d960a` |
+| [第 3 版入口存档](entry-study.md) | `0655ceeaeb9a161d59a3d952e624baab70476366` |
+| [无代理演练](../examples/client/demo.mts) | `8589f6a4c99efa67871363c5a7effdb4429fcaf4` |
+| [隔离样例](../examples/client/fixture.mts) | `e2ef108b90a66d670e4d166ffbd498c92cec9fde` |
+| [监听、对账与存储](../examples/client/monitor.mts) | `67b072b65913b0f2ba528f11437571bc010add40` |
+| [单侧时序及争议判断](../examples/client/domain.mts) | `a0532dfc56ca234f128d0c7951798d3d6bc2d92f` |
+| [客户端实验](../examples/client/client.test.mts) | `ea0d67c370ece0a6a2460378b6658d62c3db0cd5` |
+| [九步回放](../examples/client/index.html) | `8b1767fadafb2a6c604020c81c2c2237629c55a2` |
+| [一次实验记录](../examples/client/sample.js) | `ecf84301e1b83cf9483ed1b5e82560f91cfed35e` |
+| [回放逻辑](../examples/client/screen.js) | `5360f7490ca80f404e2f47c521713bfbcb69ed72` |
+| [回放样式](../examples/client/client.css) | `86a978e763a6a3f031c6cfa2047e6fe5d0b60222` |
 
 <a id="update"></a>
 

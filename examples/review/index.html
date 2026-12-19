@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>TraceDesk · G-18 合成复核</title>
+  <link rel="stylesheet" href="review.css">
+  <script defer src="scenario.js"></script>
+  <script defer src="screen.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <svg aria-hidden="true" width="34" height="30" viewBox="0 0 34 30" fill="none">
+        <path d="M3 6h28M1 15h21M0 24h11" stroke="#8ae8c0" stroke-width="4"/>
+        <path d="M27 4 18 26h5l9-22Z" fill="#ffca4e"/>
+      </svg>
+      <strong>TraceDesk</strong><span class="section">任务复核</span>
+      <span class="sample">离线原型　/　合成示例</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">G-18　/　第 2 轮</p>
+        <h1>取消比较试验</h1>
+      </div>
+      <div class="context"><span>候选 <b>G18</b></span><span>规则 <b>cancel-v1</b></span><span>受控队列与时钟</span></div>
+    </div>
+    <nav aria-label="选择一组示例材料"><span>切换材料</span><div id="choices"></div></nav>
+    <noscript>请启用本地 JavaScript 查看合成示例。</noscript>
+    <section id="summary" aria-live="polite"></section>
+    <div class="board">
+      <aside>
+        <section>
+          <h2>验收条款</h2>
+          <div id="rules"></div>
+        </section>
+        <section>
+          <h2>运行记录 <small id="count"></small></h2>
+          <div id="runs"></div>
+        </section>
+      </aside>
+      <div class="detail">
+        <section aria-label="所选运行的依据">
+          <div id="evidence"></div>
+        </section>
+        <section class="handoff">
+          <div class="bar">
+            <h2 id="action"></h2>
+            <button id="download" type="button">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/>
+              </svg>
+              导出 Markdown
+            </button>
+          </div>
+          <p id="request"></p>
+        </section>
+      </div>
+    </div>
+    <footer>各组材料独立推演同一轮任务。所有观察均为合成示例，未读取项目文件。刷新即可重置。</footer>
+  </main>
+</body>
+</html>

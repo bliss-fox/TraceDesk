@@ -45,4 +45,13 @@
 
 </details>
 
-继续看 [C++20 推演题](../docs/field-notes.md)，把旧构建换成过期的计算编号。也可以对照 [ReplayDelta 的原始实验](https://github.com/bliss-fox/ReplayDelta/blob/main/experiments/cross-check/result.txt)，研究一次运行为什么会在中途出现不同、最后却回到相同状态。
+## 在离线原型里对照
+
+本地打开[复核页](review/index.html)。六组材料分别从同一份初始交接出发，切换场景会替换新增材料。示例使用 `cancel-v1` 指代上面的 Q 和 R。运行编号、日志片段及后续观察均为补充推演。
+
+- 「初始交接」中的 Q-18 和 R-37 对应题面。选择一条运行查看依据，再导出给验收窗口的示例请求。
+- 「必测跳过」有明确的跳过记录，原题只说汇总未列 R。两者都不能算本轮通过。
+- 「日志截断」中的 R-42 只有起始、请求和停止确认。「补齐记录」中的 R-250 是另一次完整运行，刚好满足 250 ms 的上限。Q 与 R 分批，未约定合并，整轮仍缺同批记录。
+- 「先败后过」保留 R-251 的超时。「重复导入」展示 R-250 的副本，运行次数不变。
+
+继续看 [C++20 推演题](../docs/field-notes.md)，把旧构建换成过期的计算编号。也可以对照 [ReplayDelta 的原始实验](https://github.com/bliss-fox/ReplayDelta/blob/9a917c889697dcc7edbb81d397f71c61f26fb058/experiments/cross-check/result.txt)，研究一次运行为什么会在中途出现不同、最后却回到相同状态。

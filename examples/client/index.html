@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TraceDesk · 独立客户端推演</title>
+  <link rel="stylesheet" href="../workbench/desk.css">
+  <link rel="stylesheet" href="client.css">
+  <script defer src="sample.js"></script>
+  <script defer src="screen.js"></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><svg width="32" height="30" viewBox="0 0 34 30" fill="none" aria-hidden="true">
+    <path d="M3 6h28M1 15h21M0 24h11" stroke="#8ae8c0" stroke-width="4"/>
+    <path d="M27 4 18 26h5l9-22Z" fill="#ffca4e"/></svg>TraceDesk</div>
+  <span class="sample">合成实验回放 · 离线</span>
+</div></header>
+<main class="wrap">
+  <div class="pageHeading">
+    <div><div class="eyebrow">GENESIS　×　REPLAYDELTA　 /　 DELAY-V1</div><h1>旧结论还能沿用吗？</h1></div>
+    <div class="muted">9 次核对　 /　8 份复核快照　 /　0 次模型调用</div>
+  </div>
+  <div class="split">
+    <section class="panel log"><h2>工程变化</h2><div id="timeline"></div></section>
+    <div id="detail" aria-live="polite"></div>
+  </div>
+</main>
+<footer class="wrap">回放一次本机合成实验。切换仅查看当时状态，页面不会访问项目目录或监控电脑。 · <a class="link" href="../workbench/index.html">查看匹配键推演 ↗</a></footer>
+</body>
+</html>
