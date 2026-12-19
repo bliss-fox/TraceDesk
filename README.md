@@ -1,12 +1,33 @@
 # TraceDesk
 
-**独立工程复核客户端 · A local desktop client for engineering review**
+**当 AI 能够替我完成越来越多的工作时，我怎样才能确保自己也在变得越来越强大？**<br>
+*As AI takes on more of my work, how can I tell whether I’m growing as an engineer?*
 
-关掉所有 AI 窗口，昨天支持交付的依据今天还成立吗？TraceDesk 计划在本地跟踪项目变化，把变化连回设计理由、可推翻它的反例和实际运行记录，让工程师判断该沿用、重算、补采还是重验。
+我想做一款本地优先的个人工程工作台。几个月后，换掉模型，关掉对话，我依然能解释当初为什么这样设计，找到足以推翻它的反例，亲手改出下一版。另一个没读过对话的人，也能从这里接着做。
 
-Which engineering decisions still hold after a change? TraceDesk is designed to track approved project sources locally, explain how a change affects a claim, and preserve the evidence for and against it. No agent session is required.
+I’m designing a local-first engineering workbench. Months later, with a different model and the chat closed, I want to explain why I chose a design, find a case that could prove me wrong and build the next version. Someone who never saw the conversation should be able to pick up where I left off.
+
+> **最终，我希望自己能够创造出那些让别人也成为创造者的工具。**<br>
+> **Ultimately, I want to make tools that help other people become creators too.**<br>
+> [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
+
+**先做独立工程复核客户端。** 第一件事是找回一条消失的反证。当前 P0 可在合成目录里复跑，下一个验证目标 P1 是离线桌面包。个人练习与知识迁移属于长期探索。
+
+**First, an independent desktop client for engineering review.** The P0 prototype tracks a missing counterexample in a synthetic workspace. P1 will test a packaged desktop app offline. Personal practice and learning across domains are longer-term goals.
 
 **[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
+
+## 三种记忆 · What should survive a project?
+
+| 长期设计 / Long-term design | 下次我能做什么？ | What can I do next time? |
+| --- | --- | --- |
+| 工程记忆 · Decisions | 找到当初放弃某条路的理由，判断今天是否值得再试。 | Recover a constraint that ruled out a design and ask whether it still applies. |
+| 实验记忆 · Experiments | 重做一次能推翻我猜想的对照，把失败记录也交给接手人。 | Repeat a test that could overturn my hypothesis and let the next engineer inspect the failed runs. |
+| 个人认知记忆 · Personal learning | 私下换一道题，看看离开提示后还能否独立判断。 | Try an unfamiliar problem in private and see what I can work out without hints. |
+
+交接只带走获准分享的理由与证据。私人练习由本人选择、保留或删除，关闭后仍能完整复核项目。详见[产品蓝图](docs/product-form.md#memories)。
+
+The [design](docs/product-form.md#memories) keeps personal practice optional and private. Project review must work in full with it turned off.
 
 ## 先看一条消失的反证 · Start with a missing counterexample
 
@@ -32,11 +53,15 @@ node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
 ```
 
-**第 4 版进度**　已实现固定输入的无界面研究原型和离线回放。Windows 托盘客户端、真实项目采集、C++ 分析、权限管理和签署流程在设计中。未安装后台服务。
+**P0 实现范围**　已实现固定输入的无界面研究原型和离线回放。Windows 托盘客户端、真实项目采集、C++ 分析、权限管理和签署流程在设计中。未安装后台服务。
 
 **Status**　A headless research prototype and offline replay are available. The Windows tray app, real project adapters, C++ analysis, permission management and decision workflow are planned.
 
-## 一条判断的生命周期 · Lifecycle of a claim
+## 目标架构 · How a decision is reviewed
+
+拟由 Windows 托盘管理工作区授权，独立工作进程核对材料，SQLite 保存复核历史。人可把最小补验请求带回原来的 Codex 窗口。关闭所有 Agent 后，客户端仍应能发现新反证。
+
+In the proposed Windows tray app, users choose which sources to share. A worker reconciles changes and SQLite retains review history. Engineers can take a focused request back to Codex. The client should still notice new counterevidence when every agent is offline.
 
 ```mermaid
 flowchart LR
@@ -56,6 +81,10 @@ flowchart LR
 | **TraceDesk** | 跟踪变化、解释依赖、保存争议、重审历史结论。 | Tracks changes, evidence, review history and unresolved dissent. |
 | 人、CI、T3、Codex、Antigravity | 按需提出方案、执行任务和独立复验。 | Optional producers and consumers of review material. |
 
+**未来协作示例。** AI 移动了支点，又减轻了负载。方案通过了测试，凭什么说是移动支点起了作用？[怎样重做这次对照](docs/product-form.md#controlled-comparison)
+
+**A future workflow.** An AI moves the pivot and reduces the load. The design passes. What evidence would let us credit the pivot? [Design a controlled comparison](docs/product-form.md#controlled-comparison).
+
 ## 案例与规范 · Cases and contracts
 
 - [联合时序推演 / Timing](examples/timing.md) · [方案摘要与反例 / Proposal review](examples/workbench/index.html) · [跨工作树合入 / Worktrees](examples/integration.md)
@@ -65,9 +94,10 @@ flowchart LR
 
 <a id="lab"></a>
 
-### C++20 实验室 · C++20 lab
+## 换一道题 · Testing what I learned
 
-[纸上推演题](docs/field-notes.md)使用隔离的合成材料。个人练习记录不参与工程放行。<br>
-The [reasoning exercises](docs/field-notes.md) use synthetic examples. Personal learning stays separate from engineering decisions.
+C++20 里，一次计算已经取消，它投递的消息却仍在队列里。换成[已提交但丢了回执的请求](docs/product-form.md#transfer)，旧结果应该丢弃，还是保留给重试者？我想看看自己能否说清楚，什么时候该核对计算代次，什么时候该查请求身份。现在可以做[两道纸上推演](docs/field-notes.md)。可编译实验室仍在设计中。
+
+A cancelled C++20 task can leave a result in a queue. Now consider [a request that committed but lost its reply](docs/product-form.md#transfer). Should we discard the old result or keep it for a retry? When should I check the run number and when should I check the request ID? Try [two reasoning exercises](docs/field-notes.md) today. An executable lab is still a design goal.
 
 [愿景 / Vision](docs/PROJECT_VISION.md) · [长期记忆 / Memory](docs/PROJECT_MEMORY.md) · [换机 / Migration](docs/PROJECT_MEMORY.md#move) · [接手约定 / Agent guide](AGENTS.md)

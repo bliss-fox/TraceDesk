@@ -2,6 +2,12 @@
 
 2026-12-19 · 第 4 版 · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [愿景](PROJECT_VISION.md) · [产品形态](product-form.md) · [系统设计](design.md) · [调研与实施](client-study.md) · [复核契约 v0.2](review-contract.md) · [换机](PROJECT_MEMORY.md#move)
 
+## 本次交接 · 愿景与定位
+
+2026-12-19 · 本轮开始时 `main`、`origin/main`、远端 `main` 一致，基线为 [`ee1b0b0`](https://github.com/bliss-fox/TraceDesk/commit/ee1b0b055b483b4d44412fc419bfcc64a69a3b60)。本轮仅更新双语 README、[愿景](PROJECT_VISION.md#shared-vision)、[产品蓝图](product-form.md#memories)、[长期设计边界](design.md#memory-boundaries)、[长期记忆](PROJECT_MEMORY.md#creative-freedom)和交接。复核契约仍为 v0.2，模板、实验和程序均未变更。文档检查不构成产品验收。
+
+长期定位为本地优先的个人工程工作台。继续以独立复核客户端为产品主体。工程记忆留住判断，实验记忆留住反证，个人认知记忆供本人自愿检验迁移。重新发现旧方案、跨项目受控对照和个人练习属于设计推演。下一项验证仍是 P1，本轮未启动开发。
+
 ## 决定与当前状态
 
 负责人明确独立客户端方向，要求脱离 Agent 持续感知变化、理解工程语义并重审历史判断。保留提案审阅与独立追查两个时刻。第 3 版 Skill 首发方案已归档。建议 Windows 用户级托盘、Electron 主进程、TypeScript 工作进程与 SQLite 单写入者。技术选型待打包实测。原工具可继续负责开发和复验。
@@ -10,7 +16,9 @@
 
 ## 依据与核对
 
-- **仓库身份。** 进入本轮时 `main`、`origin/main`、远端 `main` 均为 `9819587f68f3774cc50cfee156c790fe58953026`。此前未提交工作存在，旧交接 25 份对象全部匹配。本轮延续当前工作区，未修改外部仓库。
+以下为第 4 版 P0 记录，代码与原型可从上述基线取回。实验与回放检查均为当时记录。
+
+- **仓库身份。** 进入 P0 实验时 `main`、`origin/main`、远端 `main` 均为 `9819587f68f3774cc50cfee156c790fe58953026`。当时工作区已有未提交改动，旧交接 25 份对象全部匹配。P0 实验及当时的材料随后提交于 `ee1b0b0`。
 - **公开材料。** Genesis 从先前核对的 `c198164` 变为 `89fff27`。产品与测试 `ae13384`，受测提交 `2cbd2aa`，项目记录 M2.6 独立通过、进入 M3，四项待现场核验。ReplayDelta `ca8d5f6` 仍有四组探针，统一引擎在设计中。[原件、范围和官方技术资料](client-study.md)均为公开资料复核，未运行其项目测试。第 3 版文档引用仅对应原版本。
 - **本地实验。** Codex 以 Node.js 24.20.0、SQLite 3.53.4 运行下方命令。原取消 9 项、时序 6 项、双入口 5 项、客户端 11 项。另一位 Agent 独立复跑 D1–D8 并用内存变体发现异输入违规、分次出现的争议和旧规则缺件问题。写入者修复并增加 D9–D11。未完成独立产品验收。
 - **回放检查。** Codex 使用 Ego 打开离线回放，查看桌面与 390 像素窄屏，切换 9 步，核验从第 06 步回看 r5 的链接。原[提案摘要](../examples/workbench/index.html)和[取消复核页](../examples/review/index.html)继续作为独立推演，不代表正式托盘界面。
@@ -27,9 +35,14 @@ git status -sb --untracked-files=all
 
 按[实施计划](client-study.md)先做 P1 的打包运行时验证。固定 Electron 版本，在离线安装产物中验证隔离进程、SQLite 事务与重开。选定合成工作区，销毁窗口后加入反证，重开从待复核页追到原件。另测强杀工作进程、撤权、换分支、清单回退和待保存决定遭遇新证据。未能区分当前未知与历史依据、读到越权材料或错误沿用时，停止扩大接入并修复。真实材料、写入、执行与外发分别按当轮授权。跨项目效益按[试验表](../templates/comparison.md)独立对照。
 
-## 本轮文件身份
+<a id="本轮文件身份"></a>
 
-下表为当前工作区内容，不能从上述基线单独恢复。用 `git hash-object -- <相对路径>` 复核。文件变化时先核差异和原结论的适用范围。
+## P0 文件身份 · 历史快照
+
+下表保留 `ee1b0b0` 的 36 份材料身份。链接指向当前路径，右栏固定对应 P0 时的 Git 对象，后续更新的文档不应再与旧值相符。用 `git rev-parse ee1b0b0:docs/PROJECT_VISION.md` 核对当时的愿景，用 `git show ee1b0b0:docs/PROJECT_VISION.md` 查看原文。核对其他条目时替换成仓库根目录下的对应路径。
+
+<details>
+<summary>展开第 4 版 P0 的材料清单</summary>
 
 | 材料 | Git blob |
 | --- | --- |
@@ -69,6 +82,8 @@ git status -sb --untracked-files=all
 | [一次实验记录](../examples/client/sample.js) | `ecf84301e1b83cf9483ed1b5e82560f91cfed35e` |
 | [回放逻辑](../examples/client/screen.js) | `5360f7490ca80f404e2f47c521713bfbcb69ed72` |
 | [回放样式](../examples/client/client.css) | `86a978e763a6a3f031c6cfa2047e6fe5d0b60222` |
+
+</details>
 
 <a id="update"></a>
 
