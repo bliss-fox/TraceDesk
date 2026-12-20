@@ -114,6 +114,16 @@ Genesis 的公开交接由 `c198164` 更新到 `89fff27`，受测提交、产品
 
 **候选 #3 rev 1 退回修复与 P1 阶段接受归档（2026-12-20）。** 新独立复验者在候选 #3 rev 1（`ccab24f`）发现高危边界：对同一目录撤权旧工作区 `ws-1` 后重新授权新工作区 `ws-2`，若连续两次热恢复旧备份，`ws-1.revokedAt` 会被恢复时的 `ws.updatedAt` 覆盖推进，导致合法重授权的 `ws-2` 在第二次恢复时被误判为旧撤权并清除决定；同时发现单备份恢复下 `commitDecision` 先报 `backup_required` 而非 `reauth_required`。候选 #3 rev 2（`8eb7e6b`）锁定撤权台账 `revokedAt` 不可变并前置 `reauth_required` 校验，经独立复验给出 `ACCEPT` 结论。负责人于 2026-12-20 接受 P1 候选 #3 rev 2 并归档，验收范围明确限定为 Windows 本地单用户、合成工程环境；同时显式保留已知限制（候选 #3 未重跑 30 分钟长测，候选 #2 性能数据不归入候选 #3；未做人工原生交互点按、系统休眠唤醒、物理断电、超长 `--data-dir` 路径及同时删台账并毁库的灾难恢复验证），本地保留正式打包产物且暂不发布二进制 Release。P2 将先做独立产品规划与真实工程需求分析，暂不启动功能开发。
 
+### P2.1-A 只读识别项目进度与下一步确立了哪些边界
+
+2026-12-20 · 第 4 版 P2.1-A（候选 #1 `e78d4b1` 退回 → 候选 #2 `f746bc5` 独立复验 `ACCEPT`，待负责人裁决） · 隔离公开只读副本（Genesis `2cbd2aa` / `89fff27` / `0ed6954`、ReplayDelta `27c730e` / `d50fee6`、TraceDesk `f340507` / `35ba83a`）与合成对抗测试（[project-adapters.test.mjs](../client/test/project-adapters.test.mjs)、[packaged-p2.test.mjs](../client/test/packaged-p2.test.mjs)）。在保留全部 P0/P1 流程与历史数据库迁移兼容（schema v1 → v2）的前提下，新增只读项目识别路径，并从实测与独立对抗复验沉淀五条长期约束：
+
+1. **隔离 Git 配置与 Windows `core.autocrlf` 误脏**：禁用系统/全局 Git 配置以阻断外部 hook/filter 时，Windows 默认 `core.autocrlf=true` 也会被屏蔽，导致无 `.gitattributes` 的干净检出被误报为 `dirty`。须仅在仓库未显式配置 `autocrlf` 时读取宿主单一枚举值（`true`/`false`/`input`）并以 `-c core.autocrlf=<val>` 透传，同时继续保持 `GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=NUL` 与仓库 `filter.*`/`[include]` 拦截。
+2. **双向跨来源冲突与当前通过阶段核对**：仅检查“交接超前于放行表”会漏检“放行表已记通过/M3 而交接仍记待独立验收或已退回”的反向矛盾（候选 #1 `SS-1`）；且当后续阶段为“未启动”时，必须同时核对当前“通过”阶段自身的独立放行摘要（`H-2`）。文档内链接仅作数据，不得自动扩大读取清单；遇到越界或非约定链接（如 `../../secret.md`）必须阻断自动晋级，未获准读取签署文件时不得硬编码宣称“已完成声明一致性核对”（`M-1`）。
+3. **版本化依据防串版**：为获准保留历史的项目保存按 `(workspace_id, snapshot_id, relative_path)` 隔离的正文快照，打开旧快照依据时实时比对当前磁盘 SHA-256 并在文件已变时显式警示；关闭正文保留且现文件已变时，拒绝以现文件冒充历史原件，且关闭 `allowRetainHistory` 时立即清除旧正文并执行 `VACUUM`（`L-2`）。
+4. **撤权后原始 SQLite 字节零残留**：完全撤权与脱敏保留均须擦除 `workspaces.label`（防目录基名泄漏）、`project_scope_json`（防 `directoryHint` 泄漏）、`project_snapshot_blobs`、`versionContext.identities[*].citation.excerpt`、原始正文与个人备注，并执行 `VACUUM`（`H-1`）；恢复备份后的 `reauth_required` 态同样拦截个人确认的写入与撤销（`L-1`）。
+5. **非锁根监听与隔离打包**：普通无 Git 仓库的根目录文件改用无句柄锁定的 `fs.watchFile`（`L-3`），避免 Windows 锁死根目录；P2.1-A 打包输出独立隔离到 `client/out/p2.1-a-release/` 与 `client/out/p2.1-a-test-build/`，不覆盖已归档的 P1 产物。
+
 <a id="move"></a>
 
 ## 换电脑、换目录或移交评审时怎样核对
