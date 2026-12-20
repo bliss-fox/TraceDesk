@@ -184,6 +184,7 @@
     };
     latestReview: ReviewSnapshot | null;
     latestProjectSnapshot: Record<string, unknown> | null;
+    latestWorktreeSnapshot?: Record<string, unknown> | null;
     latestCheck: CollectionCheck | null;
     reviewCount: number;
     projectSnapshotCount: number;
@@ -269,16 +270,43 @@
     restoreBackup(backupFileName: string): Promise<{ ok: boolean; reason?: string; manifest?: BackupManifest }>;
     restoreBackupFromDialog(): Promise<{ canceled: boolean; ok?: boolean; reason?: string }>;
     restartWorker(): Promise<AppStatePayload>;
+    previewWorktreeRegistry(workspaceId: string): Promise<Record<string, unknown>>;
+    getWorktreeConfig(workspaceId: string): Promise<Record<string, unknown>>;
+    saveWorktreeConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    authorizeRegistryWorktree(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    pickSiblingWorktree(payload: Record<string, unknown>): Promise<{ canceled: boolean; warning?: string | null }>;
+    revokeAuthorizedWorktree(workspaceId: string, worktreeKey: string): Promise<Record<string, unknown>>;
+    reauthorizeSiblingWorktree(workspaceId: string, worktreeKey: string): Promise<{ canceled: boolean }>;
+    listWorktreeSnapshots(workspaceId: string): Promise<Record<string, unknown>[]>;
+    reconcileWorktrees(workspaceId: string): Promise<Record<string, unknown> | null>;
+    compareCommits(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    reverseLookupDeliveryFile(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    pickAndReverseLookupDeliveryFile(workspaceId: string, worktreeKey: string): Promise<{ canceled: boolean; result?: Record<string, unknown> }>;
+    createTask(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    handoffTaskWriter(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    saveTaskBinding(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    undoTaskBinding(workspaceId: string, bindingId: number): Promise<Record<string, unknown>>;
+    freezeCandidate(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    recordDeliveryRun(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
     onStateUpdated(listener: (state: AppStatePayload) => void): () => void;
   }
 
   const api = (window as unknown as { tracedesk: TraceDeskApi }).tracedesk;
+  const wv = (window as unknown as {
+    __tdWorktreeView: {
+      reset: () => void;
+      setData: (cfg: Record<string, unknown> | null, snaps: Record<string, unknown>[]) => void;
+      setRegistryPreview: (p: Record<string, unknown> | null) => void;
+      setReverseLookup: (r: Record<string, unknown> | null) => void;
+      renderWorktreesTab: (summary: WorkspaceSummary, workerDown: boolean, deps: Record<string, unknown>) => void;
+    };
+  }).__tdWorktreeView;
   const pv = (window as unknown as {
     __tdProjectView: {
       STATUS_LABELS: Record<string, [string, string]>;
       PROFILE_LABELS: Record<string, string>;
-      getActiveTab: () => 'overview' | 'snapshots' | 'scope' | 'audit';
-      setActiveTab: (t: 'overview' | 'snapshots' | 'scope' | 'audit') => void;
+      getActiveTab: () => 'overview' | 'worktrees' | 'snapshots' | 'scope' | 'audit';
+      setActiveTab: (t: 'overview' | 'worktrees' | 'snapshots' | 'scope' | 'audit') => void;
       resetSelection: () => void;
       setSnapshots: (snaps: Record<string, unknown>[], confs: Record<string, unknown>[]) => { beforeId: number | null; afterId: number | null };
       setDiff: (d: Record<string, unknown> | null) => void;
@@ -505,13 +533,16 @@
     const summary = getSelectedSummary();
     if (summary?.workspace.workspaceKind === 'project_p2') {
       try {
-        const [snaps, confs, checks] = await Promise.all([
+        const [snaps, confs, checks, wtSnaps, wtCfg] = await Promise.all([
           api.listProjectSnapshots(wsId),
           api.listProjectConfirmations(wsId),
           api.listChecks(wsId),
+          api.listWorktreeSnapshots(wsId).catch(() => []),
+          summary.workspace.revoked ? Promise.resolve(null) : api.getWorktreeConfig(wsId).catch(() => null),
         ]);
         if (selectedWorkspaceId !== wsId) return;
         checksCache = checks;
+        wv.setData(wtCfg, wtSnaps);
         const { beforeId, afterId } = pv.setSnapshots(snaps, confs);
         if (afterId !== null) {
           const d = await api.diffProjectSnapshots(wsId, beforeId, afterId);
@@ -677,6 +708,7 @@
         handoffMarkdown = null;
         decisionFeedback = null;
         pv.resetSelection();
+        wv.reset();
         renderAll();
         if (selectedWorkspaceId) void loadWorkspaceDetails(selectedWorkspaceId);
       });
@@ -1509,7 +1541,7 @@
       document.querySelectorAll<HTMLButtonElement>('.ptab').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.ptab === curTab);
       });
-      (['overview', 'snapshots', 'scope', 'audit'] as const).forEach((t) => {
+      (['overview', 'worktrees', 'snapshots', 'scope', 'audit'] as const).forEach((t) => {
         document.getElementById(`ptab-${t}`)!.classList.toggle('hidden', t !== curTab);
       });
 
@@ -1534,6 +1566,115 @@
             await api.revokeProjectConfirmation(wsId, confId);
             showBanner('warn', '已撤销该条本机个人安排。');
             await refreshAppState();
+          });
+        },
+        jumpToWorktrees: () => {
+          pv.setActiveTab('worktrees');
+          renderMainTabs();
+        },
+        switchWorktreeRoles: async (patch: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.saveWorktreeConfig({ workspaceId: summary.workspace.workspaceId, ...patch });
+            await refreshAppState();
+          });
+        },
+      });
+
+      wv.renderWorktreesTab(summary, isWorkerDegraded(), {
+        reconcileWorktrees: async (wsId: string) => {
+          await runAction(async () => {
+            await api.reconcileWorktrees(wsId);
+            showBanner('ok', '已完成工作树、任务与交付清单重新核对。');
+            await refreshAppState();
+          });
+        },
+        previewRegistry: async (wsId: string) => {
+          await runAction(async () => {
+            const p = await api.previewWorktreeRegistry(wsId);
+            wv.setRegistryPreview(p);
+            renderMainTabs();
+          });
+        },
+        authorizeRegistryEntry: async (wsId: string, adminId: string, alias: string) => {
+          await runAction(async () => {
+            await api.authorizeRegistryWorktree({ workspaceId: wsId, adminId, alias, allowDeliveryFiles: true });
+            showBanner('ok', `已单独授权登记工作树「${alias || adminId}」并完成核对。`);
+            await refreshAppState();
+          });
+        },
+        pickSibling: async (wsId: string) => {
+          await runAction(async () => {
+            const res = await api.pickSiblingWorktree({ workspaceId: wsId, allowDeliveryFiles: true });
+            if (res.canceled) return;
+            showBanner(res.warning ? 'warn' : 'ok', res.warning || '已添加并授权该目录。');
+            await refreshAppState();
+          });
+        },
+        revokeSibling: async (wsId: string, worktreeKey: string) => {
+          await runAction(async () => {
+            await api.revokeAuthorizedWorktree(wsId, worktreeKey);
+            showBanner('warn', '已撤权该工作树并清除其本地索引与派生记录。');
+            await refreshAppState();
+          });
+        },
+        reauthSibling: async (wsId: string, worktreeKey: string) => {
+          await runAction(async () => {
+            const res = await api.reauthorizeSiblingWorktree(wsId, worktreeKey);
+            if (!res.canceled) {
+              showBanner('ok', '已重新授权该工作树目录。');
+              await refreshAppState();
+            }
+          });
+        },
+        saveConfig: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.saveWorktreeConfig(payload);
+            showBanner('ok', '已保存工作树权限、主线参照与交付清单并重新核对。');
+            await refreshAppState();
+          });
+        },
+        createTask: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.createTask(payload);
+            showBanner('ok', '已新建本地研发任务。');
+            await refreshAppState();
+          });
+        },
+        stopWriter: async (wsId: string, taskId: string) => {
+          await runAction(async () => {
+            await api.handoffTaskWriter({ workspaceId: wsId, taskId, stopCurrentWriter: true });
+            showBanner('ok', '已标记当前写入者停写，可移交新窗口或冻结复验。');
+            await refreshAppState();
+          });
+        },
+        saveBinding: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.saveTaskBinding(payload);
+            showBanner('ok', '已保存关联记录。');
+            await refreshAppState();
+          });
+        },
+        undoBinding: async (wsId: string, bindingId: number) => {
+          await runAction(async () => {
+            await api.undoTaskBinding(wsId, bindingId);
+            showBanner('warn', '已撤销该条关联记录。');
+            await refreshAppState();
+          });
+        },
+        reverseLookup: async (wsId: string, worktreeKey: string, relativePath: string) => {
+          await runAction(async () => {
+            const r = await api.reverseLookupDeliveryFile({ workspaceId: wsId, worktreeKey, relativePath });
+            wv.setReverseLookup(r);
+            renderMainTabs();
+          });
+        },
+        pickReverseLookup: async (wsId: string, worktreeKey: string) => {
+          await runAction(async () => {
+            const res = await api.pickAndReverseLookupDeliveryFile(wsId, worktreeKey);
+            if (!res.canceled && res.result) {
+              wv.setReverseLookup(res.result);
+              renderMainTabs();
+            }
           });
         },
       });
@@ -1611,7 +1752,7 @@
 
   document.querySelectorAll<HTMLButtonElement>('.ptab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      pv.setActiveTab(btn.dataset.ptab as 'overview' | 'snapshots' | 'scope' | 'audit');
+      pv.setActiveTab(btn.dataset.ptab as 'overview' | 'worktrees' | 'snapshots' | 'scope' | 'audit');
       renderMainTabs();
     });
   });

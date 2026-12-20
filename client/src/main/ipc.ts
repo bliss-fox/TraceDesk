@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import {
   dialog,
   ipcMain,
@@ -11,15 +11,82 @@ import { createSyntheticFixture, type SyntheticFixture } from '../core/fixture.j
 import { isPathStrictlyInside } from '../core/scope.js';
 import type {
   DecisionKind,
+  DeliveryArtifactRole,
+  DeliveryArtifactSpec,
+  DeliveryBuildInputs,
+  DeliveryOwnerDecision,
+  DeliveryPackageType,
+  DeliveryRunInput,
+  EpistemicLevel,
+  ManualDeliveryFileSpec,
   ManualDocMapping,
   ManualMappingRole,
   ProjectConfirmationChoice,
   ProjectProfile,
+  ProjectTaskStatus,
+  RemoteVerificationReceipt,
   SourceClass,
+  TaskBindingAction,
+  WorkflowMode,
+  WorktreeRoleHint,
 } from '../core/types.js';
 import type { WorkerHost } from './worker-host.js';
 
 const WORKSPACE_ID_RE = /^ws-[a-f0-9]{8}$/;
+const WORKTREE_KEY_RE = /^(?:primary|wt-[a-f0-9]{8})$/;
+const TASK_ID_RE = /^task-[a-f0-9]{8}$/;
+const WORKFLOW_MODES = new Set<WorkflowMode>([
+  'main_single_writer',
+  'short_task_branch',
+  'direct_doc_edit',
+  'special_agreement',
+  'unspecified',
+]);
+const WORKTREE_ROLES = new Set<WorktreeRoleHint>([
+  'formal_writer',
+  'readonly_verifier',
+  'mainline_ref',
+  'other',
+]);
+const TASK_STATUSES = new Set<ProjectTaskStatus>([
+  'active',
+  'awaiting_verification',
+  'awaiting_owner',
+  'accepted',
+  'accepted_limited',
+  'paused',
+  'discussion_only',
+  'archived',
+]);
+const BINDING_ACTIONS = new Set<TaskBindingAction>([
+  'bind_commit_only',
+  'track_round_here',
+  'new_local_task',
+  'discussion_only',
+  'defer_binding',
+  'split_task',
+  'correct_binding',
+  'undo_binding',
+]);
+const PKG_TYPES = new Set<DeliveryPackageType>(['release', 'test_build', 'code_only', 'other']);
+const ART_ROLES = new Set<DeliveryArtifactRole>([
+  'release_exe',
+  'release_asar',
+  'test_exe',
+  'test_asar',
+  'binary',
+  'library',
+  'doc',
+  'other',
+]);
+const EPISTEMIC_LEVELS = new Set<EpistemicLevel>([
+  'machine_measured',
+  'project_record',
+  'user_specified',
+  'revocable_suggestion',
+  'unknown',
+  'conflict',
+]);
 const DECISION_KINDS = new Set<DecisionKind>(['accept', 'reverify', 'reject']);
 const PROJECT_PROFILES = new Set<ProjectProfile>(['genesis', 'replaydelta', 'tracedesk', 'generic']);
 const SOURCE_CLASSES = new Set<SourceClass>(['real_project', 'synthetic_sample']);
@@ -176,6 +243,62 @@ export function registerIpcHandlers(options: {
   const { worker, getWindow, expectedRendererUrl, ownedSyntheticFixtures } = options;
   // Ephemeral one-time tokens binding native-dialog picked directories so renderer can NEVER supply arbitrary paths.
   const pendingPickedProjects = new Map<string, { rootPath: string; createdAt: number }>();
+  // Ephemeral registry preview cache binding (workspaceId, adminId) -> registeredPath so renderer authorizes only by adminId.
+  const pendingRegistryEntries = new Map<string, { rootPath: string; createdAt: number }>();
+
+  function assertWorktreeKey(val: unknown): string {
+    if (typeof val !== 'string' || !WORKTREE_KEY_RE.test(val)) {
+      throw new Error('invalid_worktree_key');
+    }
+    return val;
+  }
+
+  function validateManualDeliveryFilesArg(raw: unknown): ManualDeliveryFileSpec[] {
+    if (!Array.isArray(raw) || raw.length > 24) throw new Error('invalid_manual_delivery_files');
+    return raw.map((item) => {
+      if (!item || typeof item !== 'object') throw new Error('invalid_manual_delivery_file');
+      const o = item as Record<string, unknown>;
+      const packageType = (PKG_TYPES.has(o.packageType as DeliveryPackageType)
+        ? o.packageType
+        : 'other') as DeliveryPackageType;
+      const role = (ART_ROLES.has(o.role as DeliveryArtifactRole)
+        ? o.role
+        : 'other') as DeliveryArtifactRole;
+      return {
+        id: assertBoundedString(o.id ?? `mf-${randomUUID().slice(0, 6)}`, 'id', 64),
+        label: assertBoundedString(o.label ?? o.relativePath, 'label', 200),
+        relativePath: assertBoundedString(o.relativePath, 'relativePath', 260),
+        packageType,
+        role,
+        expectedSha256:
+          o.expectedSha256 === null || o.expectedSha256 === undefined || o.expectedSha256 === ''
+            ? null
+            : assertBoundedString(o.expectedSha256, 'expectedSha256', 80),
+        worktreeKey:
+          o.worktreeKey === null || o.worktreeKey === undefined || o.worktreeKey === ''
+            ? null
+            : assertWorktreeKey(o.worktreeKey),
+        notes: assertBoundedString(o.notes ?? '', 'notes', 500),
+      };
+    });
+  }
+
+  function validateRemoteReceiptsArg(raw: unknown): RemoteVerificationReceipt[] {
+    if (!Array.isArray(raw) || raw.length > 32) throw new Error('invalid_remote_receipts');
+    return raw.map((item) => {
+      if (!item || typeof item !== 'object') throw new Error('invalid_remote_receipt');
+      const o = item as Record<string, unknown>;
+      return {
+        id: assertBoundedString(o.id ?? `rcpt-${randomUUID().slice(0, 6)}`, 'id', 64),
+        source: assertBoundedString(o.source ?? 'manual', 'source', 160),
+        remoteName: assertBoundedString(o.remoteName ?? 'origin', 'remoteName', 80),
+        targetRef: assertBoundedString(o.targetRef ?? 'refs/heads/main', 'targetRef', 160),
+        fullOid: assertBoundedString(o.fullOid, 'fullOid', 40),
+        verifiedAt: assertBoundedString(o.verifiedAt ?? '', 'verifiedAt', 64),
+        note: assertBoundedString(o.note ?? '', 'note', 500),
+      };
+    });
+  }
 
   function handle<T>(
     channel: string,
@@ -514,6 +637,363 @@ export function registerIpcHandlers(options: {
   handle('tracedesk:restartWorker', async () => {
     await worker.restartManual();
     return worker.refreshState();
+  });
+
+  // ============================
+  // P2.1-B Worktrees, Tasks & Deliveries IPC (strictly sandboxed, zero arbitrary paths from renderer!)
+  // ============================
+
+  handle('tracedesk:previewWorktreeRegistry', async (_ev, workspaceId) => {
+    const wsId = assertWorkspaceId(workspaceId);
+    const preview = await worker.call('previewWorktreeRegistry', { workspaceId: wsId });
+    const now = Date.now();
+    for (const entry of preview.entries) {
+      if (!entry.isPrimaryWorkspace) {
+        pendingRegistryEntries.set(`${wsId}::${entry.adminId}`, {
+          rootPath: entry.registeredPath,
+          createdAt: now,
+        });
+      }
+    }
+    for (const [k, v] of pendingRegistryEntries) {
+      if (now - v.createdAt > 15 * 60_000) pendingRegistryEntries.delete(k);
+    }
+    return preview;
+  });
+
+  handle('tracedesk:getWorktreeConfig', async (_ev, workspaceId) => {
+    return worker.call('getWorktreeConfig', { workspaceId: assertWorkspaceId(workspaceId) });
+  });
+
+  handle('tracedesk:saveWorktreeConfig', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_worktree_config_payload');
+    const p = raw as Record<string, unknown>;
+    const workspaceId = assertWorkspaceId(p.workspaceId);
+    const workflowMode = p.workflowMode !== undefined ? (p.workflowMode as WorkflowMode) : undefined;
+    if (workflowMode !== undefined && !WORKFLOW_MODES.has(workflowMode)) {
+      throw new Error('invalid_workflow_mode');
+    }
+    const manifestPaths =
+      p.deliveryManifestPaths !== undefined
+        ? (() => {
+            if (!Array.isArray(p.deliveryManifestPaths) || p.deliveryManifestPaths.length > 16) {
+              throw new Error('invalid_delivery_manifest_paths');
+            }
+            return p.deliveryManifestPaths.map((x) => assertBoundedString(x, 'manifestPath', 260));
+          })()
+        : undefined;
+    return worker.call('saveWorktreeConfig', {
+      workspaceId,
+      allowWorktreeRegistry:
+        typeof p.allowWorktreeRegistry === 'boolean' ? p.allowWorktreeRegistry : undefined,
+      allowWorktreeHistory:
+        typeof p.allowWorktreeHistory === 'boolean' ? p.allowWorktreeHistory : undefined,
+      allowDeliveryFiles:
+        typeof p.allowDeliveryFiles === 'boolean' ? p.allowDeliveryFiles : undefined,
+      historyLimit: typeof p.historyLimit === 'number' ? p.historyLimit : undefined,
+      mainlineRef:
+        typeof p.mainlineRef === 'string' ? assertBoundedString(p.mainlineRef, 'mainlineRef', 160) : undefined,
+      workflowMode,
+      formalBasisWorktreeKey:
+        p.formalBasisWorktreeKey === undefined
+          ? undefined
+          : p.formalBasisWorktreeKey === null
+            ? null
+            : assertWorktreeKey(p.formalBasisWorktreeKey),
+      viewingWorktreeKey:
+        p.viewingWorktreeKey === undefined
+          ? undefined
+          : p.viewingWorktreeKey === null
+            ? null
+            : assertWorktreeKey(p.viewingWorktreeKey),
+      deliveryManifestPaths: manifestPaths,
+      manualDeliveryFiles:
+        p.manualDeliveryFiles !== undefined ? validateManualDeliveryFilesArg(p.manualDeliveryFiles) : undefined,
+      remoteReceipts:
+        p.remoteReceipts !== undefined ? validateRemoteReceiptsArg(p.remoteReceipts) : undefined,
+    });
+  });
+
+  handle('tracedesk:authorizeRegistryWorktree', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_registry_auth_payload');
+    const p = raw as Record<string, unknown>;
+    const workspaceId = assertWorkspaceId(p.workspaceId);
+    const adminId = assertBoundedString(p.adminId, 'adminId', 200);
+    const cached = pendingRegistryEntries.get(`${workspaceId}::${adminId}`);
+    if (!cached) throw new Error('invalid_or_expired_registry_preview');
+    const roleHint = p.roleHint !== undefined ? (p.roleHint as WorktreeRoleHint) : 'other';
+    if (!WORKTREE_ROLES.has(roleHint)) throw new Error('invalid_worktree_role');
+    return worker.call('addAuthorizedWorktree', {
+      workspaceId,
+      rootPath: cached.rootPath,
+      alias: typeof p.alias === 'string' && p.alias.trim() ? assertBoundedString(p.alias.trim(), 'alias', 120) : undefined,
+      roleHint,
+      allowContentRead: true,
+      allowDeliveryFiles: typeof p.allowDeliveryFiles === 'boolean' ? p.allowDeliveryFiles : true,
+    });
+  });
+
+  handle('tracedesk:pickSiblingWorktree', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_pick_sibling_payload');
+    const p = raw as Record<string, unknown>;
+    const workspaceId = assertWorkspaceId(p.workspaceId);
+    const roleHint = p.roleHint !== undefined ? (p.roleHint as WorktreeRoleHint) : 'other';
+    if (!WORKTREE_ROLES.has(roleHint)) throw new Error('invalid_worktree_role');
+    const win = getWindow();
+    const pick = await dialog.showOpenDialog(win ?? undefined!, {
+      title: '选择要关联到该项目的只读工作树或交付目录',
+      properties: ['openDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true as const };
+    }
+    const res = await worker.call('addAuthorizedWorktree', {
+      workspaceId,
+      rootPath: pick.filePaths[0],
+      alias: typeof p.alias === 'string' && p.alias.trim() ? assertBoundedString(p.alias.trim(), 'alias', 120) : undefined,
+      roleHint,
+      allowContentRead: true,
+      allowDeliveryFiles: typeof p.allowDeliveryFiles === 'boolean' ? p.allowDeliveryFiles : true,
+    });
+    return { canceled: false as const, ...res };
+  });
+
+  handle('tracedesk:revokeAuthorizedWorktree', async (_ev, workspaceId, worktreeKey) => {
+    return worker.call('revokeAuthorizedWorktree', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      worktreeKey: assertWorktreeKey(worktreeKey),
+    });
+  });
+
+  handle('tracedesk:reauthorizeSiblingWorktree', async (_ev, workspaceId, worktreeKey) => {
+    const wsId = assertWorkspaceId(workspaceId);
+    const wtKey = assertWorktreeKey(worktreeKey);
+    const win = getWindow();
+    const pick = await dialog.showOpenDialog(win ?? undefined!, {
+      title: '重新确认并授予该恢复工作树的只读目录权限',
+      properties: ['openDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true as const };
+    }
+    const res = await worker.call('reauthorizeSiblingWorktree', {
+      workspaceId: wsId,
+      worktreeKey: wtKey,
+      rootPath: pick.filePaths[0],
+    });
+    return { canceled: false as const, ...res };
+  });
+
+  handle('tracedesk:listWorktreeSnapshots', async (_ev, workspaceId) => {
+    return worker.call('listWorktreeSnapshots', { workspaceId: assertWorkspaceId(workspaceId) });
+  });
+
+  handle('tracedesk:reconcileWorktrees', async (_ev, workspaceId) => {
+    return worker.call('reconcileWorktrees', { workspaceId: assertWorkspaceId(workspaceId) });
+  });
+
+  handle('tracedesk:compareCommits', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_compare_commits_payload');
+    const p = raw as Record<string, unknown>;
+    const subpaths = Array.isArray(p.subpaths)
+      ? p.subpaths.slice(0, 8).map((s) => assertBoundedString(s, 'subpath', 200))
+      : undefined;
+    return worker.call('compareCommits', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      baseRef: assertBoundedString(p.baseRef, 'baseRef', 160),
+      targetRef: assertBoundedString(p.targetRef, 'targetRef', 160),
+      subpaths,
+    });
+  });
+
+  handle('tracedesk:reverseLookupDeliveryFile', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_reverse_lookup_payload');
+    const p = raw as Record<string, unknown>;
+    return worker.call('reverseLookupDeliveryFile', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      worktreeKey: assertWorktreeKey(p.worktreeKey),
+      relativePath: assertBoundedString(p.relativePath, 'relativePath', 260),
+    });
+  });
+
+  handle('tracedesk:pickAndReverseLookupDeliveryFile', async (_ev, workspaceId, worktreeKey) => {
+    const wsId = assertWorkspaceId(workspaceId);
+    const wtKey = assertWorktreeKey(worktreeKey);
+    const st = await worker.refreshState();
+    const summary = st.workspaces.find((w) => w.workspace.workspaceId === wsId);
+    if (!summary) throw new Error('workspace_not_found');
+    const cfg = await worker.call('getWorktreeConfig', { workspaceId: wsId });
+    const baseDir =
+      wtKey === 'primary'
+        ? summary.workspace.realRootPath
+        : cfg.authorizedWorktrees.find((a) => a.worktreeKey === wtKey)?.realRootPath;
+    if (!baseDir) throw new Error('authorized_worktree_not_found');
+
+    const win = getWindow();
+    const pick = await dialog.showOpenDialog(win ?? undefined!, {
+      title: '选择该已授权工作树内的文件以计算 SHA-256 并反查交付清单',
+      defaultPath: baseDir,
+      properties: ['openFile'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true as const };
+    }
+    const pickedReal = realpathSync(pick.filePaths[0]);
+    const baseReal = realpathSync(baseDir);
+    if (!isPathStrictlyInside(baseReal, pickedReal)) {
+      throw new Error('picked_file_outside_authorized_worktree');
+    }
+    const rel = relative(baseReal, pickedReal).replace(/\\/g, '/');
+    const result = await worker.call('reverseLookupDeliveryFile', {
+      workspaceId: wsId,
+      worktreeKey: wtKey,
+      relativePath: rel,
+    });
+    return { canceled: false as const, result };
+  });
+
+  handle('tracedesk:createTask', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_create_task_payload');
+    const p = raw as Record<string, unknown>;
+    const workflowMode = p.workflowMode !== undefined ? (p.workflowMode as WorkflowMode) : 'unspecified';
+    if (!WORKFLOW_MODES.has(workflowMode)) throw new Error('invalid_workflow_mode');
+    const status = p.status !== undefined ? (p.status as ProjectTaskStatus) : 'active';
+    if (!TASK_STATUSES.has(status)) throw new Error('invalid_task_status');
+    return worker.call('createTask', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      projectTaskKey: assertBoundedString(p.projectTaskKey, 'projectTaskKey', 80),
+      title: assertBoundedString(p.title, 'title', 160),
+      deliveryGoal: assertBoundedString(p.deliveryGoal ?? '', 'deliveryGoal', 500),
+      roundLabel: typeof p.roundLabel === 'string' ? assertBoundedString(p.roundLabel, 'roundLabel', 64) : 'round-1',
+      workflowMode,
+      status,
+      formalWriterWorktreeKey:
+        p.formalWriterWorktreeKey === null || p.formalWriterWorktreeKey === undefined || p.formalWriterWorktreeKey === ''
+          ? null
+          : assertWorktreeKey(p.formalWriterWorktreeKey),
+      formalWriterTool:
+        p.formalWriterTool === null || p.formalWriterTool === undefined || p.formalWriterTool === ''
+          ? null
+          : assertBoundedString(p.formalWriterTool, 'formalWriterTool', 80),
+      stopPoints: Array.isArray(p.stopPoints)
+        ? p.stopPoints.slice(0, 12).map((s) => assertBoundedString(s, 'stopPoint', 240))
+        : [],
+      origin: EPISTEMIC_LEVELS.has(p.origin as EpistemicLevel) ? (p.origin as EpistemicLevel) : 'user_specified',
+    });
+  });
+
+  handle('tracedesk:handoffTaskWriter', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_handoff_writer_payload');
+    const p = raw as Record<string, unknown>;
+    const taskId = assertBoundedString(p.taskId, 'taskId', 32);
+    if (!TASK_ID_RE.test(taskId)) throw new Error('invalid_task_id');
+    const status = p.status !== undefined ? (p.status as ProjectTaskStatus) : undefined;
+    if (status !== undefined && !TASK_STATUSES.has(status)) throw new Error('invalid_task_status');
+    return worker.call('handoffTaskWriter', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      taskId,
+      stopCurrentWriter: typeof p.stopCurrentWriter === 'boolean' ? p.stopCurrentWriter : undefined,
+      newWriterWorktreeKey:
+        p.newWriterWorktreeKey === undefined
+          ? undefined
+          : p.newWriterWorktreeKey === null || p.newWriterWorktreeKey === ''
+            ? null
+            : assertWorktreeKey(p.newWriterWorktreeKey),
+      newWriterTool:
+        p.newWriterTool === undefined
+          ? undefined
+          : p.newWriterTool === null || p.newWriterTool === ''
+            ? null
+            : assertBoundedString(p.newWriterTool, 'newWriterTool', 80),
+      roundLabel: typeof p.roundLabel === 'string' ? assertBoundedString(p.roundLabel, 'roundLabel', 64) : undefined,
+      status,
+    });
+  });
+
+  handle('tracedesk:saveTaskBinding', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_task_binding_payload');
+    const p = raw as Record<string, unknown>;
+    const action = p.action as TaskBindingAction;
+    if (!BINDING_ACTIONS.has(action)) throw new Error('invalid_binding_action');
+    const taskId =
+      p.taskId === null || p.taskId === undefined || p.taskId === ''
+        ? null
+        : assertBoundedString(p.taskId, 'taskId', 32);
+    if (taskId && !TASK_ID_RE.test(taskId)) throw new Error('invalid_task_id');
+    return worker.call('saveTaskBinding', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      taskId,
+      action,
+      worktreeKey:
+        p.worktreeKey === null || p.worktreeKey === undefined || p.worktreeKey === ''
+          ? null
+          : assertWorktreeKey(p.worktreeKey),
+      commitOid:
+        p.commitOid === null || p.commitOid === undefined || p.commitOid === ''
+          ? null
+          : assertBoundedString(p.commitOid, 'commitOid', 40),
+      branchName:
+        p.branchName === null || p.branchName === undefined || p.branchName === ''
+          ? null
+          : assertBoundedString(p.branchName, 'branchName', 160),
+      handoffPath:
+        p.handoffPath === null || p.handoffPath === undefined || p.handoffPath === ''
+          ? null
+          : assertBoundedString(p.handoffPath, 'handoffPath', 260),
+      note: assertBoundedString(p.note ?? '', 'note', 1000),
+      epistemicLevel: EPISTEMIC_LEVELS.has(p.epistemicLevel as EpistemicLevel)
+        ? (p.epistemicLevel as EpistemicLevel)
+        : 'user_specified',
+      supersedesBindingId:
+        p.supersedesBindingId === null || p.supersedesBindingId === undefined
+          ? null
+          : assertPositiveInt(p.supersedesBindingId, 'supersedesBindingId'),
+    });
+  });
+
+  handle('tracedesk:undoTaskBinding', async (_ev, workspaceId, bindingId) => {
+    return worker.call('undoTaskBinding', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      bindingId: assertPositiveInt(bindingId, 'bindingId'),
+    });
+  });
+
+  handle('tracedesk:freezeCandidate', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_freeze_candidate_payload');
+    const p = raw as Record<string, unknown>;
+    const taskId =
+      p.taskId === null || p.taskId === undefined || p.taskId === ''
+        ? null
+        : assertBoundedString(p.taskId, 'taskId', 32);
+    if (taskId && !TASK_ID_RE.test(taskId)) throw new Error('invalid_task_id');
+    return worker.call('freezeCandidate', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      taskId,
+      roundLabel: assertBoundedString(p.roundLabel ?? 'round-1', 'roundLabel', 64),
+      candidateLabel: assertBoundedString(p.candidateLabel, 'candidateLabel', 120),
+      revisionLabel: assertBoundedString(p.revisionLabel ?? 'rev 1', 'revisionLabel', 64),
+      ruleVersion: p.ruleVersion ? assertBoundedString(p.ruleVersion, 'ruleVersion', 80) : null,
+      baselineCommit: p.baselineCommit ? assertBoundedString(p.baselineCommit, 'baselineCommit', 40) : null,
+      frozenCodeCommit: p.frozenCodeCommit ? assertBoundedString(p.frozenCodeCommit, 'frozenCodeCommit', 40) : null,
+      workingCopyScope: assertBoundedString(p.workingCopyScope ?? 'clean', 'workingCopyScope', 120),
+      integrationCommit: p.integrationCommit ? assertBoundedString(p.integrationCommit, 'integrationCommit', 40) : null,
+      handoffCommit: p.handoffCommit ? assertBoundedString(p.handoffCommit, 'handoffCommit', 40) : null,
+      signoffOrArchiveCommit: p.signoffOrArchiveCommit
+        ? assertBoundedString(p.signoffOrArchiveCommit, 'signoffOrArchiveCommit', 40)
+        : null,
+      buildInputs: (p.buildInputs ?? null) as DeliveryBuildInputs | null,
+      artifacts: Array.isArray(p.artifacts) ? (p.artifacts as DeliveryArtifactSpec[]).slice(0, 32) : [],
+      ownerDecision: (p.ownerDecision ?? null) as DeliveryOwnerDecision | null,
+    });
+  });
+
+  handle('tracedesk:recordDeliveryRun', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_delivery_run_payload');
+    const p = raw as Record<string, unknown>;
+    return worker.call('recordDeliveryRun', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      run: p.run as DeliveryRunInput,
+    });
   });
 }
 

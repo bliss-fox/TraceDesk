@@ -1,14 +1,24 @@
 import type {
+  AuthorizedWorktreeEntry,
   BackupListItem,
   BackupManifest,
   BackupStatus,
   CollectionCheck,
+  CommitComparison,
   CommitDecisionResult,
   DecisionDraft,
   DecisionKind,
   DecisionRecord,
+  DeliveryArtifactSpec,
+  DeliveryBuildInputs,
+  DeliveryOwnerDecision,
+  DeliveryRunInput,
+  DeliveryRunRecord,
+  EpistemicLevel,
   EvidenceFileView,
+  ManualDeliveryFileSpec,
   ManualDocMapping,
+  ProjectCandidateRecord,
   ProjectConfirmationChoice,
   ProjectConfirmationRecord,
   ProjectEvidenceView,
@@ -16,12 +26,23 @@ import type {
   ProjectScopePreview,
   ProjectSnapshot,
   ProjectSnapshotDiff,
+  ProjectTaskBindingRecord,
+  ProjectTaskRecord,
+  ProjectTaskStatus,
+  ProjectWorktreeConfig,
+  ProjectWorktreeSnapshot,
   ReconcileResult,
+  RemoteVerificationReceipt,
+  ReverseFileLookupResult,
   ReviewSnapshot,
   SnapshotDiff,
   SourceClass,
+  TaskBindingAction,
+  WorkflowMode,
   WorkspaceRecord,
   WorkspaceSummary,
+  WorktreeRegistryPreview,
+  WorktreeRoleHint,
 } from '../core/types.js';
 
 export type WorkerInitParams = {
@@ -208,6 +229,155 @@ export type WorkerMethodMap = {
       | { ok: false; reason: string };
   };
   rebuildHead: { params: undefined; result: { ok: true } };
+  // P2.1-B Worktree, Task & Delivery RPCs
+  previewWorktreeRegistry: {
+    params: { workspaceId: string };
+    result: WorktreeRegistryPreview;
+  };
+  getWorktreeConfig: {
+    params: { workspaceId: string };
+    result: ProjectWorktreeConfig;
+  };
+  saveWorktreeConfig: {
+    params: {
+      workspaceId: string;
+      allowWorktreeRegistry?: boolean;
+      allowWorktreeHistory?: boolean;
+      allowDeliveryFiles?: boolean;
+      historyLimit?: number;
+      mainlineRef?: string;
+      workflowMode?: WorkflowMode;
+      formalBasisWorktreeKey?: string | null;
+      viewingWorktreeKey?: string | null;
+      deliveryManifestPaths?: string[];
+      manualDeliveryFiles?: ManualDeliveryFileSpec[];
+      remoteReceipts?: RemoteVerificationReceipt[];
+    };
+    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  addAuthorizedWorktree: {
+    params: {
+      workspaceId: string;
+      rootPath: string;
+      alias?: string;
+      roleHint?: WorktreeRoleHint;
+      allowContentRead?: boolean;
+      allowDeliveryFiles?: boolean;
+    };
+    result: {
+      config: ProjectWorktreeConfig;
+      added: AuthorizedWorktreeEntry;
+      warning: string | null;
+      snapshot: ProjectWorktreeSnapshot | null;
+    };
+  };
+  revokeAuthorizedWorktree: {
+    params: { workspaceId: string; worktreeKey: string };
+    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  reauthorizeSiblingWorktree: {
+    params: { workspaceId: string; worktreeKey: string; rootPath: string };
+    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  listWorktreeSnapshots: {
+    params: { workspaceId: string };
+    result: ProjectWorktreeSnapshot[];
+  };
+  reconcileWorktrees: {
+    params: { workspaceId: string };
+    result: ProjectWorktreeSnapshot | null;
+  };
+  compareCommits: {
+    params: {
+      workspaceId: string;
+      baseRef: string;
+      targetRef: string;
+      subpaths?: string[];
+    };
+    result: CommitComparison;
+  };
+  reverseLookupDeliveryFile: {
+    params: {
+      workspaceId: string;
+      worktreeKey: string;
+      relativePath: string;
+    };
+    result: ReverseFileLookupResult;
+  };
+  createTask: {
+    params: {
+      workspaceId: string;
+      projectTaskKey: string;
+      title: string;
+      deliveryGoal: string;
+      roundLabel?: string;
+      workflowMode?: WorkflowMode;
+      status?: ProjectTaskStatus;
+      formalWriterWorktreeKey?: string | null;
+      formalWriterTool?: string | null;
+      stopPoints?: string[];
+      origin?: EpistemicLevel;
+    };
+    result: { task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  handoffTaskWriter: {
+    params: {
+      workspaceId: string;
+      taskId: string;
+      stopCurrentWriter?: boolean;
+      newWriterWorktreeKey?: string | null;
+      newWriterTool?: string | null;
+      roundLabel?: string;
+      status?: ProjectTaskStatus;
+    };
+    result: { task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  saveTaskBinding: {
+    params: {
+      workspaceId: string;
+      taskId?: string | null;
+      action: TaskBindingAction;
+      worktreeKey?: string | null;
+      commitOid?: string | null;
+      branchName?: string | null;
+      handoffPath?: string | null;
+      note?: string;
+      epistemicLevel?: EpistemicLevel;
+      supersedesBindingId?: number | null;
+    };
+    result: { binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  undoTaskBinding: {
+    params: { workspaceId: string; bindingId: number };
+    result: { binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  freezeCandidate: {
+    params: {
+      workspaceId: string;
+      taskId?: string | null;
+      roundLabel: string;
+      candidateLabel: string;
+      revisionLabel?: string;
+      ruleVersion?: string | null;
+      baselineCommit?: string | null;
+      frozenCodeCommit?: string | null;
+      workingCopyScope?: string;
+      integrationCommit?: string | null;
+      handoffCommit?: string | null;
+      signoffOrArchiveCommit?: string | null;
+      buildInputs?: DeliveryBuildInputs | null;
+      artifacts?: DeliveryArtifactSpec[];
+      ownerDecision?: DeliveryOwnerDecision | null;
+    };
+    result: { candidate: ProjectCandidateRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
+  recordDeliveryRun: {
+    params: {
+      workspaceId: string;
+      run: DeliveryRunInput;
+    };
+    result: { run: DeliveryRunRecord; snapshot: ProjectWorktreeSnapshot | null };
+  };
   shutdown: { params: undefined; result: { ok: true } };
 };
 

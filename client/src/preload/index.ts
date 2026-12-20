@@ -1,15 +1,25 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AppStatePayload,
+  AuthorizedWorktreeEntry,
   BackupManifest,
   BackupStatus,
   CollectionCheck,
+  CommitComparison,
   CommitDecisionResult,
   DecisionDraft,
   DecisionKind,
   DecisionRecord,
+  DeliveryArtifactSpec,
+  DeliveryBuildInputs,
+  DeliveryOwnerDecision,
+  DeliveryRunInput,
+  DeliveryRunRecord,
+  EpistemicLevel,
   EvidenceFileView,
+  ManualDeliveryFileSpec,
   ManualDocMapping,
+  ProjectCandidateRecord,
   ProjectConfirmationChoice,
   ProjectConfirmationRecord,
   ProjectEvidenceView,
@@ -17,11 +27,22 @@ import type {
   ProjectScopePreview,
   ProjectSnapshot,
   ProjectSnapshotDiff,
+  ProjectTaskBindingRecord,
+  ProjectTaskRecord,
+  ProjectTaskStatus,
+  ProjectWorktreeConfig,
+  ProjectWorktreeSnapshot,
   ReconcileResult,
+  RemoteVerificationReceipt,
+  ReverseFileLookupResult,
   ReviewSnapshot,
   SnapshotDiff,
   SourceClass,
+  TaskBindingAction,
+  WorkflowMode,
   WorkspaceRecord,
+  WorktreeRegistryPreview,
+  WorktreeRoleHint,
 } from '../core/types.js';
 
 type DraftPayload = {
@@ -165,6 +186,151 @@ const api = Object.freeze({
     | { canceled: false; ok: false; reason: string }
   > => ipcRenderer.invoke('tracedesk:restoreBackupFromDialog'),
   restartWorker: (): Promise<AppStatePayload> => ipcRenderer.invoke('tracedesk:restartWorker'),
+  // P2.1-B Worktrees, Tasks & Deliveries API
+  previewWorktreeRegistry: (workspaceId: string): Promise<WorktreeRegistryPreview> =>
+    ipcRenderer.invoke('tracedesk:previewWorktreeRegistry', workspaceId),
+  getWorktreeConfig: (workspaceId: string): Promise<ProjectWorktreeConfig> =>
+    ipcRenderer.invoke('tracedesk:getWorktreeConfig', workspaceId),
+  saveWorktreeConfig: (payload: {
+    workspaceId: string;
+    allowWorktreeRegistry?: boolean;
+    allowWorktreeHistory?: boolean;
+    allowDeliveryFiles?: boolean;
+    historyLimit?: number;
+    mainlineRef?: string;
+    workflowMode?: WorkflowMode;
+    formalBasisWorktreeKey?: string | null;
+    viewingWorktreeKey?: string | null;
+    deliveryManifestPaths?: string[];
+    manualDeliveryFiles?: ManualDeliveryFileSpec[];
+    remoteReceipts?: RemoteVerificationReceipt[];
+  }): Promise<{ config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:saveWorktreeConfig', payload),
+  authorizeRegistryWorktree: (payload: {
+    workspaceId: string;
+    adminId: string;
+    alias?: string;
+    roleHint?: WorktreeRoleHint;
+    allowDeliveryFiles?: boolean;
+  }): Promise<{
+    config: ProjectWorktreeConfig;
+    added: AuthorizedWorktreeEntry;
+    warning: string | null;
+    snapshot: ProjectWorktreeSnapshot | null;
+  }> => ipcRenderer.invoke('tracedesk:authorizeRegistryWorktree', payload),
+  pickSiblingWorktree: (payload: {
+    workspaceId: string;
+    alias?: string;
+    roleHint?: WorktreeRoleHint;
+    allowDeliveryFiles?: boolean;
+  }): Promise<
+    | { canceled: true }
+    | {
+        canceled: false;
+        config: ProjectWorktreeConfig;
+        added: AuthorizedWorktreeEntry;
+        warning: string | null;
+        snapshot: ProjectWorktreeSnapshot | null;
+      }
+  > => ipcRenderer.invoke('tracedesk:pickSiblingWorktree', payload),
+  revokeAuthorizedWorktree: (
+    workspaceId: string,
+    worktreeKey: string,
+  ): Promise<{ config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:revokeAuthorizedWorktree', workspaceId, worktreeKey),
+  reauthorizeSiblingWorktree: (
+    workspaceId: string,
+    worktreeKey: string,
+  ): Promise<
+    | { canceled: true }
+    | { canceled: false; config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null }
+  > => ipcRenderer.invoke('tracedesk:reauthorizeSiblingWorktree', workspaceId, worktreeKey),
+  listWorktreeSnapshots: (workspaceId: string): Promise<ProjectWorktreeSnapshot[]> =>
+    ipcRenderer.invoke('tracedesk:listWorktreeSnapshots', workspaceId),
+  reconcileWorktrees: (workspaceId: string): Promise<ProjectWorktreeSnapshot | null> =>
+    ipcRenderer.invoke('tracedesk:reconcileWorktrees', workspaceId),
+  compareCommits: (payload: {
+    workspaceId: string;
+    baseRef: string;
+    targetRef: string;
+    subpaths?: string[];
+  }): Promise<CommitComparison> => ipcRenderer.invoke('tracedesk:compareCommits', payload),
+  reverseLookupDeliveryFile: (payload: {
+    workspaceId: string;
+    worktreeKey: string;
+    relativePath: string;
+  }): Promise<ReverseFileLookupResult> =>
+    ipcRenderer.invoke('tracedesk:reverseLookupDeliveryFile', payload),
+  pickAndReverseLookupDeliveryFile: (
+    workspaceId: string,
+    worktreeKey: string,
+  ): Promise<{ canceled: true } | { canceled: false; result: ReverseFileLookupResult }> =>
+    ipcRenderer.invoke('tracedesk:pickAndReverseLookupDeliveryFile', workspaceId, worktreeKey),
+  createTask: (payload: {
+    workspaceId: string;
+    projectTaskKey: string;
+    title: string;
+    deliveryGoal: string;
+    roundLabel?: string;
+    workflowMode?: WorkflowMode;
+    status?: ProjectTaskStatus;
+    formalWriterWorktreeKey?: string | null;
+    formalWriterTool?: string | null;
+    stopPoints?: string[];
+    origin?: EpistemicLevel;
+  }): Promise<{ task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:createTask', payload),
+  handoffTaskWriter: (payload: {
+    workspaceId: string;
+    taskId: string;
+    stopCurrentWriter?: boolean;
+    newWriterWorktreeKey?: string | null;
+    newWriterTool?: string | null;
+    roundLabel?: string;
+    status?: ProjectTaskStatus;
+  }): Promise<{ task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:handoffTaskWriter', payload),
+  saveTaskBinding: (payload: {
+    workspaceId: string;
+    taskId?: string | null;
+    action: TaskBindingAction;
+    worktreeKey?: string | null;
+    commitOid?: string | null;
+    branchName?: string | null;
+    handoffPath?: string | null;
+    note?: string;
+    epistemicLevel?: EpistemicLevel;
+    supersedesBindingId?: number | null;
+  }): Promise<{ binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:saveTaskBinding', payload),
+  undoTaskBinding: (
+    workspaceId: string,
+    bindingId: number,
+  ): Promise<{ binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:undoTaskBinding', workspaceId, bindingId),
+  freezeCandidate: (payload: {
+    workspaceId: string;
+    taskId?: string | null;
+    roundLabel: string;
+    candidateLabel: string;
+    revisionLabel?: string;
+    ruleVersion?: string | null;
+    baselineCommit?: string | null;
+    frozenCodeCommit?: string | null;
+    workingCopyScope?: string;
+    integrationCommit?: string | null;
+    handoffCommit?: string | null;
+    signoffOrArchiveCommit?: string | null;
+    buildInputs?: DeliveryBuildInputs | null;
+    artifacts?: DeliveryArtifactSpec[];
+    ownerDecision?: DeliveryOwnerDecision | null;
+  }): Promise<{ candidate: ProjectCandidateRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:freezeCandidate', payload),
+  recordDeliveryRun: (payload: {
+    workspaceId: string;
+    run: DeliveryRunInput;
+  }): Promise<{ run: DeliveryRunRecord; snapshot: ProjectWorktreeSnapshot | null }> =>
+    ipcRenderer.invoke('tracedesk:recordDeliveryRun', payload),
   onStateUpdated: (listener: (state: AppStatePayload) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: AppStatePayload) => {
       listener(state);

@@ -346,7 +346,7 @@
     return `<details class="evidence-details"><summary>${esc(summaryText)}（${citations.length} 条）</summary>${rows}</details>`;
   }
 
-  let activeProjectTab: 'overview' | 'snapshots' | 'scope' | 'audit' = 'overview';
+  let activeProjectTab: 'overview' | 'worktrees' | 'snapshots' | 'scope' | 'audit' = 'overview';
   let snapshotsCache: ProjectSnapshot[] = [];
   let confirmationsCache: ProjectConfirmationRecord[] = [];
   let selectedSnapshotId: number | null = null;
@@ -512,7 +512,11 @@
   }
 
   function renderProjectOverviewTab(
-    summary: { workspace: Record<string, unknown>; latestProjectSnapshot: ProjectSnapshot | null },
+    summary: {
+      workspace: Record<string, unknown>;
+      latestProjectSnapshot: ProjectSnapshot | null;
+      latestWorktreeSnapshot?: Record<string, unknown> | null;
+    },
     workerDown: boolean,
     deps: {
       openEvidence: (q: {
@@ -533,6 +537,8 @@
         boundSnapshotId: number;
       }) => Promise<void>;
       revokeConfirmation: (workspaceId: string, id: number) => Promise<void>;
+      jumpToWorktrees?: () => void;
+      switchWorktreeRoles?: (patch: { viewingWorktreeKey?: string; formalBasisWorktreeKey?: string }) => Promise<void>;
     },
   ): void {
     const el = document.getElementById('ptab-overview')!;
@@ -818,6 +824,15 @@
 
       ${evidenceDrawerHtml}
 
+      ${(() => {
+        const wv = (window as unknown as {
+          __tdWorktreeView?: {
+            renderOverviewWorktreeStrip: (wsId: string, snap: Record<string, unknown> | null) => string;
+          };
+        }).__tdWorktreeView;
+        return wv ? wv.renderOverviewWorktreeStrip(ws.workspaceId, summary.latestWorktreeSnapshot ?? null) : '';
+      })()}
+
       <div class="panel">
         <div class="section-header">
           <h3>版本与取样身份（分别记录，绝不混写）</h3>
@@ -973,6 +988,26 @@
         void deps.revokeConfirmation(ws.workspaceId, Number(btn.dataset.revokeConf!));
       });
     });
+
+    el.querySelector('[data-jump-wt-tab]')?.addEventListener('click', () => {
+      deps.jumpToWorktrees?.();
+    });
+
+    const ovWt = (summary.latestWorktreeSnapshot as { overview?: { viewingWorktreeKey?: string; formalBasisWorktreeKey?: string } } | null)?.overview;
+    const viewSel = el.querySelector('#ovViewingTreeSel') as HTMLSelectElement | null;
+    const formalSel = el.querySelector('#ovFormalTreeSel') as HTMLSelectElement | null;
+    if (viewSel && ovWt?.viewingWorktreeKey) {
+      viewSel.value = ovWt.viewingWorktreeKey;
+      viewSel.addEventListener('change', () => {
+        void deps.switchWorktreeRoles?.({ viewingWorktreeKey: viewSel.value });
+      });
+    }
+    if (formalSel && ovWt?.formalBasisWorktreeKey) {
+      formalSel.value = ovWt.formalBasisWorktreeKey;
+      formalSel.addEventListener('change', () => {
+        void deps.switchWorktreeRoles?.({ formalBasisWorktreeKey: formalSel.value });
+      });
+    }
   }
 
   function renderProjectSnapshotsTab(
@@ -1199,7 +1234,7 @@
     STATUS_LABELS,
     PROFILE_LABELS,
     getActiveTab: () => activeProjectTab,
-    setActiveTab: (t: 'overview' | 'snapshots' | 'scope' | 'audit') => {
+    setActiveTab: (t: 'overview' | 'worktrees' | 'snapshots' | 'scope' | 'audit') => {
       activeProjectTab = t;
     },
     resetSelection: () => {

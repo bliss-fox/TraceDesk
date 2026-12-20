@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
-  <title>TraceDesk · 独立工程复核客户端 (P2.1-A)</title>
+  <title>TraceDesk · 独立工程复核客户端 (P2.1-B)</title>
   <link rel="stylesheet" href="app.css">
+  <script defer src="worktree-view.js"></script>
   <script defer src="project-view.js"></script>
   <script defer src="app.js"></script>
 </head>
@@ -18,7 +19,7 @@
           <path d="M27 4 18 26h5l9-22Z" fill="#ffca4e"/>
         </svg>
         <span>TraceDesk</span>
-        <span class="tag">P2.1-A 离线桌面客户端 · 只读识别</span>
+        <span class="tag">P2.1-B 离线桌面客户端 · 工作树与交付</span>
       </div>
       <div class="top-actions">
         <span id="workerBadge" class="pill amber">工作进程启动中</span>
@@ -97,12 +98,14 @@
       <div id="projectDetail" class="hidden">
         <div class="tabs" role="tablist">
           <button class="ptab active" data-ptab="overview" type="button">项目概况</button>
+          <button class="ptab" data-ptab="worktrees" type="button">工作树与交付</button>
           <button class="ptab" data-ptab="snapshots" type="button">快照与版本差异</button>
           <button class="ptab" data-ptab="scope" type="button">范围与手动映射</button>
           <button class="ptab" data-ptab="audit" type="button">采集审计与备份</button>
         </div>
 
         <section id="ptab-overview" class="tab-pane active"></section>
+        <section id="ptab-worktrees" class="tab-pane hidden"></section>
         <section id="ptab-snapshots" class="tab-pane hidden"></section>
         <section id="ptab-scope" class="tab-pane hidden"></section>
         <section id="ptab-audit" class="tab-pane hidden"></section>

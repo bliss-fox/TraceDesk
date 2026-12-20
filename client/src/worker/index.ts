@@ -1,9 +1,15 @@
 import { buildSanitizedHandoffRequest, diffSnapshots } from '../core/domain.js';
+import { loadDeliverySourcesFromWorktree, parseHandoffArtifactTable, reverseLookupDeliveryFile } from '../core/delivery-verify.js';
 import { diffProjectSnapshots } from '../core/project-adapters.js';
 import { previewProjectScope } from '../core/project-scope.js';
 import { WorkspaceReconciler } from '../core/reconciler.js';
-import { readAuthorizedEvidencePreview } from '../core/scope.js';
+import { readAuthorizedEvidencePreview, readBoundedFileInScope } from '../core/scope.js';
 import { TraceDeskStore } from '../core/store.js';
+import {
+  compareCommitsInRepo,
+  previewWorktreeRegistry,
+  resolveSafeGitDirs,
+} from '../core/worktree-git.js';
 import type {
   WorkerEvent,
   WorkerInitParams,
@@ -524,6 +530,271 @@ function dispatch<M extends WorkerMethod>(
       s.rebuildCurrentHead();
       emitStateChanged('head_rebuilt');
       return { ok: true } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'previewWorktreeRegistry': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['previewWorktreeRegistry']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+      const cfg = s.getWorktreeConfig(p.workspaceId);
+      return previewWorktreeRegistry(
+        ws.workspaceId,
+        ws.rootPath,
+        ws.realRootPath,
+        Boolean(ws.projectScope?.permissions.allowGit),
+        ws.projectScope?.allowedPaths ?? [],
+        cfg.authorizedWorktrees,
+      ) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'getWorktreeConfig': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['getWorktreeConfig']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      return s.getWorktreeConfig(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'saveWorktreeConfig': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['saveWorktreeConfig']['params'];
+      const { workspaceId, ...patch } = p;
+      r.stopWorkspace(workspaceId);
+      const saved = s.saveWorktreeConfig(workspaceId, patch);
+      const ws = s.getWorkspace(workspaceId)!;
+      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
+        r.startWorkspace(workspaceId);
+      }
+      const snap = s.getLatestWorktreeSnapshot(workspaceId);
+      emitStateChanged('worktree_config_updated', workspaceId);
+      return { config: saved, snapshot: snap } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'addAuthorizedWorktree': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['addAuthorizedWorktree']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+      const primaryDirs = ws.projectScope?.permissions.allowGit ? resolveSafeGitDirs(ws.realRootPath) : null;
+      r.stopWorkspace(p.workspaceId);
+      const addedRes = s.addAuthorizedWorktree(p.workspaceId, {
+        rootPath: p.rootPath,
+        alias: p.alias,
+        roleHint: p.roleHint,
+        allowContentRead: p.allowContentRead,
+        allowDeliveryFiles: p.allowDeliveryFiles,
+        primaryRepoInstanceId: primaryDirs?.repoInstanceId ?? null,
+      });
+      if (!ws.paused) {
+        r.startWorkspace(p.workspaceId);
+      }
+      const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
+      emitStateChanged('worktree_authorized', p.workspaceId);
+      return { ...addedRes, snapshot: snap } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'revokeAuthorizedWorktree': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['revokeAuthorizedWorktree']['params'];
+      r.stopWorkspace(p.workspaceId);
+      const updatedCfg = s.revokeAuthorizedWorktree(p.workspaceId, p.worktreeKey);
+      const ws = s.getWorkspace(p.workspaceId)!;
+      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
+        r.startWorkspace(p.workspaceId);
+      }
+      const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
+      emitStateChanged('worktree_revoked', p.workspaceId);
+      return { config: updatedCfg, snapshot: snap } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'reauthorizeSiblingWorktree': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['reauthorizeSiblingWorktree']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      const primaryDirs = ws.projectScope?.permissions.allowGit ? resolveSafeGitDirs(ws.realRootPath) : null;
+      r.stopWorkspace(p.workspaceId);
+      const updatedCfg = s.reauthorizeSiblingWorktree(
+        p.workspaceId,
+        p.worktreeKey,
+        p.rootPath,
+        primaryDirs?.repoInstanceId ?? null,
+      );
+      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
+        r.startWorkspace(p.workspaceId);
+      }
+      const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
+      emitStateChanged('worktree_reauthorized', p.workspaceId);
+      return { config: updatedCfg, snapshot: snap } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'listWorktreeSnapshots': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['listWorktreeSnapshots']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || (ws.revoked && !ws.retainSanitized)) {
+        return [] as WorkerMethodMap[M]['result'];
+      }
+      return s.listWorktreeSnapshots(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'reconcileWorktrees': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['reconcileWorktrees']['params'];
+      const res = r.reconcileWorktreeNow(p.workspaceId, 'manual');
+      emitStateChanged('worktrees_reconciled', p.workspaceId);
+      return (res?.snapshot ?? s.getLatestWorktreeSnapshot(p.workspaceId)) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'compareCommits': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['compareCommits']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+      if (!ws.projectScope?.permissions.allowGit) throw new Error('git_not_authorized');
+      const dirs = resolveSafeGitDirs(ws.realRootPath);
+      if (!dirs.isGitRepo || !dirs.repoInstanceId || dirs.error) {
+        throw new Error(dirs.error || 'not_git_repo');
+      }
+      return compareCommitsInRepo({
+        realRootPath: ws.realRootPath,
+        overrideArgs: dirs.overrideArgs,
+        repoInstanceId: dirs.repoInstanceId,
+        baseLabel: p.baseRef,
+        baseRef: p.baseRef,
+        targetLabel: p.targetRef,
+        targetRef: p.targetRef,
+        subpaths: p.subpaths,
+      }) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'reverseLookupDeliveryFile': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['reverseLookupDeliveryFile']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+      const cfg = s.getWorktreeConfig(p.workspaceId);
+      const isPrimary = p.worktreeKey === 'primary';
+      const sib = cfg.authorizedWorktrees.find((a) => a.worktreeKey === p.worktreeKey);
+      if (!isPrimary && !sib) throw new Error('authorized_worktree_not_found');
+      const target = isPrimary
+        ? {
+            worktreeKey: 'primary',
+            alias: `主工作树 (${ws.label})`,
+            rootPath: ws.rootPath,
+            realRootPath: ws.realRootPath,
+            allowDeliveryFiles: cfg.allowDeliveryFiles,
+            authorizationState: 'authorized' as const,
+            headOid: ws.lastWorktree?.head ?? null,
+          }
+        : {
+            worktreeKey: sib!.worktreeKey,
+            alias: sib!.alias,
+            rootPath: sib!.rootPath,
+            realRootPath: sib!.realRootPath,
+            allowDeliveryFiles: sib!.allowDeliveryFiles,
+            authorizationState: (sib!.reauthRequired ? 'reauth_required' : 'authorized') as 'authorized' | 'reauth_required',
+            headOid: null,
+          };
+
+      const sources = loadDeliverySourcesFromWorktree(
+        ws.rootPath,
+        ws.realRootPath,
+        cfg.deliveryManifestPaths,
+      ).sources;
+      if (
+        ws.projectScope?.allowedPaths.includes('docs/CURRENT_HANDOFF.md') &&
+        !cfg.deliveryManifestPaths.includes('docs/CURRENT_HANDOFF.md')
+      ) {
+        try {
+          const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, 'docs/CURRENT_HANDOFF.md', 512 * 1024);
+          const ph = parseHandoffArtifactTable('docs/CURRENT_HANDOFF.md', buf.toString('utf8'));
+          if (ph) sources.push(ph);
+        } catch {
+          // ignore
+        }
+      }
+
+      const candidates = s.listCandidates(p.workspaceId);
+      const runs = s.listDeliveryRuns(p.workspaceId);
+      const receipts = [...cfg.remoteReceipts, ...sources.flatMap((x) => x.remoteReceipts)];
+      return reverseLookupDeliveryFile({
+        worktree: target,
+        relativePath: p.relativePath,
+        allowDeliveryFilesGlobal: cfg.allowDeliveryFiles,
+        sources,
+        candidates,
+        runs,
+        remoteReceipts: receipts,
+      }) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'createTask': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['createTask']['params'];
+      const { workspaceId, ...rest } = p;
+      const task = s.createTask(workspaceId, rest);
+      const res = r.reconcileWorktreeNow(workspaceId, 'manual');
+      emitStateChanged('task_created', workspaceId);
+      return { task, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(workspaceId) } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'handoffTaskWriter': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['handoffTaskWriter']['params'];
+      const { workspaceId, ...rest } = p;
+      const task = s.handoffTaskWriter(workspaceId, rest);
+      const res = r.reconcileWorktreeNow(workspaceId, 'manual');
+      emitStateChanged('task_writer_handoff', workspaceId);
+      return { task, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(workspaceId) } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'saveTaskBinding': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['saveTaskBinding']['params'];
+      const { workspaceId, ...rest } = p;
+      const binding = s.saveTaskBinding(workspaceId, rest);
+      const res = r.reconcileWorktreeNow(workspaceId, 'manual');
+      emitStateChanged('task_binding_saved', workspaceId);
+      return { binding, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(workspaceId) } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'undoTaskBinding': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['undoTaskBinding']['params'];
+      const binding = s.undoTaskBinding(p.workspaceId, p.bindingId);
+      const res = r.reconcileWorktreeNow(p.workspaceId, 'manual');
+      emitStateChanged('task_binding_undone', p.workspaceId);
+      return { binding, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(p.workspaceId) } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'freezeCandidate': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['freezeCandidate']['params'];
+      const { workspaceId, ...rest } = p;
+      const candidate = s.freezeCandidate(workspaceId, rest);
+      const res = r.reconcileWorktreeNow(workspaceId, 'manual');
+      emitStateChanged('candidate_frozen', workspaceId);
+      return { candidate, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(workspaceId) } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'recordDeliveryRun': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['recordDeliveryRun']['params'];
+      const run = s.recordDeliveryRun(p.workspaceId, p.run);
+      const res = r.reconcileWorktreeNow(p.workspaceId, 'manual');
+      emitStateChanged('delivery_run_recorded', p.workspaceId);
+      return { run, snapshot: res?.snapshot ?? s.getLatestWorktreeSnapshot(p.workspaceId) } as WorkerMethodMap[M]['result'];
     }
 
     case 'shutdown': {

@@ -344,6 +344,139 @@ async function handleCmd(
     case 'rebuildHead':
       return ctx.worker.call('rebuildHead', undefined);
 
+    case 'previewWorktreeRegistry':
+      return ctx.worker.call('previewWorktreeRegistry', { workspaceId: String(p.workspaceId) });
+
+    case 'getWorktreeConfig':
+      return ctx.worker.call('getWorktreeConfig', { workspaceId: String(p.workspaceId) });
+
+    case 'saveWorktreeConfig':
+      return ctx.worker.call('saveWorktreeConfig', p as Parameters<WorkerHost['call']>[1] & { workspaceId: string });
+
+    case 'addAuthorizedWorktree':
+      return ctx.worker.call('addAuthorizedWorktree', {
+        workspaceId: String(p.workspaceId),
+        rootPath: String(p.rootPath),
+        alias: typeof p.alias === 'string' ? p.alias : undefined,
+        roleHint: p.roleHint as 'formal_writer' | 'readonly_verifier' | 'mainline_ref' | 'other' | undefined,
+        allowContentRead: typeof p.allowContentRead === 'boolean' ? p.allowContentRead : undefined,
+        allowDeliveryFiles: typeof p.allowDeliveryFiles === 'boolean' ? p.allowDeliveryFiles : undefined,
+      });
+
+    case 'revokeAuthorizedWorktree':
+      return ctx.worker.call('revokeAuthorizedWorktree', {
+        workspaceId: String(p.workspaceId),
+        worktreeKey: String(p.worktreeKey),
+      });
+
+    case 'reauthorizeSiblingWorktree':
+      return ctx.worker.call('reauthorizeSiblingWorktree', {
+        workspaceId: String(p.workspaceId),
+        worktreeKey: String(p.worktreeKey),
+        rootPath: String(p.rootPath),
+      });
+
+    case 'listWorktreeSnapshots':
+      return ctx.worker.call('listWorktreeSnapshots', { workspaceId: String(p.workspaceId) });
+
+    case 'reconcileWorktrees':
+      return ctx.worker.call('reconcileWorktrees', { workspaceId: String(p.workspaceId) });
+
+    case 'compareCommits':
+      return ctx.worker.call('compareCommits', {
+        workspaceId: String(p.workspaceId),
+        baseRef: String(p.baseRef),
+        targetRef: String(p.targetRef),
+        subpaths: Array.isArray(p.subpaths) ? p.subpaths.map(String) : undefined,
+      });
+
+    case 'reverseLookupDeliveryFile':
+      return ctx.worker.call('reverseLookupDeliveryFile', {
+        workspaceId: String(p.workspaceId),
+        worktreeKey: String(p.worktreeKey),
+        relativePath: String(p.relativePath),
+      });
+
+    case 'createTask':
+      return ctx.worker.call('createTask', p as {
+        workspaceId: string;
+        projectTaskKey: string;
+        title: string;
+        deliveryGoal: string;
+        roundLabel?: string;
+        workflowMode?: 'main_single_writer' | 'short_task_branch' | 'direct_doc_edit' | 'special_agreement' | 'unspecified';
+        status?: 'active' | 'awaiting_verification' | 'awaiting_owner' | 'accepted' | 'accepted_limited' | 'paused' | 'discussion_only' | 'archived';
+        formalWriterWorktreeKey?: string | null;
+        formalWriterTool?: string | null;
+        stopPoints?: string[];
+        origin?: 'machine_measured' | 'project_record' | 'user_specified' | 'revocable_suggestion' | 'unknown' | 'conflict';
+      });
+
+    case 'handoffTaskWriter':
+      return ctx.worker.call('handoffTaskWriter', p as {
+        workspaceId: string;
+        taskId: string;
+        stopCurrentWriter?: boolean;
+        newWriterWorktreeKey?: string | null;
+        newWriterTool?: string | null;
+        roundLabel?: string;
+        status?: 'active' | 'awaiting_verification' | 'awaiting_owner' | 'accepted' | 'accepted_limited' | 'paused' | 'discussion_only' | 'archived';
+      });
+
+    case 'saveTaskBinding':
+      return ctx.worker.call('saveTaskBinding', p as {
+        workspaceId: string;
+        taskId?: string | null;
+        action: 'bind_commit_only' | 'track_round_here' | 'new_local_task' | 'discussion_only' | 'defer_binding' | 'split_task' | 'correct_binding' | 'undo_binding';
+        worktreeKey?: string | null;
+        commitOid?: string | null;
+        branchName?: string | null;
+        handoffPath?: string | null;
+        note?: string;
+        epistemicLevel?: 'machine_measured' | 'project_record' | 'user_specified' | 'revocable_suggestion' | 'unknown' | 'conflict';
+        supersedesBindingId?: number | null;
+      });
+
+    case 'undoTaskBinding':
+      return ctx.worker.call('undoTaskBinding', {
+        workspaceId: String(p.workspaceId),
+        bindingId: Number(p.bindingId),
+      });
+
+    case 'freezeCandidate':
+      return ctx.worker.call('freezeCandidate', p as {
+        workspaceId: string;
+        taskId?: string | null;
+        roundLabel: string;
+        candidateLabel: string;
+        revisionLabel?: string;
+        ruleVersion?: string | null;
+        baselineCommit?: string | null;
+        frozenCodeCommit?: string | null;
+        workingCopyScope?: string;
+        integrationCommit?: string | null;
+        handoffCommit?: string | null;
+        signoffOrArchiveCommit?: string | null;
+      });
+
+    case 'recordDeliveryRun':
+      return ctx.worker.call('recordDeliveryRun', {
+        workspaceId: String(p.workspaceId),
+        run: p.run as {
+          projectNs: string;
+          sourceNs: string;
+          runId: string | null;
+          batchId: string | null;
+          contentSha256: string;
+          loadedArtifacts: string[];
+          verdict: 'pass' | 'fail' | 'blocked' | 'unverified';
+          method: 'direct_run' | 'material_review' | 'forwarded_report';
+          forwardedBy: string[];
+          worktreeReusePermitted: boolean;
+          scopeNote: string;
+        },
+      });
+
     case 'quit':
       setImmediate(() => {
         void ctx.explicitQuit();
