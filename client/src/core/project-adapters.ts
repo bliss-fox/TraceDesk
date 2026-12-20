@@ -1572,6 +1572,12 @@ function evaluateTraceDeskProject(
     : '';
   const h1MetaLine = h1?.paragraphs[0]?.lineStart ?? h1Line;
 
+  // Parse H1 title early so section classification can distinguish historical baseline sections cleanly.
+  const h1Phase = tdExtractPrimaryPhase(h1Tail);
+  const h1Cand = tdExtractCandidate(h1Tail);
+  const h1States = tdClassifyClauseStates(h1Tail);
+  const h1StatePicked = tdPickSingleState(h1States);
+
   const h2AuthSections = handoffDoc.sections.filter((s) => s.level === 2 && !s.isNonAuthoritativeZone);
   const historicalArchiveSections: MarkdownSection[] = [];
   const visionSections: MarkdownSection[] = [];
@@ -1583,7 +1589,11 @@ function evaluateTraceDeskProject(
 
   for (const s of h2AuthSections) {
     const t = stripMarkdownFormatting(s.title);
-    if (/已归档历史基线|历史基线|过往阶段/.test(t)) {
+    const secPhaseHint = tdExtractPrimaryPhase(t);
+    const isHistoricalBaselineHeading =
+      /已归档历史基线|历史(?:归档)?基线|过往阶段|历史阶段归档/.test(t) ||
+      (/已归档基线/.test(t) && (!h1Phase || !secPhaseHint || secPhaseHint !== h1Phase));
+    if (isHistoricalBaselineHeading) {
       historicalArchiveSections.push(s);
     } else if (/愿景与长期定位|长期定位/.test(t)) {
       visionSections.push(s);
@@ -1600,12 +1610,10 @@ function evaluateTraceDeskProject(
     }
   }
 
-  // 2. Parse H1 title and H1 metadata line (separating past archived clauses from active round metadata).
-  const h1Phase = tdExtractPrimaryPhase(h1Tail);
-  const h1Cand = tdExtractCandidate(h1Tail);
-  const h1States = tdClassifyClauseStates(h1Tail);
-  const h1StatePicked = tdPickSingleState(h1States);
+  const getAuthoritativeSubtree = (rootSec: MarkdownSection): MarkdownSection[] =>
+    getSectionSubtree(handoffDoc, rootSec).filter((sub) => !sub.isNonAuthoritativeZone);
 
+  // 2. Parse H1 metadata line (separating past archived clauses from active round metadata).
   const historicalArchives: TdHistoricalArchive[] = [];
   const addHistoricalArchive = (item: TdHistoricalArchive) => {
     const existing = historicalArchives.find((h) => h.phase === item.phase);
@@ -1666,14 +1674,17 @@ function evaluateTraceDeskProject(
     }
   }
 
-  // 3. Parse dedicated historical archive sections (e.g., "## 已归档历史基线（P1 候选 #3 rev 2 · 35ba83a）").
+  // 3. Parse dedicated historical archive sections (traversing full H2 subtrees).
   for (const sec of historicalArchiveSections) {
+    const subtree = getAuthoritativeSubtree(sec);
     const titleClean = stripMarkdownFormatting(sec.title);
-    const bodyClean = [
-      titleClean,
-      ...sec.paragraphs.map((p) => stripMarkdownFormatting(p.text)),
-      ...sec.bullets.map((b) => stripMarkdownFormatting(b.text)),
-    ].join(' ');
+    const bodyClean = subtree
+      .flatMap((sub) => [
+        stripMarkdownFormatting(sub.title),
+        ...sub.paragraphs.map((p) => stripMarkdownFormatting(p.text)),
+        ...sub.bullets.map((b) => stripMarkdownFormatting(b.text)),
+      ])
+      .join(' ');
     const phase = tdExtractPrimaryPhase(titleClean) ?? tdExtractPrimaryPhase(bodyClean);
     if (!phase) continue;
     const cand = tdExtractCandidate(titleClean) ?? tdExtractCandidate(bodyClean);
@@ -1691,14 +1702,16 @@ function evaluateTraceDeskProject(
     });
   }
 
-  // 4. Parse active status sections & next-steps section, separating historical rejections from active subject/state.
+  // 4. Parse active status sections & next-steps section (including level >= 3 subsections!),
+  //    resolving candidate evolution lists structurally instead of first-match-wins or 100-char slicing.
   const bodySignals: {
     states: Set<TdStateKind>;
     stateLine: number | null;
     phase: string | null;
     phaseLine: number | null;
     cand: { candidateNum: number; rev: number | null; line: number } | null;
-    codeCommit: { hash: string; line: number } | null;
+    candidateCodeCommit: { hash: string; line: number } | null;
+    fallbackCodeCommit: { hash: string; line: number } | null;
     verifyVerdict: string | null;
     subjectConflicts: string[];
     conflictLine: number | null;
@@ -1708,7 +1721,8 @@ function evaluateTraceDeskProject(
     phase: null,
     phaseLine: null,
     cand: null,
-    codeCommit: null,
+    candidateCodeCommit: null,
+    fallbackCodeCommit: null,
     verifyVerdict: null,
     subjectConflicts: [],
     conflictLine: null,
@@ -1716,35 +1730,26 @@ function evaluateTraceDeskProject(
   let activeDecisionSec: MarkdownSection | null = null;
   let activeScopeBulletText: string | null = null;
   let activeStopBullet: { text: string; line: number } | null = null;
+  const subsectionStopBullets: { text: string; line: number }[] = [];
   const historicalRejections: TdHistoricalRejection[] = [];
 
   const isKnownLimitationBullet = (clean: string): boolean =>
     /^(?:候选\s*#\d+\s*未重跑\s*30\s*分钟|原生桌面交互|系统休眠|物理断电|超长路径|本地灾难恢复|未接入真实项目)/.test(clean);
 
-  const isHistoricalRejectionBullet = (clean: string, sectionHasNewerActiveCand: boolean): boolean => {
-    const head = clean.slice(0, 100);
-    if (/^历史退回/.test(head)) return true;
-    const isRejectedCandLead =
-      /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+(?:\s*rev\s*\d+)?[^。\n]{0,80}(?:已退回|独立复验退回|定向补验退回|结论\s*REJECT)/i.test(
-        head,
-      );
-    if (!isRejectedCandLead) return false;
-    if (sectionHasNewerActiveCand) return true;
-    // If H1 (or H1 meta) explicitly names a DIFFERENT candidate number or higher rev, this rejected bullet is historical.
-    const rc = tdExtractCandidate(head);
-    const refCand = h1Cand ?? metaCand;
-    if (rc && refCand) {
-      if (rc.candidateNum !== refCand.candidateNum) return true;
-      if (rc.rev !== null && refCand.rev !== null && rc.rev < refCand.rev) return true;
-      // Same candidate & rev as H1 with NO newer non-rejected bullet in this section -> treat as active REJECTED signal!
-      return false;
-    }
-    return false;
-  };
+  const isBaselineReferenceLine = (clean: string): boolean =>
+    /(?:基于|沿用|源自|参照)\s*P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?[^。\n]{0,24}(?:归档)?基线/.test(clean);
+
+  const isSupersededOrRejectedWording = (clean: string): boolean =>
+    /(?:已退回|独立复验退回|定向补验(?:退回|失败|未通过|发现)?|负责人(?:已)?(?:裁决|要求|决定)?(?:补验|退回)|后由候选\s*#\d+[^。\n]{0,24}(?:补充|修复|替代|接替)|(?:已|被)候选\s*#\d+[^。\n]{0,20}(?:替代|取代|覆盖)|结论\s*REJECT|复验未通过)/i.test(
+      clean,
+    );
 
   const isBackgroundBullet = (clean: string): boolean =>
     /^(?:交付目标|验收范围|打包与发布策略|保留的已知限制|已知限制|候选演进(?:（[^）]*）)?)[：:]/.test(clean) ||
     isKnownLimitationBullet(clean);
+
+  const candSortKey = (c: { candidateNum: number; rev: number | null }): number =>
+    c.candidateNum * 1000 + (c.rev ?? 0);
 
   const recordActiveLineSignals = (
     clean: string,
@@ -1752,6 +1757,7 @@ function evaluateTraceDeskProject(
     sectionPhaseHint: string | null,
     priority: 'high' | 'normal',
     checkInternalConflict = false,
+    preferCandidateCommit = false,
   ) => {
     const states = tdClassifyClauseStates(clean);
     for (const st of states) {
@@ -1761,13 +1767,15 @@ function evaluateTraceDeskProject(
 
     const linePhase = tdExtractPrimaryPhase(clean);
     const lineCand = tdExtractCandidate(clean);
+    const isBaselineLine = isBaselineReferenceLine(clean);
     const hasSubjectContext =
       priority === 'high' ||
+      preferCandidateCommit ||
       states.size > 0 ||
-      /(?:^裁决[：:]|^停点[：:]|^当前状态[：:]|决定对|独立复验|负责人)/.test(clean);
+      /(?:^裁决[：:]|^停点[：:]|^当前状态[：:]|决定对|独立复验|负责人|冻结代码)/.test(clean);
 
     if (hasSubjectContext) {
-      if (linePhase) {
+      if (linePhase && !isBaselineLine) {
         if (!bodySignals.phase) {
           bodySignals.phase = linePhase;
           bodySignals.phaseLine = line;
@@ -1791,9 +1799,17 @@ function evaluateTraceDeskProject(
           if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
         }
       }
-      const cm = clean.match(TD_CODE_COMMIT_RE);
-      if (cm && !bodySignals.codeCommit) {
-        bodySignals.codeCommit = { hash: cm[1], line };
+      if (!isBaselineLine) {
+        const cm = clean.match(TD_CODE_COMMIT_RE);
+        if (cm) {
+          if (preferCandidateCommit || priority === 'high') {
+            if (!bodySignals.candidateCodeCommit) {
+              bodySignals.candidateCodeCommit = { hash: cm[1], line };
+            }
+          } else if (!bodySignals.fallbackCodeCommit) {
+            bodySignals.fallbackCodeCommit = { hash: cm[1], line };
+          }
+        }
       }
       const vm = clean.match(/独立复验(?:结论(?:为)?)?\s*(ACCEPT|REJECT)/i);
       if (vm && !bodySignals.verifyVerdict) {
@@ -1801,7 +1817,7 @@ function evaluateTraceDeskProject(
       }
     }
 
-    // If a bullet starts with active candidate marker (e.g., "候选 #2（本地提交 f746bc5...）") and wasn't rejected, capture it!
+    // Active candidate-led bullet (already filtered from superseded/historical candidates).
     if (/^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(clean) && lineCand) {
       const effectivePhase = linePhase ?? sectionPhaseHint;
       if (effectivePhase && !bodySignals.phase) {
@@ -1814,8 +1830,8 @@ function evaluateTraceDeskProject(
         bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
       }
       const cm = clean.match(TD_CODE_COMMIT_RE);
-      if (cm && !bodySignals.codeCommit) {
-        bodySignals.codeCommit = { hash: cm[1], line };
+      if (cm && !bodySignals.candidateCodeCommit) {
+        bodySignals.candidateCodeCommit = { hash: cm[1], line };
       }
       const vm = clean.match(/独立复验(?:结论(?:为)?)?\s*(ACCEPT|REJECT)/i);
       if (vm && !bodySignals.verifyVerdict) {
@@ -1824,16 +1840,61 @@ function evaluateTraceDeskProject(
     }
   };
 
+  // Pre-collect all candidate-led bullets across ALL active status H2 subtrees so evolution lists
+  // cleanly identify the latest active candidate vs superseded / rejected prior candidates!
+  type CandidateLedEntry = {
+    clean: string;
+    line: number;
+    secPhase: string | null;
+    cand: { candidateNum: number; rev: number | null };
+    key: number;
+    supersededOrRejected: boolean;
+  };
+  const candidateLedEntries: CandidateLedEntry[] = [];
+
+  for (const sec of activeStatusSections) {
+    const rootTitle = stripMarkdownFormatting(sec.title);
+    const rootPhase = tdExtractPrimaryPhase(rootTitle);
+    for (const sub of getAuthoritativeSubtree(sec)) {
+      const subPhase = tdExtractPrimaryPhase(stripMarkdownFormatting(sub.title)) ?? rootPhase;
+      for (const b of sub.bullets) {
+        const clean = stripMarkdownFormatting(b.text);
+        if (isKnownLimitationBullet(clean)) continue;
+        if (/^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(clean)) {
+          const c = tdExtractCandidate(clean);
+          if (c) {
+            candidateLedEntries.push({
+              clean,
+              line: b.line,
+              secPhase: subPhase,
+              cand: c,
+              key: candSortKey(c),
+              supersededOrRejected: isSupersededOrRejectedWording(clean),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const maxCandidateKey =
+    candidateLedEntries.length > 0
+      ? Math.max(...candidateLedEntries.map((e) => e.key))
+      : -1;
+  const candidateLedByLine = new Map<number, CandidateLedEntry>(
+    candidateLedEntries.map((e) => [e.line, e]),
+  );
+
   for (const sec of activeStatusSections) {
     const titleClean = stripMarkdownFormatting(sec.title);
-    const secPhase = tdExtractPrimaryPhase(titleClean);
+    const rootPhase = tdExtractPrimaryPhase(titleClean);
     const secStates = tdClassifyClauseStates(titleClean);
     const isDecisionHeading = /负责人裁决|归档结论|验收归档|当前状态|演进与当前状态/.test(titleClean);
     if (isDecisionHeading && !activeDecisionSec) {
       activeDecisionSec = sec;
     }
-    if (secPhase && !bodySignals.phase && isDecisionHeading) {
-      bodySignals.phase = secPhase;
+    if (rootPhase && !bodySignals.phase && isDecisionHeading) {
+      bodySignals.phase = rootPhase;
       bodySignals.phaseLine = sec.lineStart;
     }
     for (const st of secStates) {
@@ -1841,90 +1902,143 @@ function evaluateTraceDeskProject(
       if (bodySignals.stateLine === null) bodySignals.stateLine = sec.lineStart;
     }
 
-    // Pre-scan whether this section contains a non-rejected candidate bullet so prior rejected bullets are unambiguously historical.
-    const sectionHasNonRejectedCand = sec.bullets.some((b) => {
-      const head = stripMarkdownFormatting(b.text).slice(0, 100);
-      return (
-        /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(head) &&
-        !/(?:已退回|独立复验退回|定向补验退回|结论\s*REJECT)/i.test(head) &&
-        !isKnownLimitationBullet(head)
-      );
-    });
+    for (const sub of getAuthoritativeSubtree(sec)) {
+      const subTitle = stripMarkdownFormatting(sub.title);
+      const subPhase = (sub.level > 2 ? tdExtractPrimaryPhase(subTitle) : null) ?? rootPhase;
+      const subCand = sub.level > 2 ? tdExtractCandidate(subTitle) : null;
+      const isStopSubheading = sub.level > 2 && /^(?:停点|禁止事项|红线)/.test(subTitle);
 
-    for (const p of sec.paragraphs) {
-      const clean = stripMarkdownFormatting(p.text);
-      recordActiveLineSignals(clean, p.lineStart, secPhase, 'normal');
-    }
-
-    for (const b of sec.bullets) {
-      const clean = stripMarkdownFormatting(b.text);
-      if (/^验收范围[：:]/.test(clean) && !activeScopeBulletText) {
-        activeScopeBulletText = clean;
-        continue;
-      }
-      if (/^停点[：:]/.test(clean)) {
-        if (!activeStopBullet) activeStopBullet = { text: clean, line: b.line };
-        recordActiveLineSignals(clean, b.line, secPhase, 'normal', true);
-        continue;
-      }
-      if (isHistoricalRejectionBullet(clean, sectionHasNonRejectedCand)) {
-        const rc = tdExtractCandidate(clean);
-        if (rc) {
-          const rCommit = clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null;
-          historicalRejections.push({
-            phase: tdExtractPrimaryPhase(clean) ?? secPhase,
-            candidateNum: rc.candidateNum,
-            rev: rc.rev,
-            commit: rCommit,
-            line: b.line,
-            summary: clean.slice(0, 140),
-          });
+      if (sub.level > 2) {
+        // Check level >= 3 heading itself for phase/candidate/state signals (e.g., "### 候选 #2 进展").
+        if (subCand && (!bodySignals.cand || candSortKey(subCand) >= candSortKey(bodySignals.cand))) {
+          if (
+            !bodySignals.cand ||
+            (bodySignals.cand.candidateNum === subCand.candidateNum && bodySignals.cand.rev === null && subCand.rev !== null)
+          ) {
+            bodySignals.cand = { candidateNum: subCand.candidateNum, rev: subCand.rev, line: sub.lineStart };
+          }
         }
-        continue;
+        for (const st of tdClassifyClauseStates(subTitle)) {
+          bodySignals.states.add(st);
+          if (bodySignals.stateLine === null) bodySignals.stateLine = sub.lineStart;
+        }
       }
-      if (isBackgroundBullet(clean)) {
-        continue;
+
+      for (const p of sub.paragraphs) {
+        const clean = stripMarkdownFormatting(p.text);
+        recordActiveLineSignals(clean, p.lineStart, subPhase, 'normal', false, Boolean(subCand));
       }
-      const isPrimaryRuling = /^(?:裁决|当前状态|当前结论)[：:]/.test(clean);
-      recordActiveLineSignals(clean, b.line, secPhase, isPrimaryRuling ? 'high' : 'normal', isPrimaryRuling);
+
+      for (const b of sub.bullets) {
+        const clean = stripMarkdownFormatting(b.text);
+        if (isStopSubheading) {
+          subsectionStopBullets.push({ text: clean, line: b.line });
+        }
+        if (/^验收范围[：:]/.test(clean) && !activeScopeBulletText) {
+          activeScopeBulletText = clean;
+          continue;
+        }
+        if (/^停点[：:]/.test(clean)) {
+          if (!activeStopBullet) activeStopBullet = { text: clean, line: b.line };
+          recordActiveLineSignals(clean, b.line, subPhase, 'normal', true);
+          continue;
+        }
+        if (/^历史退回/.test(clean)) {
+          const rc = tdExtractCandidate(clean);
+          if (rc) {
+            historicalRejections.push({
+              phase: tdExtractPrimaryPhase(clean) ?? subPhase,
+              candidateNum: rc.candidateNum,
+              rev: rc.rev,
+              commit: clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null,
+              line: b.line,
+              summary: clean.slice(0, 140),
+            });
+          }
+          continue;
+        }
+
+        const candEntry = candidateLedByLine.get(b.line);
+        if (candEntry) {
+          const refCand = h1Cand ?? metaCand;
+          const isStrictlyOlderThanEvolutionLatest = candEntry.key < maxCandidateKey;
+          const isOlderRejectedComparedToH1 =
+            candEntry.supersededOrRejected &&
+            refCand !== null &&
+            candSortKey(refCand) > candEntry.key;
+
+          if (isStrictlyOlderThanEvolutionLatest || isOlderRejectedComparedToH1) {
+            historicalRejections.push({
+              phase: tdExtractPrimaryPhase(clean) ?? candEntry.secPhase,
+              candidateNum: candEntry.cand.candidateNum,
+              rev: candEntry.cand.rev,
+              commit: clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null,
+              line: b.line,
+              summary: clean.slice(0, 140),
+            });
+            continue;
+          }
+          // Latest / active candidate entry: record with high candidate-commit precedence!
+          recordActiveLineSignals(clean, b.line, candEntry.secPhase, 'high', false, true);
+          continue;
+        }
+
+        if (isBackgroundBullet(clean)) {
+          continue;
+        }
+        const isPrimaryRuling = /^(?:裁决|当前状态|当前结论)[：:]/.test(clean);
+        recordActiveLineSignals(
+          clean,
+          b.line,
+          subPhase,
+          isPrimaryRuling ? 'high' : 'normal',
+          isPrimaryRuling,
+          isPrimaryRuling || Boolean(subCand),
+        );
+      }
     }
   }
 
-  // Also parse `## 下一项操作与停点` for stop points, responsible role, and active ruling target!
+  // Also parse `## 下一项操作与停点` (traversing its full subtree!) for stop points, responsible role & ruling target.
   let nextFirstRulingBullet: { text: string; line: number } | null = null;
-  if (nextSec) {
-    for (const b of nextSec.bullets) {
-      const clean = stripMarkdownFormatting(b.text);
-      stopPoints.push({
-        id: `tracedesk:stop:${b.line}`,
-        text: clean,
-        scope: 'docs/CURRENT_HANDOFF.md',
-        origin: 'project_record',
-        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${b.line}`, b.line, b.line, 'project_record')],
-      });
-      // Ignore pure future-stage prohibition / planning bullets when extracting current active subject.
-      const isFutureOnlyBullet = /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*(?:前置停点|将先开展|暂不启动)|未经(?:明确)?授权|不合入|不推送)/.test(
-        clean,
-      );
-      if (!isFutureOnlyBullet) {
-        if (!nextFirstRulingBullet) nextFirstRulingBullet = { text: clean, line: b.line };
-        recordActiveLineSignals(clean, b.line, null, 'normal', true);
-      }
-    }
-    for (const p of nextSec.paragraphs) {
-      const clean = stripMarkdownFormatting(p.text);
-      recordActiveLineSignals(clean, p.lineStart, null, 'normal', true);
-    }
-  } else if (activeStopBullet) {
+  const addedStopLines = new Set<number>();
+  const pushStopPoint = (text: string, line: number) => {
+    if (addedStopLines.has(line)) return;
+    addedStopLines.add(line);
     stopPoints.push({
-      id: `tracedesk:stop:${activeStopBullet.line}`,
-      text: activeStopBullet.text,
+      id: `tracedesk:stop:${line}`,
+      text,
       scope: 'docs/CURRENT_HANDOFF.md',
       origin: 'project_record',
-      citations: [
-        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${activeStopBullet.line}`, activeStopBullet.line, activeStopBullet.line, 'project_record'),
-      ],
+      citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${line}`, line, line, 'project_record')],
     });
+  };
+
+  if (nextSec) {
+    for (const sub of getAuthoritativeSubtree(nextSec)) {
+      for (const b of sub.bullets) {
+        const clean = stripMarkdownFormatting(b.text);
+        pushStopPoint(clean, b.line);
+        // Ignore pure future-stage prohibition / planning bullets when extracting current active subject.
+        const isFutureOnlyBullet = /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*(?:前置停点|将先开展|暂不启动)|未经(?:明确)?授权|不合入|不推送)/.test(
+          clean,
+        );
+        if (!isFutureOnlyBullet) {
+          if (!nextFirstRulingBullet) nextFirstRulingBullet = { text: clean, line: b.line };
+          recordActiveLineSignals(clean, b.line, null, 'normal', true, true);
+        }
+      }
+      for (const p of sub.paragraphs) {
+        const clean = stripMarkdownFormatting(p.text);
+        recordActiveLineSignals(clean, p.lineStart, null, 'normal', true);
+      }
+    }
+  }
+  for (const sb of subsectionStopBullets) {
+    pushStopPoint(sb.text, sb.line);
+  }
+  if (stopPoints.length === 0 && activeStopBullet) {
+    pushStopPoint(activeStopBullet.text, activeStopBullet.line);
   }
 
   // Check artifact section heading as fallback for rev / frozen code commit if matching current candidate.
@@ -2052,13 +2166,16 @@ function evaluateTraceDeskProject(
   ) {
     candidateRev = artifactCand.rev;
   }
-  let currentCodeCommit = bodySignals.codeCommit ?? metaCodeCommit ?? null;
+  let currentCodeCommit = bodySignals.candidateCodeCommit ?? metaCodeCommit ?? null;
   if (
     !currentCodeCommit &&
     artifactCodeCommit &&
     (!artifactCand || candidateNum === null || artifactCand.candidateNum === candidateNum)
   ) {
     currentCodeCommit = artifactCodeCommit;
+  }
+  if (!currentCodeCommit) {
+    currentCodeCommit = bodySignals.fallbackCodeCommit;
   }
   const verifyVerdict = bodySignals.verifyVerdict ?? metaVerifyVerdict;
   const subjectLabel = tdFormatSubject(currentPhase, candidateNum, candidateRev);
@@ -2264,12 +2381,17 @@ function evaluateTraceDeskProject(
   const archivedPhaseSet = new Set(historicalArchives.map((h) => h.phase));
   const futureSearchLines: { line: number; text: string }[] = [];
   if (nextSec) {
-    for (const b of nextSec.bullets) futureSearchLines.push({ line: b.line, text: stripMarkdownFormatting(b.text) });
-    for (const p of nextSec.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+    for (const sub of getAuthoritativeSubtree(nextSec)) {
+      for (const b of sub.bullets) futureSearchLines.push({ line: b.line, text: stripMarkdownFormatting(b.text) });
+      for (const p of sub.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+    }
   }
+  for (const sb of subsectionStopBullets) futureSearchLines.push(sb);
   if (activeStopBullet) futureSearchLines.push(activeStopBullet);
   for (const vs of visionSections) {
-    for (const p of vs.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+    for (const sub of getAuthoritativeSubtree(vs)) {
+      for (const p of sub.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+    }
   }
 
   for (const item of futureSearchLines) {

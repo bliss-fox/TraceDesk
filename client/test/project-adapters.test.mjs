@@ -1594,3 +1594,131 @@ test('P2A-13 · 旧快照评估器升级：保留 Candidate #2 (p2.1a-eval-v1) �
     dbDir.dispose();
   }
 });
+
+test('P2A-14 · 独立复验 C3 rev 1 四项缺陷回归（H-C3-1 演进补验/退回措辞与长行、H-C3-2 三级标题冲突与数据保真、M-C3-1 替代归档基线标题、L-C3-1 基线提交不劫持受测提交）', () => {
+  const evalMd = (md) => {
+    const fx = createTempDir('td-p2-c3r2-');
+    try {
+      writeFixtureFiles(fx.root, { 'docs/CURRENT_HANDOFF.md': md });
+      const prev = previewProjectScope(fx.root);
+      const r = readProjectScopeDoubleCheck(
+        fx.root,
+        fx.root,
+        makeProjectScope(prev, { profile: 'tracedesk', allowedPaths: ['docs/CURRENT_HANDOFF.md'], allowGit: false }),
+      );
+      assert.equal(r.ok, true);
+      return evaluateProjectBatch(r.batch, 'TraceDesk C3r2', 'synthetic_sample');
+    } finally {
+      fx.dispose();
+    }
+  };
+
+  // H-C3-1a (B1): H1 omits candidate #, C2 uses "负责人要求补验", C3 is latest active -> MUST show C3 & 5f00b5f, NOT C2!
+  {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 最终收尾，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选演进（候选 #1 → #2 → #3）**：
+  - **候选 #1（本地提交 \`e78d4b1\`，独立复验退回 \`REJECT\`）**：首轮退回。
+  - **候选 #2（本地提交 \`f746bc5\`，独立复验 \`ACCEPT\`，负责人要求补验）**：定向补验发现三版自识别问题。
+  - **候选 #3（本地提交 \`5f00b5f\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：修复并补验通过。
+`);
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.match(ov.stage.title, /P2\.1-A\s*候选\s*#3/);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '5f00b5f'));
+  }
+
+  // H-C3-1b (D1.3/D1.4/D1.5/B2/B4): Owner rulings ("负责人裁决补验", "负责人裁决退回", "负责人退回", "后由候选 #3 补充修复") & >100-char bullet
+  for (const c2Note of [
+    '本地提交 `f746bc5`，独立复验通过，但负责人裁决补验后转入下一候选',
+    '本地提交 `f746bc5`，负责人裁决退回',
+    '本地提交 `f746bc5`，负责人退回',
+    '本地提交 `f746bc5`，定向补验发现三版自识别问题，后由候选 #3 补充修复',
+    `本地提交 \`f746bc5\`，${'这是一段超过一百字符的详细背景说明用于验证不会因为前一百字符截断而遗漏退回标记'.repeat(3)}，最终已退回`,
+  ]) {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选 #2（${c2Note}）**：保留历史证据。
+- **候选 #3（本地提交 \`5f00b5f\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：修复全部缺陷。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P2.1-A 候选 #3（代码 \`5f00b5f\`）决定接受、补验或退回。
+`);
+    assert.equal(ov.hasBlockingConflict, false, `false conflict for C2 note: ${c2Note}`);
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '5f00b5f'));
+  }
+
+  // H-C3-2a (B3): Level-3 subsection declaring same-candidate REJECT MUST trigger H1-vs-body conflict!
+  {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点
+
+### 独立复验结果
+
+- **候选 #3（本地提交 \`5f00b5f\`，独立复验退回 \`REJECT\`）**：发现阻断缺陷。
+`);
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+  }
+
+  // H-C3-2b (D2.3): Level-3 subsections preserve tested_commit and stopPoints!
+  {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 候选 #2 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+### 候选 #2 进展
+
+- 冻结代码 \`d00d123\`，独立复验结论 \`ACCEPT\`。
+
+### 停点
+
+- 严禁未经授权合入 main。
+`);
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-2-awaiting-owner');
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === 'd00d123'));
+    assert.ok(ov.stopPoints.some((s) => s.text.includes('严禁未经授权合入 main')));
+  }
+
+  // M-C3-1 (D2.4): Alternate historical archive heading "## P1 已归档基线" must NOT cause false conflict!
+  {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选 #3（本地提交 \`5f00b5f\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：等待裁决。
+
+## P1 已归档基线（候选 #3 rev 2 · \`35ba83a\`）
+
+负责人已接受 P1 候选 #3 rev 2（代码 \`8eb7e6b\`）并合入 \`main\`（\`35ba83a\`）。
+`);
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.ok(ov.stage.stages.some((s) => s.stageId === 'P1' && s.status === 'limited_scope'));
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'signoff_commit' && i.value === '35ba83a'));
+  }
+
+  // L-C3-1 (B6): Earlier baseline commit mention MUST NOT hijack active candidate tested_commit!
+  {
+    const ov = evalMd(`# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- 本轮基于 P1 归档基线（代码提交 \`8eb7e6b\`）进行扩展，等待负责人最终裁决。
+- **候选 #3（本地提交 \`5f00b5f\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：修复并补验通过。
+`);
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '5f00b5f'));
+    assert.equal(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '8eb7e6b'), false);
+  }
+});
