@@ -116,13 +116,15 @@ Genesis 的公开交接由 `c198164` 更新到 `89fff27`，受测提交、产品
 
 ### P2.1-A 只读识别项目进度与下一步确立了哪些边界
 
-2026-12-20 · 第 4 版 P2.1-A（候选 #1 `e78d4b1` 退回 → 候选 #2 `f746bc5` 独立复验 `ACCEPT`，待负责人裁决） · 隔离公开只读副本（Genesis `2cbd2aa` / `89fff27` / `0ed6954`、ReplayDelta `27c730e` / `d50fee6`、TraceDesk `f340507` / `35ba83a`）与合成对抗测试（[project-adapters.test.mjs](../client/test/project-adapters.test.mjs)、[packaged-p2.test.mjs](../client/test/packaged-p2.test.mjs)）。在保留全部 P0/P1 流程与历史数据库迁移兼容（schema v1 → v2）的前提下，新增只读项目识别路径，并从实测与独立对抗复验沉淀五条长期约束：
+2026-12-20 · 第 4 版 P2.1-A（候选 #1 `e78d4b1` 退回 → 候选 #2 `f746bc5` 定向三版补验暴露自识别缺陷 → 候选 #3 rev 1 `5f00b5f` 独立复验退回 → 候选 #3 rev 2 `38c0a4e` 独立复验 `ACCEPT`，待负责人裁决） · 隔离公开只读副本（Genesis `2cbd2aa` / `89fff27` / `0ed6954`、ReplayDelta `27c730e` / `d50fee6`、TraceDesk `f340507` / `35ba83a` / `3630eff`）与合成对抗测试（[project-adapters.test.mjs](../client/test/project-adapters.test.mjs)、[packaged-p2.test.mjs](../client/test/packaged-p2.test.mjs)）。在保留全部 P0/P1 流程与历史数据库迁移兼容（schema v1 → v2）的前提下，新增只读项目识别路径，并从实测与多轮独立对抗复验沉淀七条长期约束：
 
 1. **隔离 Git 配置与 Windows `core.autocrlf` 误脏**：禁用系统/全局 Git 配置以阻断外部 hook/filter 时，Windows 默认 `core.autocrlf=true` 也会被屏蔽，导致无 `.gitattributes` 的干净检出被误报为 `dirty`。须仅在仓库未显式配置 `autocrlf` 时读取宿主单一枚举值（`true`/`false`/`input`）并以 `-c core.autocrlf=<val>` 透传，同时继续保持 `GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=NUL` 与仓库 `filter.*`/`[include]` 拦截。
 2. **双向跨来源冲突与当前通过阶段核对**：仅检查“交接超前于放行表”会漏检“放行表已记通过/M3 而交接仍记待独立验收或已退回”的反向矛盾（候选 #1 `SS-1`）；且当后续阶段为“未启动”时，必须同时核对当前“通过”阶段自身的独立放行摘要（`H-2`）。文档内链接仅作数据，不得自动扩大读取清单；遇到越界或非约定链接（如 `../../secret.md`）必须阻断自动晋级，未获准读取签署文件时不得硬编码宣称“已完成声明一致性核对”（`M-1`）。
 3. **版本化依据防串版**：为获准保留历史的项目保存按 `(workspace_id, snapshot_id, relative_path)` 隔离的正文快照，打开旧快照依据时实时比对当前磁盘 SHA-256 并在文件已变时显式警示；关闭正文保留且现文件已变时，拒绝以现文件冒充历史原件，且关闭 `allowRetainHistory` 时立即清除旧正文并执行 `VACUUM`（`L-2`）。
 4. **撤权后原始 SQLite 字节零残留**：完全撤权与脱敏保留均须擦除 `workspaces.label`（防目录基名泄漏）、`project_scope_json`（防 `directoryHint` 泄漏）、`project_snapshot_blobs`、`versionContext.identities[*].citation.excerpt`、原始正文与个人备注，并执行 `VACUUM`（`H-1`）；恢复备份后的 `reauth_required` 态同样拦截个人确认的写入与撤销（`L-1`）。
-5. **非锁根监听与隔离打包**：普通无 Git 仓库的根目录文件改用无句柄锁定的 `fs.watchFile`（`L-3`），避免 Windows 锁死根目录；P2.1-A 打包输出独立隔离到 `client/out/p2.1-a-release/` 与 `client/out/p2.1-a-test-build/`，不覆盖已归档的 P1 产物。
+5. **非锁根监听与隔离打包**：普通无 Git 仓库的根目录文件改用无句柄锁定的 `fs.watchFile`（`L-3`），避免 Windows 锁死根目录；每个候选的打包输出必须独立隔离（P1 归档 `client/out/release/`、P2.1-A 候选 #2 `client/out/p2.1-a-release/` 与 `client/out/p2.1-a-test-build/`、P2.1-A 候选 #3 `client/out/p2.1-a-c3-release/` 与 `client/out/p2.1-a-c3-test-build/`），绝不覆盖旧候选或已归档产物。
+6. **自身交接解析必须结构化泛化，禁止全文命中硬编码**：P2.1-A 候选 #2（`f746bc5`）在读取自身交接 `3630eff` 时，因仅按 `负责人裁决与 P1 归档结论` 与全文 `待负责人裁决` 二分，将 `P2.1-A 候选 #2` 错写成 `P1 候选 #3`、宣称 `P2 未启动`、丢失 `f746bc5` 冻结代码并错引 30 分钟长测行。候选 #3（`5f00b5f` → rev 2 `38c0a4e`）改为按 H1、H1 元数据、完整 H2/H3+ 子树、候选演进序（以最新非替代候选为准，识别官方 `补验`/`退回`/`补充修复` 措辞与任意行长）、历史归档基线、历史退回记录与未来停点分层解析；显式阻断标题与正文状态/阶段/候选号冲突及关键身份缺失，排除代码块/引用块/示例区，基线代码引用不劫持当前受测提交，且 30 分钟长测边界恒定限定于 `P1 候选 #2 (b4cc808)`。
+7. **评估器升级须按版本触发只增重评，不改指纹语义也不越权恢复**：若仅比对 `batch.fingerprint !== lastSnap.fingerprint`，旧评估器生成的错误快照在材料、HEAD 与授权均未变时不会被新版本纠正。候选 #3 递增 `PROJECT_EVALUATOR_VERSION`（`p2.1a-eval-v1` → `p2.1a-eval-v2`）并在 [store.ts](../client/src/core/store.ts) 中同时判定 `lastSnap?.evaluatorVersion !== PROJECT_EVALUATOR_VERSION`：活跃工作区首次启动/核对即保留旧快照原文与旧判断并追加新纠偏快照，后续连续刷新保持幂等零重复；已撤权、已暂停与备份恢复后待重授权工作区继续受保护，绝不因评估器升级重新启用目录访问。
 
 <a id="move"></a>
 
