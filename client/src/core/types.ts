@@ -1,6 +1,7 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const EVALUATOR_VERSION = 'p1-eval-v1';
-export const PROJECT_EVALUATOR_VERSION = 'p2.1a-eval-v3';
+export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v1';
+export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v1';
 export const SCOPE_VERSION = 'p1-scope-v1';
 export const PROJECT_SCOPE_VERSION = 'p2.1a-scope-v1';
 
@@ -609,6 +610,7 @@ export type WorkspaceSummary = {
   workspace: WorkspaceRecord;
   latestReview: ReviewSnapshot | null;
   latestProjectSnapshot: ProjectSnapshot | null;
+  latestWorktreeSnapshot?: ProjectWorktreeSnapshot | null;
   latestCheck: CollectionCheck | null;
   reviewCount: number;
   projectSnapshotCount: number;
@@ -644,4 +646,569 @@ export type RuntimeHealth = {
 export type AppStatePayload = {
   runtime: RuntimeHealth;
   workspaces: WorkspaceSummary[];
+};
+
+// ============================
+// P2.1-B: Worktrees, Tasks & Deliveries
+// ============================
+
+export type WorkflowMode =
+  | 'main_single_writer'
+  | 'short_task_branch'
+  | 'direct_doc_edit'
+  | 'special_agreement'
+  | 'unspecified';
+
+export type EpistemicLevel =
+  | 'machine_measured'
+  | 'project_record'
+  | 'user_specified'
+  | 'revocable_suggestion'
+  | 'unknown'
+  | 'conflict';
+
+export type WorktreeRoleHint = 'formal_writer' | 'readonly_verifier' | 'mainline_ref' | 'other';
+
+export type DeliveryPackageType = 'release' | 'test_build' | 'code_only' | 'other';
+
+export type DeliveryArtifactRole =
+  | 'release_exe'
+  | 'release_asar'
+  | 'test_exe'
+  | 'test_asar'
+  | 'binary'
+  | 'library'
+  | 'doc'
+  | 'other';
+
+export type TaskBindingAction =
+  | 'bind_commit_only'
+  | 'track_round_here'
+  | 'new_local_task'
+  | 'discussion_only'
+  | 'defer_binding'
+  | 'split_task'
+  | 'correct_binding'
+  | 'undo_binding';
+
+export type AuthorizedWorktreeEntry = {
+  worktreeKey: string;
+  alias: string;
+  rootPath: string;
+  realRootPath: string;
+  expectedRepoInstanceId: string | null;
+  expectedAdminId: string | null;
+  roleHint: WorktreeRoleHint;
+  allowContentRead: boolean;
+  allowDeliveryFiles: boolean;
+  reauthRequired?: boolean;
+  authorizedAt: string;
+};
+
+export type ManualDeliveryFileSpec = {
+  id: string;
+  label: string;
+  relativePath: string;
+  packageType: DeliveryPackageType;
+  role: DeliveryArtifactRole;
+  expectedSha256: string | null;
+  worktreeKey: string | null;
+  notes: string;
+};
+
+export type RemoteVerificationReceipt = {
+  id: string;
+  source: string;
+  remoteName: string;
+  targetRef: string;
+  fullOid: string;
+  verifiedAt: string;
+  note: string;
+};
+
+export type ProjectWorktreeConfig = {
+  workspaceId: string;
+  allowWorktreeRegistry: boolean;
+  allowWorktreeHistory: boolean;
+  allowDeliveryFiles: boolean;
+  historyLimit: number;
+  mainlineRef: string;
+  workflowMode: WorkflowMode;
+  formalBasisWorktreeKey: string | null;
+  viewingWorktreeKey: string | null;
+  authorizedWorktrees: AuthorizedWorktreeEntry[];
+  deliveryManifestPaths: string[];
+  manualDeliveryFiles: ManualDeliveryFileSpec[];
+  remoteReceipts: RemoteVerificationReceipt[];
+  updatedAt: string;
+};
+
+export type WorktreeRegistryEntry = {
+  adminId: string;
+  isMainWorktree: boolean;
+  isPrimaryWorkspace: boolean;
+  registeredPath: string;
+  suggestedAlias: string;
+  headRef: string | null;
+  headBranch: string | null;
+  headOid: string | null;
+  detached: boolean;
+  locked: boolean;
+  alreadyAuthorized: boolean;
+  authorizedWorktreeKey: string | null;
+  registryNote: string;
+};
+
+export type WorktreeRegistryPreview = {
+  workspaceId: string;
+  isGitRepo: boolean;
+  gitAuthorized: boolean;
+  repoInstanceId: string | null;
+  commonDirHint: string | null;
+  primaryAdminId: string | null;
+  entries: WorktreeRegistryEntry[];
+  uncheckedOutBranches: { branch: string; oid: string | null }[];
+  detectedWorkflowMode: WorkflowMode;
+  detectedWorkflowReason: string;
+  privacyBoundaryNotes: string[];
+  fallbackManualPickReason: string | null;
+  error: string | null;
+};
+
+export type CommitComparison = {
+  repoInstanceId: string;
+  baseLabel: string;
+  baseRef: string;
+  baseOid: string | null;
+  targetLabel: string;
+  targetRef: string;
+  targetOid: string | null;
+  mainOnlyCount: number | null;
+  targetOnlyCount: number | null;
+  directionSummary: string;
+  mainContainsTarget: boolean | null;
+  targetContainsMain: boolean | null;
+  canFastForwardMainToTarget: boolean | null;
+  diverged: boolean;
+  noCommonHistory: boolean;
+  shallowHistory: boolean;
+  commonAncestorOid: string | null;
+  sameTreeAsBase: boolean | null;
+  scopedTrees: {
+    subpath: string;
+    baseTree: string | null;
+    targetTree: string | null;
+    sameTree: boolean | null;
+  }[];
+  note: string;
+  error: string | null;
+};
+
+export type WorktreeWorkingCopy = {
+  known: boolean;
+  clean: boolean | null;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictedCount: number;
+  stagedPaths: string[];
+  unstagedPaths: string[];
+  untrackedPaths: string[];
+  conflictedPaths: string[];
+  statusDigest: string | null;
+  note: string;
+};
+
+export type WorktreeSampleState = {
+  worktreeKey: string;
+  alias: string;
+  adminId: string | null;
+  isMainWorktree: boolean;
+  isPrimaryWorkspace: boolean;
+  authorizationState:
+    | 'authorized'
+    | 'registry_only'
+    | 'reauth_required'
+    | 'offline'
+    | 'identity_mismatch'
+    | 'unsafe_config';
+  repoInstanceId: string | null;
+  sameRepoInstance: boolean;
+  sampledAt: string;
+  headOid: string | null;
+  branch: string | null;
+  detached: boolean;
+  unbornHead: boolean;
+  workingCopy: WorktreeWorkingCopy;
+  backupBasis: 'committed_clean' | 'uncommitted_no_backup' | 'unknown';
+  vsMainline: CommitComparison | null;
+  roleHint: WorktreeRoleHint;
+  error: string | null;
+};
+
+export type BoundedHistoryEntry = {
+  oid: string;
+  shortOid: string;
+  parents: string[];
+  authoredAt: string;
+  subject: string;
+};
+
+export type ProjectTaskStatus =
+  | 'active'
+  | 'awaiting_verification'
+  | 'awaiting_owner'
+  | 'accepted'
+  | 'accepted_limited'
+  | 'paused'
+  | 'discussion_only'
+  | 'archived';
+
+export type ProjectTaskRecord = {
+  taskId: string;
+  workspaceId: string;
+  projectTaskKey: string;
+  title: string;
+  deliveryGoal: string;
+  roundLabel: string;
+  workflowMode: WorkflowMode;
+  status: ProjectTaskStatus;
+  formalWriterWorktreeKey: string | null;
+  formalWriterTool: string | null;
+  formalWriterStopped: boolean;
+  stopPoints: string[];
+  origin: EpistemicLevel;
+  createdAt: string;
+  updatedAt: string;
+  archived: boolean;
+};
+
+export type ProjectTaskBindingRecord = {
+  id: number;
+  workspaceId: string;
+  taskId: string | null;
+  action: TaskBindingAction;
+  worktreeKey: string | null;
+  commitOid: string | null;
+  branchName: string | null;
+  handoffPath: string | null;
+  note: string;
+  epistemicLevel: EpistemicLevel;
+  active: boolean;
+  supersededBy: number | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DeliveryBuildInputs = {
+  sourceCommit: string | null;
+  workingTreeScope: string | null;
+  config: string | null;
+  dependencies: string[];
+  targetPlatform: string | null;
+  buildId: string | null;
+  builtAt: string | null;
+};
+
+export type DeliveryArtifactSpec = {
+  id: string;
+  label: string;
+  role: DeliveryArtifactRole;
+  packageType: DeliveryPackageType;
+  relativePath: string;
+  expectedSha256: string | null;
+  sizeBytes?: number | null;
+  loadedBy?: string | null;
+  historicalRetained?: boolean;
+  notes?: string;
+};
+
+export type DeliveryOwnerDecision = {
+  status: 'undecided' | 'accepted_limited' | 'accepted' | 'reverify' | 'rejected';
+  owner: string | null;
+  decidedAt: string | null;
+  scopeNote: string | null;
+  expiresAt: string | null;
+};
+
+export type ProjectCandidateRecord = {
+  candidateId: string;
+  workspaceId: string;
+  taskId: string | null;
+  roundLabel: string;
+  candidateLabel: string;
+  revisionLabel: string;
+  ruleVersion: string | null;
+  baselineCommit: string | null;
+  frozenCodeCommit: string | null;
+  workingCopyScope: string;
+  integrationCommit: string | null;
+  handoffCommit: string | null;
+  signoffOrArchiveCommit: string | null;
+  buildInputs: DeliveryBuildInputs | null;
+  artifacts: DeliveryArtifactSpec[];
+  ownerDecision: DeliveryOwnerDecision | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DeliveryRunInput = {
+  candidateId?: string | null;
+  projectNs: string;
+  sourceNs: string;
+  runId: string | null;
+  batchId: string | null;
+  contentSha256: string;
+  loadedArtifacts: string[];
+  verdict: 'pass' | 'fail' | 'blocked' | 'unverified';
+  method: 'direct_run' | 'material_review' | 'forwarded_report';
+  forwardedBy: string[];
+  worktreeReusePermitted: boolean;
+  scopeNote: string;
+};
+
+export type DeliveryRunRecord = {
+  id: number;
+  workspaceId: string;
+  candidateId: string | null;
+  projectNs: string;
+  sourceNs: string;
+  runId: string | null;
+  batchId: string | null;
+  contentSha256: string;
+  loadedArtifacts: string[];
+  verdict: 'pass' | 'fail' | 'blocked' | 'unverified';
+  method: 'direct_run' | 'material_review' | 'forwarded_report';
+  forwardedBy: string[];
+  importCount: number;
+  worktreeReusePermitted: boolean;
+  scopeNote: string;
+  conflictFlag: boolean;
+  conflictDetail: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DeliveryArtifactDiskCheck = {
+  worktreeKey: string;
+  worktreeAlias: string;
+  status:
+    | 'matched'
+    | 'missing_at_path'
+    | 'hash_mismatch'
+    | 'unauthorized_worktree'
+    | 'delivery_unpermitted'
+    | 'unstable_mid_read'
+    | 'read_error';
+  actualSha256: string | null;
+  sizeBytes: number | null;
+  mtimeIso: string | null;
+  sampledAt: string;
+  reason: string | null;
+};
+
+export type DeliveryArtifactVerification = {
+  artifact: DeliveryArtifactSpec;
+  sourceOrigin: string;
+  sourceClaimSummary: string;
+  diskChecks: DeliveryArtifactDiskCheck[];
+  matchedWorktreeKeys: string[];
+  coverageNote: string;
+  loadedRecordStatus: 'verified' | 'mismatch' | 'unrecorded';
+  loadedRecordDetail: string;
+  reviewStatus: 'verified' | 'mismatch' | 'missing_in_authorized_trees' | 'unverified_gap';
+  gaps: string[];
+};
+
+export type DeliveryStatusAxes = {
+  versionComparison: { status: string; detail: string; epistemic: EpistemicLevel };
+  ownerDecision: {
+    status: 'undecided' | 'accepted_limited' | 'accepted' | 'reverify' | 'rejected';
+    detail: string;
+    epistemic: EpistemicLevel;
+  };
+  mainlineInclusion: {
+    status: 'included_in_main' | 'not_in_main' | 'same_tree_different_commit' | 'unknown';
+    detail: string;
+    epistemic: EpistemicLevel;
+  };
+  remoteVerification: {
+    status: 'verified_by_receipt' | 'receipt_stale' | 'not_checked_offline';
+    detail: string;
+    receiptId: string | null;
+    epistemic: EpistemicLevel;
+  };
+  releaseStatus: {
+    status: 'published_recorded' | 'not_published' | 'unknown';
+    detail: string;
+    epistemic: EpistemicLevel;
+  };
+  recoverableBackup: {
+    status: 'verified_local_backup' | 'committed_in_git' | 'uncommitted_no_backup' | 'missing_source';
+    detail: string;
+    epistemic: EpistemicLevel;
+  };
+};
+
+export type DeliveredVsNowComparison = {
+  candidateId: string;
+  candidateLabel: string;
+  deliveredCommit: string | null;
+  currentCommit: string | null;
+  branchAdvancedBy: number | null;
+  historyRewritten: boolean;
+  codeTreeUnchanged: boolean | null;
+  worktreeDirtyNow: boolean | null;
+  artifactDriftCount: number;
+  summary: string;
+};
+
+export type SanitizedHandoffLocator = {
+  projectLabel: string;
+  taskKey: string | null;
+  roundLabel: string | null;
+  candidateLabel: string | null;
+  revisionLabel: string | null;
+  fullCommitOid: string | null;
+  worktreeAlias: string | null;
+  packageType: DeliveryPackageType | 'none';
+  verifiedDigests: {
+    label: string;
+    packageType: DeliveryPackageType;
+    sha256Prefix: string;
+    worktreeAlias: string;
+  }[];
+  gaps: string[];
+  previewText: string;
+};
+
+export type ReverseFileLookupResult = {
+  worktreeKey: string;
+  worktreeAlias: string;
+  relativePath: string;
+  readable: boolean;
+  actualSha256: string | null;
+  sizeBytes: number | null;
+  reason: string | null;
+  matches: {
+    source: string;
+    candidateLabel: string;
+    packageType: DeliveryPackageType;
+    role: DeliveryArtifactRole;
+    expectedPath: string;
+    pathMatches: boolean;
+    runsSummary: string;
+    decisionSummary: string;
+    receiptSummary: string;
+  }[];
+  samePathHashCollisions: {
+    source: string;
+    candidateLabel: string;
+    expectedSha256: string;
+    actualSha256: string;
+  }[];
+  unmatchedNote: string | null;
+};
+
+export type WorktreeRelationRecord = {
+  sourceId: string;
+  targetId: string;
+  relationType: string;
+  epistemic: EpistemicLevel;
+  evidenceLocator: string;
+  sourceVersion: string | null;
+  permissionDependency: string;
+  verified: boolean;
+  note: string;
+};
+
+export type ProjectWorktreeOverview = {
+  sampledAt: string;
+  evaluatorVersion: string;
+  repoInstanceId: string | null;
+  workflowMode: WorkflowMode;
+  workflowReason: string;
+  mainlineRef: string;
+  mainlineOid: string | null;
+  viewingWorktreeKey: string;
+  formalBasisWorktreeKey: string;
+  primarySummary: {
+    viewingLocationLabel: string;
+    formalWriterLabel: string;
+    formalWriterWorktreeKey: string | null;
+    formalWriterConflict: string | null;
+    recommendedVerifyCodeOid: string | null;
+    recommendedVerifyPackage: {
+      packageType: DeliveryPackageType | 'none';
+      worktreeKey: string | null;
+      worktreeAlias: string | null;
+      label: string;
+      basis: string;
+      unverifiedGaps: string[];
+    };
+    uncommittedWithoutBackupCount: number;
+    uncommittedSummary: string;
+    relativeToMainlineSummary: string;
+    latestDeliverySummary: string;
+    minimalGaps: string[];
+    nextUserDecisions: string[];
+  };
+  worktrees: WorktreeSampleState[];
+  uncheckedOutBranches: { branch: string; oid: string | null }[];
+  statusAxes: DeliveryStatusAxes;
+  deliveredVsNow: DeliveredVsNowComparison | null;
+  deliveries: DeliveryArtifactVerification[];
+  deliveryByPackageType: {
+    release: DeliveryArtifactVerification[];
+    testBuild: DeliveryArtifactVerification[];
+    other: DeliveryArtifactVerification[];
+  };
+  runsSummary: {
+    uniqueRunCount: number;
+    totalForwardCount: number;
+    conflictCount: number;
+    missingIdentityCount: number;
+    unpermittedCrossTreeCount: number;
+    runs: DeliveryRunRecord[];
+  };
+  tasks: ProjectTaskRecord[];
+  bindings: ProjectTaskBindingRecord[];
+  candidates: ProjectCandidateRecord[];
+  relations: WorktreeRelationRecord[];
+  cluesOnly: { kind: string; text: string; note: string }[];
+  gaps: {
+    id: string;
+    severity: 'info' | 'warn' | 'blocker';
+    title: string;
+    reason: string;
+    epistemic: EpistemicLevel;
+    minimalAction: string;
+  }[];
+  handoffLocator: SanitizedHandoffLocator;
+  history: {
+    authorized: boolean;
+    limit: number;
+    truncated: boolean;
+    shallow: boolean;
+    commits: BoundedHistoryEntry[];
+  };
+  permissionsSnapshot: {
+    allowGit: boolean;
+    allowWorktreeRegistry: boolean;
+    allowWorktreeHistory: boolean;
+    allowDeliveryFiles: boolean;
+    authorizedWorktreeCount: number;
+  };
+};
+
+export type ProjectWorktreeSnapshot = {
+  id: number;
+  workspaceId: string;
+  authGeneration: number;
+  fingerprint: string;
+  via: CheckVia;
+  evaluatorVersion: string;
+  createdAt: string;
+  overview: ProjectWorktreeOverview;
+  sanitizedOnly?: boolean;
 };

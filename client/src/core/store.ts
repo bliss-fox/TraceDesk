@@ -21,12 +21,16 @@ import {
   type ProjectReadBatch,
 } from './project-scope.js';
 import { readBoundedFileInScope, sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
+import { defaultWorktreeConfig } from './worktree-domain.js';
+import { clampHistoryLimit, isSafeGitRefInput, validateSiblingWorktreeCandidate } from './worktree-git.js';
 import {
   EVALUATOR_VERSION,
   PROJECT_EVALUATOR_VERSION,
   PROJECT_SCOPE_VERSION,
   SCHEMA_VERSION,
   SCOPE_VERSION,
+  WORKTREE_EVALUATOR_VERSION,
+  type AuthorizedWorktreeEntry,
   type BackupListItem,
   type BackupManifest,
   type BackupStatus,
@@ -36,6 +40,14 @@ import {
   type DecisionDraft,
   type DecisionKind,
   type DecisionRecord,
+  type DeliveryArtifactSpec,
+  type DeliveryBuildInputs,
+  type DeliveryOwnerDecision,
+  type DeliveryRunInput,
+  type DeliveryRunRecord,
+  type EpistemicLevel,
+  type ManualDeliveryFileSpec,
+  type ProjectCandidateRecord,
   type ProjectConfirmationChoice,
   type ProjectConfirmationRecord,
   type ProjectEvidenceView,
@@ -43,14 +55,24 @@ import {
   type ProjectProfile,
   type ProjectScopeConfig,
   type ProjectSnapshot,
+  type ProjectTaskBindingRecord,
+  type ProjectTaskRecord,
+  type ProjectTaskStatus,
+  type ProjectWorktreeConfig,
+  type ProjectWorktreeOverview,
+  type ProjectWorktreeSnapshot,
   type ReconcileResult,
+  type RemoteVerificationReceipt,
   type ReviewSnapshot,
   type Run,
   type SourceClass,
+  type TaskBindingAction,
+  type WorkflowMode,
   type WorkspaceKind,
   type WorkspaceRecord,
   type WorkspaceSummary,
   type WorktreeIdentity,
+  type WorktreeRoleHint,
 } from './types.js';
 
 function nowIso(): string {
@@ -349,6 +371,120 @@ export class TraceDeskStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_project_confirmations_ws ON project_confirmations(workspace_id, id);
+
+      -- P2.1-B worktree, task & delivery tables (schema v3, additive, zero loosening of v1/v2 permissions).
+      CREATE TABLE IF NOT EXISTS project_worktree_configs (
+        workspace_id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS project_worktree_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        via TEXT NOT NULL,
+        evaluator_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        overview_json TEXT NOT NULL,
+        sanitized_only INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_wt_snapshots_ws ON project_worktree_snapshots(workspace_id, id);
+
+      CREATE TABLE IF NOT EXISTS project_tasks (
+        task_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_task_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        delivery_goal TEXT NOT NULL,
+        round_label TEXT NOT NULL,
+        workflow_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        formal_writer_worktree_key TEXT,
+        formal_writer_tool TEXT,
+        formal_writer_stopped INTEGER NOT NULL DEFAULT 0,
+        stop_points_json TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_tasks_ws ON project_tasks(workspace_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS project_task_bindings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT,
+        action TEXT NOT NULL,
+        worktree_key TEXT,
+        commit_oid TEXT,
+        branch_name TEXT,
+        handoff_path TEXT,
+        note TEXT NOT NULL,
+        epistemic_level TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        superseded_by INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_task_bindings_ws ON project_task_bindings(workspace_id, id);
+
+      CREATE TABLE IF NOT EXISTS project_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT,
+        round_label TEXT NOT NULL,
+        candidate_label TEXT NOT NULL,
+        revision_label TEXT NOT NULL,
+        rule_version TEXT,
+        baseline_commit TEXT,
+        frozen_code_commit TEXT,
+        working_copy_scope TEXT NOT NULL,
+        integration_commit TEXT,
+        handoff_commit TEXT,
+        signoff_or_archive_commit TEXT,
+        build_inputs_json TEXT,
+        artifacts_json TEXT NOT NULL,
+        owner_decision_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_candidates_ws ON project_candidates(workspace_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS project_delivery_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        candidate_id TEXT,
+        project_ns TEXT NOT NULL,
+        source_ns TEXT NOT NULL,
+        run_id TEXT,
+        batch_id TEXT,
+        content_sha256 TEXT NOT NULL,
+        loaded_artifacts_json TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        method TEXT NOT NULL,
+        forwarded_by_json TEXT NOT NULL,
+        import_count INTEGER NOT NULL DEFAULT 1,
+        worktree_reuse_permitted INTEGER NOT NULL DEFAULT 0,
+        scope_note TEXT NOT NULL,
+        conflict_flag INTEGER NOT NULL DEFAULT 0,
+        conflict_detail TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_delivery_runs_ws ON project_delivery_runs(workspace_id, id);
     `);
 
     // Idempotent column migrations for P1 databases & backups.
@@ -382,6 +518,11 @@ export class TraceDeskStore {
         'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       )
       .run('project_evaluator_version', PROJECT_EVALUATOR_VERSION);
+    this.db
+      .prepare(
+        'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run('worktree_evaluator_version', WORKTREE_EVALUATOR_VERSION);
   }
 
   getSqliteInfo(): { sqliteVersion: string; journalMode: string } {
@@ -880,16 +1021,22 @@ export class TraceDeskStore {
         ws.workspaceId,
       );
 
-    // Always purge local evidence caches, raw run copies, source revisions, drafts, and P2 raw snapshot text blobs.
+    // Always purge local evidence caches, raw run copies, source revisions, drafts, P2 raw snapshot blobs, and P2.1-B worktree configs/paths.
     this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(ws.workspaceId);
     this.db.prepare('DELETE FROM run_variants WHERE workspace_id = ?').run(ws.workspaceId);
     this.db.prepare('DELETE FROM source_revisions WHERE workspace_id = ?').run(ws.workspaceId);
     this.db.prepare('DELETE FROM project_snapshot_blobs WHERE workspace_id = ?').run(ws.workspaceId);
+    this.db.prepare('DELETE FROM project_worktree_configs WHERE workspace_id = ?').run(ws.workspaceId);
 
     if (!retainSanitized) {
       this.db.prepare('DELETE FROM reviews WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM project_snapshots WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM project_confirmations WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_worktree_snapshots WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_tasks WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_task_bindings WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_candidates WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_delivery_runs WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(ws.workspaceId);
@@ -974,6 +1121,74 @@ export class TraceDeskStore {
 
       this.db
         .prepare("UPDATE project_confirmations SET note = '[sanitized]' WHERE workspace_id = ?")
+        .run(ws.workspaceId);
+
+      // Scrub P2.1-B snapshots, tasks, bindings, candidates & runs on sanitized revoke so zero paths/notes/prose leak!
+      const wtSnapRows = this.db
+        .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
+        .all(ws.workspaceId) as { id: number; overview_json: string }[];
+      const updWtSnap = this.db.prepare(
+        'UPDATE project_worktree_snapshots SET overview_json = ?, sanitized_only = 1 WHERE id = ?',
+      );
+      for (const row of wtSnapRows) {
+        const ov = parseJson<ProjectWorktreeOverview>(row.overview_json);
+        ov.primarySummary.viewingLocationLabel = '[sanitized]';
+        ov.primarySummary.formalWriterLabel = '[sanitized]';
+        ov.primarySummary.formalWriterConflict = ov.primarySummary.formalWriterConflict ? '[sanitized conflict]' : null;
+        ov.primarySummary.uncommittedSummary = '[sanitized]';
+        ov.primarySummary.latestDeliverySummary = '[sanitized]';
+        ov.primarySummary.recommendedVerifyPackage = {
+          packageType: ov.primarySummary.recommendedVerifyPackage.packageType,
+          worktreeKey: null,
+          worktreeAlias: '[sanitized]',
+          label: '[sanitized]',
+          basis: '[sanitized after revocation]',
+          unverifiedGaps: [],
+        };
+        ov.primarySummary.minimalGaps = ov.primarySummary.minimalGaps.map(() => '[sanitized gap]');
+        ov.primarySummary.nextUserDecisions = [];
+        ov.worktrees = [];
+        ov.uncheckedOutBranches = [];
+        ov.deliveries = [];
+        ov.deliveryByPackageType = { release: [], testBuild: [], other: [] };
+        ov.tasks = [];
+        ov.bindings = [];
+        ov.candidates = [];
+        ov.relations = [];
+        ov.cluesOnly = [];
+        ov.gaps = ov.gaps.map((g) => ({
+          ...g,
+          title: '[sanitized]',
+          reason: '[sanitized after revocation]',
+          minimalAction: '[sanitized]',
+        }));
+        ov.handoffLocator = {
+          projectLabel: scrubbedLabel,
+          taskKey: null,
+          roundLabel: null,
+          candidateLabel: null,
+          revisionLabel: null,
+          fullCommitOid: null,
+          worktreeAlias: null,
+          packageType: 'none',
+          verifiedDigests: [],
+          gaps: [],
+          previewText: '[sanitized after revocation]',
+        };
+        ov.history = { authorized: false, limit: 0, truncated: false, shallow: false, commits: [] };
+        updWtSnap.run(JSON.stringify(ov), row.id);
+      }
+      this.db
+        .prepare("UPDATE project_tasks SET title = '[sanitized]', delivery_goal = '[sanitized]', formal_writer_worktree_key = NULL, formal_writer_tool = NULL, stop_points_json = '[]' WHERE workspace_id = ?")
+        .run(ws.workspaceId);
+      this.db
+        .prepare("UPDATE project_task_bindings SET worktree_key = NULL, branch_name = NULL, handoff_path = NULL, note = '[sanitized]' WHERE workspace_id = ?")
+        .run(ws.workspaceId);
+      this.db
+        .prepare("UPDATE project_candidates SET artifacts_json = '[]', build_inputs_json = NULL WHERE workspace_id = ?")
+        .run(ws.workspaceId);
+      this.db
+        .prepare("UPDATE project_delivery_runs SET scope_note = '[sanitized]', conflict_detail = CASE WHEN conflict_detail IS NOT NULL THEN '[sanitized]' ELSE NULL END WHERE workspace_id = ?")
         .run(ws.workspaceId);
 
       this.db
@@ -1096,6 +1311,23 @@ export class TraceDeskStore {
                WHERE workspace_id = ?`,
             )
             .run(nextGen, now, ws.workspaceId);
+
+          // Also disarm all sibling authorized worktrees so none can be read/watched until re-authorized!
+          const wtCfgRow = this.db
+            .prepare('SELECT config_json FROM project_worktree_configs WHERE workspace_id = ?')
+            .get(ws.workspaceId) as { config_json: string } | undefined;
+          if (wtCfgRow) {
+            const cfg = parseJson<ProjectWorktreeConfig>(wtCfgRow.config_json);
+            cfg.authorizedWorktrees = (cfg.authorizedWorktrees ?? []).map((aw) => ({
+              ...aw,
+              reauthRequired: true,
+            }));
+            cfg.updatedAt = now;
+            this.db
+              .prepare('UPDATE project_worktree_configs SET config_json = ?, updated_at = ? WHERE workspace_id = ?')
+              .run(JSON.stringify(cfg), now, ws.workspaceId);
+          }
+
           disarmedWorkspaceCount += 1;
         }
       }
@@ -2088,7 +2320,9 @@ export class TraceDeskStore {
       const manifest = JSON.parse(readFileSync(lastManifestPath, 'utf8')) as BackupManifest;
       if (
         manifest.dbSha256 !== lastBackupSha256 ||
-        (manifest.schemaVersion !== SCHEMA_VERSION && manifest.schemaVersion !== 1)
+        (manifest.schemaVersion !== SCHEMA_VERSION &&
+          manifest.schemaVersion !== 2 &&
+          manifest.schemaVersion !== 1)
       ) {
         return {
           verified: false,
@@ -2298,7 +2532,11 @@ export class TraceDeskStore {
         return { ok: false, reason: 'backup_or_manifest_missing' };
       }
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as BackupManifest;
-      if (manifest.schemaVersion !== SCHEMA_VERSION && manifest.schemaVersion !== 1) {
+      if (
+        manifest.schemaVersion !== SCHEMA_VERSION &&
+        manifest.schemaVersion !== 2 &&
+        manifest.schemaVersion !== 1
+      ) {
         return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
       }
       const actualSha = sha256(readFileSync(backupPath));
@@ -2669,9 +2907,15 @@ export class TraceDeskStore {
       if (ws.workspaceKind === 'project_p2') {
         const snaps = this.listProjectSnapshots(ws.workspaceId);
         const latestProjectSnapshot = snaps.at(-1) ?? null;
+        const latestWorktreeSnapshot =
+          ws.revoked && !ws.retainSanitized ? null : this.getLatestWorktreeSnapshot(ws.workspaceId);
         const confirmations = this.listProjectConfirmations(ws.workspaceId);
         const activeConfs = confirmations.filter((c) => c.supersededBy === null);
         const invalidatedCount = activeConfs.filter((c) => c.validity === 'invalidated').length;
+        const hasWtBlocker = Boolean(
+          latestWorktreeSnapshot?.overview.primarySummary.formalWriterConflict ||
+            latestWorktreeSnapshot?.overview.gaps.some((g) => g.severity === 'blocker'),
+        );
         let needsReview = false;
         let pendingReason: string | null = null;
         if (ws.revoked) {
@@ -2686,6 +2930,12 @@ export class TraceDeskStore {
           needsReview = true;
           pendingReason =
             latestProjectSnapshot.overview.promotionBlockedReason ?? '存在跨来源冲突或前置签署异常';
+        } else if (hasWtBlocker) {
+          needsReview = true;
+          pendingReason =
+            latestWorktreeSnapshot?.overview.primarySummary.formalWriterConflict ??
+            latestWorktreeSnapshot?.overview.gaps.find((g) => g.severity === 'blocker')?.title ??
+            '工作树或交付核对存在阻断冲突';
         } else if (invalidatedCount > 0) {
           needsReview = true;
           pendingReason = `${invalidatedCount} 项个人确认因关键依据变化需重核`;
@@ -2703,6 +2953,7 @@ export class TraceDeskStore {
           workspace: ws,
           latestReview: null,
           latestProjectSnapshot,
+          latestWorktreeSnapshot,
           latestCheck,
           reviewCount: 0,
           projectSnapshotCount: snaps.length,
@@ -2741,6 +2992,1077 @@ export class TraceDeskStore {
         latestDecision,
         decisionNeedsReevaluation: pending.decisionNeedsReevaluation,
       };
+    });
+  }
+
+  // ============================
+  // P2.1-B: Worktree Config, Snapshots, Tasks, Bindings, Candidates & Runs
+  // ============================
+
+  getWorktreeConfig(workspaceId: string): ProjectWorktreeConfig {
+    const row = this.db
+      .prepare('SELECT config_json FROM project_worktree_configs WHERE workspace_id = ?')
+      .get(workspaceId) as { config_json: string } | undefined;
+    if (!row) return defaultWorktreeConfig(workspaceId);
+    const parsed = parseJson<Partial<ProjectWorktreeConfig>>(row.config_json);
+    const base = defaultWorktreeConfig(workspaceId);
+    return {
+      ...base,
+      ...parsed,
+      workspaceId,
+      historyLimit: clampHistoryLimit(parsed.historyLimit),
+      authorizedWorktrees: Array.isArray(parsed.authorizedWorktrees) ? parsed.authorizedWorktrees : [],
+      deliveryManifestPaths: Array.isArray(parsed.deliveryManifestPaths) ? parsed.deliveryManifestPaths : [],
+      manualDeliveryFiles: Array.isArray(parsed.manualDeliveryFiles) ? parsed.manualDeliveryFiles : [],
+      remoteReceipts: Array.isArray(parsed.remoteReceipts) ? parsed.remoteReceipts : [],
+    };
+  }
+
+  saveWorktreeConfig(
+    workspaceId: string,
+    patch: {
+      allowWorktreeRegistry?: boolean;
+      allowWorktreeHistory?: boolean;
+      allowDeliveryFiles?: boolean;
+      historyLimit?: number;
+      mainlineRef?: string;
+      workflowMode?: WorkflowMode;
+      formalBasisWorktreeKey?: string | null;
+      viewingWorktreeKey?: string | null;
+      deliveryManifestPaths?: string[];
+      manualDeliveryFiles?: ManualDeliveryFileSpec[];
+      remoteReceipts?: RemoteVerificationReceipt[];
+    },
+  ): ProjectWorktreeConfig {
+    let purgedHistory = false;
+    const saved = this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.workspaceKind !== 'project_p2') throw new Error('not_project_workspace');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const prev = this.getWorktreeConfig(workspaceId);
+      const nextMainline =
+        patch.mainlineRef !== undefined
+          ? isSafeGitRefInput(patch.mainlineRef)
+            ? patch.mainlineRef.trim()
+            : prev.mainlineRef
+          : prev.mainlineRef;
+
+      const nextManifests =
+        patch.deliveryManifestPaths !== undefined
+          ? [...new Set(patch.deliveryManifestPaths.map((p) => normalizeRelativePath(p)))].slice(0, 16)
+          : prev.deliveryManifestPaths;
+
+      const nextManualFiles =
+        patch.manualDeliveryFiles !== undefined
+          ? patch.manualDeliveryFiles.slice(0, 24).map((mf) => ({
+              ...mf,
+              relativePath: normalizeRelativePath(mf.relativePath),
+              expectedSha256:
+                mf.expectedSha256 && /^[0-9a-f]{64}$/i.test(mf.expectedSha256.trim())
+                  ? mf.expectedSha256.trim().toLowerCase()
+                  : null,
+            }))
+          : prev.manualDeliveryFiles;
+
+      const nextReceipts =
+        patch.remoteReceipts !== undefined
+          ? patch.remoteReceipts
+              .filter((r) => r && /^[0-9a-f]{40}$/i.test(r.fullOid.trim()))
+              .slice(0, 32)
+              .map((r) => ({
+                ...r,
+                fullOid: r.fullOid.trim().toLowerCase(),
+              }))
+          : prev.remoteReceipts;
+
+      const now = nowIso();
+      const next: ProjectWorktreeConfig = {
+        ...prev,
+        allowWorktreeRegistry: patch.allowWorktreeRegistry ?? prev.allowWorktreeRegistry,
+        allowWorktreeHistory: patch.allowWorktreeHistory ?? prev.allowWorktreeHistory,
+        allowDeliveryFiles: patch.allowDeliveryFiles ?? prev.allowDeliveryFiles,
+        historyLimit:
+          patch.historyLimit !== undefined ? clampHistoryLimit(patch.historyLimit) : prev.historyLimit,
+        mainlineRef: nextMainline,
+        workflowMode: patch.workflowMode ?? prev.workflowMode,
+        formalBasisWorktreeKey:
+          patch.formalBasisWorktreeKey !== undefined
+            ? patch.formalBasisWorktreeKey
+            : prev.formalBasisWorktreeKey,
+        viewingWorktreeKey:
+          patch.viewingWorktreeKey !== undefined ? patch.viewingWorktreeKey : prev.viewingWorktreeKey,
+        deliveryManifestPaths: nextManifests,
+        manualDeliveryFiles: nextManualFiles,
+        remoteReceipts: nextReceipts,
+        updatedAt: now,
+      };
+
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare('UPDATE workspaces SET auth_generation = ?, updated_at = ? WHERE workspace_id = ?')
+        .run(nextGen, now, workspaceId);
+
+      this.db
+        .prepare(
+          `INSERT INTO project_worktree_configs(workspace_id, config_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(workspace_id) DO UPDATE SET
+             config_json = excluded.config_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(workspaceId, JSON.stringify(next), now);
+
+      // If history permission was turned OFF, immediately scrub cached commit history from stored snapshots!
+      if (prev.allowWorktreeHistory && !next.allowWorktreeHistory) {
+        const snapRows = this.db
+          .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
+          .all(workspaceId) as { id: number; overview_json: string }[];
+        const updSnap = this.db.prepare(
+          'UPDATE project_worktree_snapshots SET overview_json = ? WHERE id = ?',
+        );
+        for (const r of snapRows) {
+          const ov = parseJson<ProjectWorktreeOverview>(r.overview_json);
+          ov.history = { authorized: false, limit: next.historyLimit, truncated: false, shallow: false, commits: [] };
+          updSnap.run(JSON.stringify(ov), r.id);
+        }
+        purgedHistory = true;
+      }
+
+      return next;
+    });
+
+    if (purgedHistory) {
+      try {
+        this.db.exec('VACUUM');
+      } catch {
+        // ignore
+      }
+    }
+    return saved;
+  }
+
+  addAuthorizedWorktree(
+    workspaceId: string,
+    input: {
+      rootPath: string;
+      alias?: string;
+      roleHint?: WorktreeRoleHint;
+      allowContentRead?: boolean;
+      allowDeliveryFiles?: boolean;
+      primaryRepoInstanceId?: string | null;
+    },
+  ): { config: ProjectWorktreeConfig; added: AuthorizedWorktreeEntry; warning: string | null } {
+    const validated = validateSiblingWorktreeCandidate(
+      input.rootPath,
+      input.primaryRepoInstanceId ?? null,
+    );
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.workspaceKind !== 'project_p2') throw new Error('not_project_workspace');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const cfg = this.getWorktreeConfig(workspaceId);
+      const normNew = process.platform === 'win32'
+        ? normalize(validated.realRootPath).toLowerCase()
+        : normalize(validated.realRootPath);
+
+      // Check if primary root itself
+      const normPrimary = process.platform === 'win32'
+        ? normalize(ws.realRootPath).toLowerCase()
+        : normalize(ws.realRootPath);
+      if (normNew === normPrimary) {
+        throw new Error('worktree_is_already_primary');
+      }
+
+      const now = nowIso();
+      const existingIdx = cfg.authorizedWorktrees.findIndex((a) => {
+        const na = process.platform === 'win32'
+          ? normalize(a.realRootPath).toLowerCase()
+          : normalize(a.realRootPath);
+        return na === normNew;
+      });
+
+      const entry: AuthorizedWorktreeEntry =
+        existingIdx >= 0
+          ? {
+              ...cfg.authorizedWorktrees[existingIdx],
+              alias: input.alias?.trim() || cfg.authorizedWorktrees[existingIdx].alias,
+              roleHint: input.roleHint ?? cfg.authorizedWorktrees[existingIdx].roleHint,
+              allowContentRead: input.allowContentRead ?? cfg.authorizedWorktrees[existingIdx].allowContentRead,
+              allowDeliveryFiles:
+                input.allowDeliveryFiles ?? cfg.authorizedWorktrees[existingIdx].allowDeliveryFiles,
+              expectedRepoInstanceId: validated.repoInstanceId,
+              expectedAdminId: validated.adminId,
+              reauthRequired: false,
+            }
+          : {
+              worktreeKey: 'wt-' + randomUUID().slice(0, 8),
+              alias: input.alias?.trim() || validated.suggestedAlias,
+              rootPath: validated.rootPath,
+              realRootPath: validated.realRootPath,
+              expectedRepoInstanceId: validated.repoInstanceId,
+              expectedAdminId: validated.adminId,
+              roleHint: input.roleHint ?? 'other',
+              allowContentRead: input.allowContentRead ?? true,
+              allowDeliveryFiles: input.allowDeliveryFiles ?? cfg.allowDeliveryFiles,
+              reauthRequired: false,
+              authorizedAt: now,
+            };
+
+      if (existingIdx >= 0) cfg.authorizedWorktrees[existingIdx] = entry;
+      else cfg.authorizedWorktrees.push(entry);
+
+      cfg.updatedAt = now;
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare('UPDATE workspaces SET auth_generation = ?, updated_at = ? WHERE workspace_id = ?')
+        .run(nextGen, now, workspaceId);
+      this.db
+        .prepare(
+          `INSERT INTO project_worktree_configs(workspace_id, config_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(workspace_id) DO UPDATE SET
+             config_json = excluded.config_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(workspaceId, JSON.stringify(cfg), now);
+
+      return { config: cfg, added: entry, warning: validated.warning };
+    });
+  }
+
+  /**
+   * Revokes a single authorized sibling worktree, scrubbing its path, alias, bindings,
+   * and derived records from SQLite (with VACUUM) while preserving independent authorized trees!
+   */
+  revokeAuthorizedWorktree(workspaceId: string, worktreeKey: string): ProjectWorktreeConfig {
+    if (worktreeKey === 'primary') {
+      throw new Error('cannot_revoke_primary_via_sibling_method');
+    }
+    const updatedCfg = this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+
+      const cfg = this.getWorktreeConfig(workspaceId);
+      const target = cfg.authorizedWorktrees.find((a) => a.worktreeKey === worktreeKey);
+      if (!target) throw new Error('authorized_worktree_not_found');
+
+      const now = nowIso();
+      cfg.authorizedWorktrees = cfg.authorizedWorktrees.filter((a) => a.worktreeKey !== worktreeKey);
+      if (cfg.viewingWorktreeKey === worktreeKey) cfg.viewingWorktreeKey = 'primary';
+      if (cfg.formalBasisWorktreeKey === worktreeKey) cfg.formalBasisWorktreeKey = 'primary';
+      cfg.updatedAt = now;
+
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare('UPDATE workspaces SET auth_generation = ?, updated_at = ? WHERE workspace_id = ?')
+        .run(nextGen, now, workspaceId);
+      this.db
+        .prepare(
+          `INSERT INTO project_worktree_configs(workspace_id, config_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(workspace_id) DO UPDATE SET
+             config_json = excluded.config_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(workspaceId, JSON.stringify(cfg), now);
+
+      // Clear revoked tree from tasks & capture deleted binding notes/IDs before deleting so snapshots are 100% scrubbed!
+      const doomedBindings = this.db
+        .prepare('SELECT id, note FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?')
+        .all(workspaceId, worktreeKey) as { id: number; note: string }[];
+      const doomedBindingIds = new Set(doomedBindings.map((b) => b.id));
+      const doomedNotes = doomedBindings.map((b) => b.note).filter((n) => Boolean(n && n.length > 0));
+
+      this.db
+        .prepare(
+          'UPDATE project_tasks SET formal_writer_worktree_key = NULL, updated_at = ? WHERE workspace_id = ? AND formal_writer_worktree_key = ?',
+        )
+        .run(now, workspaceId, worktreeKey);
+      this.db
+        .prepare(
+          'DELETE FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?',
+        )
+        .run(workspaceId, worktreeKey);
+
+      // Scrub the revoked sibling worktree's data from stored worktree snapshots while retaining other trees!
+      const snapRows = this.db
+        .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
+        .all(workspaceId) as { id: number; overview_json: string }[];
+      const updSnap = this.db.prepare(
+        'UPDATE project_worktree_snapshots SET overview_json = ? WHERE id = ?',
+      );
+      for (const row of snapRows) {
+        const ov = parseJson<ProjectWorktreeOverview>(row.overview_json);
+        ov.worktrees = ov.worktrees.filter((w) => w.worktreeKey !== worktreeKey);
+        ov.bindings = (ov.bindings ?? []).filter(
+          (b) => b.worktreeKey !== worktreeKey && !doomedBindingIds.has(b.id),
+        );
+        ov.deliveries = ov.deliveries.map((d) => ({
+          ...d,
+          diskChecks: d.diskChecks.filter((c) => c.worktreeKey !== worktreeKey),
+          matchedWorktreeKeys: d.matchedWorktreeKeys.filter((k) => k !== worktreeKey),
+          coverageNote: d.coverageNote.includes(target.alias)
+            ? '[已撤权工作树记录已移除]'
+            : d.coverageNote,
+        }));
+        ov.deliveryByPackageType = {
+          release: ov.deliveries.filter((d) => d.artifact.packageType === 'release'),
+          testBuild: ov.deliveries.filter((d) => d.artifact.packageType === 'test_build'),
+          other: ov.deliveries.filter(
+            (d) => d.artifact.packageType !== 'release' && d.artifact.packageType !== 'test_build',
+          ),
+        };
+        ov.relations = ov.relations.filter(
+          (r) =>
+            !r.targetId.includes(worktreeKey) &&
+            !r.sourceId.includes(worktreeKey) &&
+            ![...doomedBindingIds].some((id) => r.evidenceLocator === `binding#${id}`),
+        );
+        ov.cluesOnly = ov.cluesOnly.filter((c) => !c.text.includes(target.alias));
+        if (ov.primarySummary.formalWriterWorktreeKey === worktreeKey) {
+          ov.primarySummary.formalWriterWorktreeKey = null;
+          ov.primarySummary.formalWriterLabel = '[已撤权工作树]';
+        }
+        if (ov.primarySummary.recommendedVerifyPackage.worktreeKey === worktreeKey) {
+          ov.primarySummary.recommendedVerifyPackage = {
+            ...ov.primarySummary.recommendedVerifyPackage,
+            worktreeKey: null,
+            worktreeAlias: null,
+            label: '[原位置已撤权]',
+            basis: '[原位置已撤权]',
+          };
+        }
+        if (ov.handoffLocator.worktreeAlias === target.alias) {
+          ov.handoffLocator.worktreeAlias = null;
+          ov.handoffLocator.previewText = '[原位置已撤权，需重新核对]';
+        }
+        ov.handoffLocator.verifiedDigests = ov.handoffLocator.verifiedDigests.filter(
+          (v) => v.worktreeAlias !== target.alias,
+        );
+        // Deep-scrub ANY remaining derived string mentions of the revoked sibling's alias, paths, binding notes, or key!
+        const needles = [target.alias, target.rootPath, target.realRootPath, worktreeKey, ...doomedNotes].filter(
+          (s): s is string => Boolean(s && s.length > 0),
+        );
+        const deepScrub = (val: unknown): unknown => {
+          if (typeof val === 'string') {
+            let out = val;
+            for (const n of needles) {
+              if (out.includes(n)) out = out.split(n).join('[已撤权工作树]');
+            }
+            return out;
+          }
+          if (Array.isArray(val)) return val.map(deepScrub);
+          if (val && typeof val === 'object') {
+            const copy: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(val)) {
+              copy[k] = deepScrub(v);
+            }
+            return copy;
+          }
+          return val;
+        };
+        updSnap.run(JSON.stringify(deepScrub(ov)), row.id);
+      }
+
+      return cfg;
+    });
+
+    try {
+      this.db.exec('VACUUM');
+    } catch {
+      // ignore
+    }
+    return updatedCfg;
+  }
+
+  reauthorizeSiblingWorktree(
+    workspaceId: string,
+    worktreeKey: string,
+    inputRootPath: string,
+    primaryRepoInstanceId?: string | null,
+  ): ProjectWorktreeConfig {
+    const validated = validateSiblingWorktreeCandidate(inputRootPath, primaryRepoInstanceId ?? null);
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('primary_workspace_reauth_required');
+
+      const cfg = this.getWorktreeConfig(workspaceId);
+      const idx = cfg.authorizedWorktrees.findIndex((a) => a.worktreeKey === worktreeKey);
+      if (idx < 0) throw new Error('authorized_worktree_not_found');
+
+      const now = nowIso();
+      cfg.authorizedWorktrees[idx] = {
+        ...cfg.authorizedWorktrees[idx],
+        rootPath: validated.rootPath,
+        realRootPath: validated.realRootPath,
+        expectedRepoInstanceId: validated.repoInstanceId,
+        expectedAdminId: validated.adminId,
+        reauthRequired: false,
+      };
+      cfg.updatedAt = now;
+
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare('UPDATE workspaces SET auth_generation = ?, updated_at = ? WHERE workspace_id = ?')
+        .run(nextGen, now, workspaceId);
+      this.db
+        .prepare(
+          `INSERT INTO project_worktree_configs(workspace_id, config_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(workspace_id) DO UPDATE SET
+             config_json = excluded.config_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(workspaceId, JSON.stringify(cfg), now);
+
+      return cfg;
+    });
+  }
+
+  private mapWorktreeSnapshot(row: Record<string, unknown>): ProjectWorktreeSnapshot {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      authGeneration: Number(row.auth_generation),
+      fingerprint: String(row.fingerprint),
+      via: String(row.via) as CheckVia,
+      evaluatorVersion: String(row.evaluator_version),
+      createdAt: String(row.created_at),
+      overview: parseJson<ProjectWorktreeOverview>(row.overview_json),
+      sanitizedOnly: Number(row.sanitized_only ?? 0) === 1,
+    };
+  }
+
+  applyWorktreeSnapshot(
+    workspaceId: string,
+    expectedAuthGeneration: number,
+    via: CheckVia,
+    evaluated: { ok: true; overview: ProjectWorktreeOverview; fingerprint: string } | { ok: false; reason: string },
+  ): { added: boolean; discardedStaleGeneration: boolean; snapshot: ProjectWorktreeSnapshot | null; reason: string | null } {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (
+        !ws ||
+        ws.workspaceKind !== 'project_p2' ||
+        ws.revoked ||
+        ws.paused ||
+        ws.reauthRequired ||
+        ws.authGeneration !== expectedAuthGeneration
+      ) {
+        return {
+          added: false,
+          discardedStaleGeneration: true,
+          snapshot: null,
+          reason: ws?.reauthRequired ? 'reauth_required' : 'stale_or_revoked_generation',
+        };
+      }
+
+      const lastSnap = this.getLatestWorktreeSnapshot(workspaceId);
+      if (!evaluated.ok) {
+        return {
+          added: false,
+          discardedStaleGeneration: false,
+          snapshot: lastSnap,
+          reason: evaluated.reason,
+        };
+      }
+
+      if (
+        lastSnap &&
+        lastSnap.fingerprint === evaluated.fingerprint &&
+        lastSnap.evaluatorVersion === WORKTREE_EVALUATOR_VERSION
+      ) {
+        return {
+          added: false,
+          discardedStaleGeneration: false,
+          snapshot: lastSnap,
+          reason: null,
+        };
+      }
+
+      const now = nowIso();
+      const ins = this.db
+        .prepare(
+          `INSERT INTO project_worktree_snapshots(
+            workspace_id, auth_generation, fingerprint, via, evaluator_version, created_at, overview_json, sanitized_only
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+        )
+        .run(
+          workspaceId,
+          expectedAuthGeneration,
+          evaluated.fingerprint,
+          via,
+          WORKTREE_EVALUATOR_VERSION,
+          now,
+          JSON.stringify(evaluated.overview),
+        );
+      const id = Number(ins.lastInsertRowid);
+      const row = this.db
+        .prepare('SELECT * FROM project_worktree_snapshots WHERE id = ?')
+        .get(id) as Record<string, unknown>;
+      return {
+        added: true,
+        discardedStaleGeneration: false,
+        snapshot: this.mapWorktreeSnapshot(row),
+        reason: null,
+      };
+    });
+  }
+
+  listWorktreeSnapshots(workspaceId: string): ProjectWorktreeSnapshot[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_worktree_snapshots WHERE workspace_id = ? ORDER BY id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorktreeSnapshot(r));
+  }
+
+  getLatestWorktreeSnapshot(workspaceId: string): ProjectWorktreeSnapshot | null {
+    const row = this.db
+      .prepare('SELECT * FROM project_worktree_snapshots WHERE workspace_id = ? ORDER BY id DESC LIMIT 1')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapWorktreeSnapshot(row) : null;
+  }
+
+  private mapTask(row: Record<string, unknown>): ProjectTaskRecord {
+    return {
+      taskId: String(row.task_id),
+      workspaceId: String(row.workspace_id),
+      projectTaskKey: String(row.project_task_key),
+      title: String(row.title),
+      deliveryGoal: String(row.delivery_goal),
+      roundLabel: String(row.round_label),
+      workflowMode: String(row.workflow_mode) as WorkflowMode,
+      status: String(row.status) as ProjectTaskStatus,
+      formalWriterWorktreeKey: row.formal_writer_worktree_key ? String(row.formal_writer_worktree_key) : null,
+      formalWriterTool: row.formal_writer_tool ? String(row.formal_writer_tool) : null,
+      formalWriterStopped: Number(row.formal_writer_stopped ?? 0) === 1,
+      stopPoints: parseJson<string[]>(row.stop_points_json),
+      origin: String(row.origin) as EpistemicLevel,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      archived: Number(row.archived ?? 0) === 1,
+    };
+  }
+
+  listTasks(workspaceId: string): ProjectTaskRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_tasks WHERE workspace_id = ? ORDER BY updated_at DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  createTask(
+    workspaceId: string,
+    input: {
+      projectTaskKey: string;
+      title: string;
+      deliveryGoal: string;
+      roundLabel?: string;
+      workflowMode?: WorkflowMode;
+      status?: ProjectTaskStatus;
+      formalWriterWorktreeKey?: string | null;
+      formalWriterTool?: string | null;
+      stopPoints?: string[];
+      origin?: EpistemicLevel;
+    },
+  ): ProjectTaskRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const now = nowIso();
+      const taskId = 'task-' + randomUUID().slice(0, 8);
+      this.db
+        .prepare(
+          `INSERT INTO project_tasks(
+            task_id, workspace_id, project_task_key, title, delivery_goal, round_label,
+            workflow_mode, status, formal_writer_worktree_key, formal_writer_tool,
+            formal_writer_stopped, stop_points_json, origin, created_at, updated_at, archived
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0)`,
+        )
+        .run(
+          taskId,
+          workspaceId,
+          input.projectTaskKey.trim().slice(0, 80),
+          input.title.trim().slice(0, 160),
+          input.deliveryGoal.trim().slice(0, 500),
+          (input.roundLabel ?? 'round-1').trim().slice(0, 64),
+          input.workflowMode ?? 'unspecified',
+          input.status ?? 'active',
+          input.formalWriterWorktreeKey ?? null,
+          input.formalWriterTool?.trim().slice(0, 80) ?? null,
+          JSON.stringify((input.stopPoints ?? []).slice(0, 12)),
+          input.origin ?? 'user_specified',
+          now,
+          now,
+        );
+      const row = this.db
+        .prepare('SELECT * FROM project_tasks WHERE task_id = ?')
+        .get(taskId) as Record<string, unknown>;
+      return this.mapTask(row);
+    });
+  }
+
+  handoffTaskWriter(
+    workspaceId: string,
+    input: {
+      taskId: string;
+      stopCurrentWriter?: boolean;
+      newWriterWorktreeKey?: string | null;
+      newWriterTool?: string | null;
+      roundLabel?: string;
+      status?: ProjectTaskStatus;
+    },
+  ): ProjectTaskRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const row = this.db
+        .prepare('SELECT * FROM project_tasks WHERE workspace_id = ? AND task_id = ?')
+        .get(workspaceId, input.taskId) as Record<string, unknown> | undefined;
+      if (!row) throw new Error('task_not_found');
+      const existing = this.mapTask(row);
+      const now = nowIso();
+
+      const nextStopped =
+        input.newWriterWorktreeKey !== undefined && input.newWriterWorktreeKey !== null
+          ? 0
+          : input.stopCurrentWriter !== undefined
+            ? input.stopCurrentWriter
+              ? 1
+              : 0
+            : existing.formalWriterStopped
+              ? 1
+              : 0;
+      const nextWriterKey =
+        input.newWriterWorktreeKey !== undefined
+          ? input.newWriterWorktreeKey
+          : existing.formalWriterWorktreeKey;
+      const nextTool =
+        input.newWriterTool !== undefined ? input.newWriterTool : existing.formalWriterTool;
+      const nextRound = input.roundLabel?.trim() || existing.roundLabel;
+      const nextStatus = input.status ?? existing.status;
+
+      this.db
+        .prepare(
+          `UPDATE project_tasks
+           SET formal_writer_worktree_key = ?, formal_writer_tool = ?,
+               formal_writer_stopped = ?, round_label = ?, status = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(nextWriterKey, nextTool, nextStopped, nextRound, nextStatus, now, input.taskId);
+
+      const updated = this.db
+        .prepare('SELECT * FROM project_tasks WHERE task_id = ?')
+        .get(input.taskId) as Record<string, unknown>;
+      return this.mapTask(updated);
+    });
+  }
+
+  private mapBinding(row: Record<string, unknown>): ProjectTaskBindingRecord {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      taskId: row.task_id ? String(row.task_id) : null,
+      action: String(row.action) as TaskBindingAction,
+      worktreeKey: row.worktree_key ? String(row.worktree_key) : null,
+      commitOid: row.commit_oid ? String(row.commit_oid) : null,
+      branchName: row.branch_name ? String(row.branch_name) : null,
+      handoffPath: row.handoff_path ? String(row.handoff_path) : null,
+      note: String(row.note),
+      epistemicLevel: String(row.epistemic_level) as EpistemicLevel,
+      active: Number(row.active ?? 1) === 1,
+      supersededBy:
+        row.superseded_by !== null && row.superseded_by !== undefined ? Number(row.superseded_by) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listTaskBindings(workspaceId: string): ProjectTaskBindingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_task_bindings WHERE workspace_id = ? ORDER BY id DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBinding(r));
+  }
+
+  saveTaskBinding(
+    workspaceId: string,
+    input: {
+      taskId?: string | null;
+      action: TaskBindingAction;
+      worktreeKey?: string | null;
+      commitOid?: string | null;
+      branchName?: string | null;
+      handoffPath?: string | null;
+      note?: string;
+      epistemicLevel?: EpistemicLevel;
+      supersedesBindingId?: number | null;
+    },
+  ): ProjectTaskBindingRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const now = nowIso();
+      const normHandoff = input.handoffPath ? normalizeRelativePath(input.handoffPath) : null;
+      const commitOid =
+        input.commitOid && /^[0-9a-f]{7,40}$/i.test(input.commitOid.trim())
+          ? input.commitOid.trim().toLowerCase()
+          : null;
+
+      const ins = this.db
+        .prepare(
+          `INSERT INTO project_task_bindings(
+            workspace_id, task_id, action, worktree_key, commit_oid, branch_name,
+            handoff_path, note, epistemic_level, active, superseded_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+        )
+        .run(
+          workspaceId,
+          input.taskId ?? null,
+          input.action,
+          input.worktreeKey ?? null,
+          commitOid,
+          input.branchName?.trim().slice(0, 160) ?? null,
+          normHandoff,
+          (input.note ?? '').trim().slice(0, 1000),
+          input.epistemicLevel ?? 'user_specified',
+          now,
+          now,
+        );
+      const newId = Number(ins.lastInsertRowid);
+
+      if (input.supersedesBindingId) {
+        this.db
+          .prepare(
+            'UPDATE project_task_bindings SET active = 0, superseded_by = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
+          )
+          .run(newId, now, workspaceId, input.supersedesBindingId);
+      }
+
+      // If `correct_binding` on a task, supersede prior active track_round_here bindings for that task cleanly!
+      if (input.action === 'correct_binding' && input.taskId) {
+        this.db
+          .prepare(
+            "UPDATE project_task_bindings SET active = 0, superseded_by = ?, updated_at = ? WHERE workspace_id = ? AND task_id = ? AND id != ? AND active = 1 AND action = 'track_round_here'",
+          )
+          .run(newId, now, workspaceId, input.taskId, newId);
+        if (input.worktreeKey) {
+          this.db
+            .prepare(
+              'UPDATE project_tasks SET formal_writer_worktree_key = ?, formal_writer_stopped = 0, updated_at = ? WHERE workspace_id = ? AND task_id = ?',
+            )
+            .run(input.worktreeKey, now, workspaceId, input.taskId);
+        }
+      }
+
+      const created = this.db
+        .prepare('SELECT * FROM project_task_bindings WHERE id = ?')
+        .get(newId) as Record<string, unknown>;
+      return this.mapBinding(created);
+    });
+  }
+
+  undoTaskBinding(workspaceId: string, bindingId: number): ProjectTaskBindingRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const row = this.db
+        .prepare('SELECT * FROM project_task_bindings WHERE workspace_id = ? AND id = ?')
+        .get(workspaceId, bindingId) as Record<string, unknown> | undefined;
+      if (!row) throw new Error('binding_not_found');
+
+      const now = nowIso();
+      this.db
+        .prepare('UPDATE project_task_bindings SET active = 0, updated_at = ? WHERE id = ?')
+        .run(now, bindingId);
+      const updated = this.db
+        .prepare('SELECT * FROM project_task_bindings WHERE id = ?')
+        .get(bindingId) as Record<string, unknown>;
+      return this.mapBinding(updated);
+    });
+  }
+
+  private mapCandidate(row: Record<string, unknown>): ProjectCandidateRecord {
+    return {
+      candidateId: String(row.candidate_id),
+      workspaceId: String(row.workspace_id),
+      taskId: row.task_id ? String(row.task_id) : null,
+      roundLabel: String(row.round_label),
+      candidateLabel: String(row.candidate_label),
+      revisionLabel: String(row.revision_label),
+      ruleVersion: row.rule_version ? String(row.rule_version) : null,
+      baselineCommit: row.baseline_commit ? String(row.baseline_commit) : null,
+      frozenCodeCommit: row.frozen_code_commit ? String(row.frozen_code_commit) : null,
+      workingCopyScope: String(row.working_copy_scope),
+      integrationCommit: row.integration_commit ? String(row.integration_commit) : null,
+      handoffCommit: row.handoff_commit ? String(row.handoff_commit) : null,
+      signoffOrArchiveCommit: row.signoff_or_archive_commit ? String(row.signoff_or_archive_commit) : null,
+      buildInputs: parseNullableJson<DeliveryBuildInputs>(row.build_inputs_json),
+      artifacts: parseJson<DeliveryArtifactSpec[]>(row.artifacts_json),
+      ownerDecision: parseNullableJson<DeliveryOwnerDecision>(row.owner_decision_json),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listCandidates(workspaceId: string): ProjectCandidateRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_candidates WHERE workspace_id = ? ORDER BY created_at DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapCandidate(r));
+  }
+
+  freezeCandidate(
+    workspaceId: string,
+    input: {
+      taskId?: string | null;
+      roundLabel: string;
+      candidateLabel: string;
+      revisionLabel?: string;
+      ruleVersion?: string | null;
+      baselineCommit?: string | null;
+      frozenCodeCommit?: string | null;
+      workingCopyScope?: string;
+      integrationCommit?: string | null;
+      handoffCommit?: string | null;
+      signoffOrArchiveCommit?: string | null;
+      buildInputs?: DeliveryBuildInputs | null;
+      artifacts?: DeliveryArtifactSpec[];
+      ownerDecision?: DeliveryOwnerDecision | null;
+    },
+  ): ProjectCandidateRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const now = nowIso();
+      const candidateId = 'cand-' + randomUUID().slice(0, 8);
+      const normArtifacts = (input.artifacts ?? []).map((a) => ({
+        ...a,
+        relativePath: normalizeRelativePath(a.relativePath),
+        expectedSha256:
+          a.expectedSha256 && /^[0-9a-f]{64}$/i.test(a.expectedSha256.trim())
+            ? a.expectedSha256.trim().toLowerCase()
+            : null,
+      }));
+      const normHex = (v: string | null | undefined) =>
+        v && /^[0-9a-f]{7,40}$/i.test(v.trim()) ? v.trim().toLowerCase() : null;
+
+      this.db
+        .prepare(
+          `INSERT INTO project_candidates(
+            candidate_id, workspace_id, task_id, round_label, candidate_label, revision_label,
+            rule_version, baseline_commit, frozen_code_commit, working_copy_scope,
+            integration_commit, handoff_commit, signoff_or_archive_commit,
+            build_inputs_json, artifacts_json, owner_decision_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          candidateId,
+          workspaceId,
+          input.taskId ?? null,
+          input.roundLabel.trim().slice(0, 64),
+          input.candidateLabel.trim().slice(0, 120),
+          (input.revisionLabel ?? 'rev 1').trim().slice(0, 64),
+          input.ruleVersion?.trim().slice(0, 80) ?? null,
+          normHex(input.baselineCommit),
+          normHex(input.frozenCodeCommit),
+          (input.workingCopyScope ?? 'clean').trim().slice(0, 120),
+          normHex(input.integrationCommit),
+          normHex(input.handoffCommit),
+          normHex(input.signoffOrArchiveCommit),
+          input.buildInputs ? JSON.stringify(input.buildInputs) : null,
+          JSON.stringify(normArtifacts),
+          input.ownerDecision ? JSON.stringify(input.ownerDecision) : null,
+          now,
+          now,
+        );
+      const row = this.db
+        .prepare('SELECT * FROM project_candidates WHERE candidate_id = ?')
+        .get(candidateId) as Record<string, unknown>;
+      return this.mapCandidate(row);
+    });
+  }
+
+  private mapDeliveryRun(row: Record<string, unknown>): DeliveryRunRecord {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      candidateId: row.candidate_id ? String(row.candidate_id) : null,
+      projectNs: String(row.project_ns),
+      sourceNs: String(row.source_ns),
+      runId: row.run_id ? String(row.run_id) : null,
+      batchId: row.batch_id ? String(row.batch_id) : null,
+      contentSha256: String(row.content_sha256),
+      loadedArtifacts: parseJson<string[]>(row.loaded_artifacts_json),
+      verdict: String(row.verdict) as DeliveryRunRecord['verdict'],
+      method: String(row.method) as DeliveryRunRecord['method'],
+      forwardedBy: parseJson<string[]>(row.forwarded_by_json),
+      importCount: Number(row.import_count ?? 1),
+      worktreeReusePermitted: Number(row.worktree_reuse_permitted ?? 0) === 1,
+      scopeNote: String(row.scope_note),
+      conflictFlag: Number(row.conflict_flag ?? 0) === 1,
+      conflictDetail: row.conflict_detail ? String(row.conflict_detail) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listDeliveryRuns(workspaceId: string): DeliveryRunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_delivery_runs WHERE workspace_id = ? ORDER BY id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapDeliveryRun(r));
+  }
+
+  /**
+   * Records a delivery verification run strictly adhering to `docs/review-contract.md`:
+   * - Same (projectNs, sourceNs, runId, batchId) + same contentSha256 -> increments importCount & adds forwardedBy WITHOUT creating a new run!
+   * - Same (projectNs, sourceNs, runId, batchId) + different contentSha256 -> preserves BOTH variants & marks conflict_flag = 1!
+   * - Different runId with same contentSha256 -> separate runs!
+   * - Missing runId or batchId -> stored with missing-identity pending note!
+   */
+  recordDeliveryRun(workspaceId: string, input: DeliveryRunInput): DeliveryRunRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const now = nowIso();
+      const projectNs = input.projectNs.trim().slice(0, 100);
+      const sourceNs = input.sourceNs.trim().slice(0, 100);
+      const runId = input.runId?.trim().slice(0, 120) || null;
+      const batchId = input.batchId?.trim().slice(0, 120) || null;
+      const contentSha = input.contentSha256.trim().toLowerCase();
+      const loaded = input.loadedArtifacts.map((x) => x.trim().toLowerCase()).filter(Boolean);
+      const forwarders = input.forwardedBy.map((x) => x.trim()).filter(Boolean);
+
+      if (runId && batchId) {
+        const sameIdRows = this.db
+          .prepare(
+            'SELECT * FROM project_delivery_runs WHERE workspace_id = ? AND project_ns = ? AND source_ns = ? AND run_id = ? AND batch_id = ?',
+          )
+          .all(workspaceId, projectNs, sourceNs, runId, batchId) as Record<string, unknown>[];
+
+        const exactMatch = sameIdRows.find((r) => String(r.content_sha256) === contentSha);
+        if (exactMatch) {
+          const prevForwarders = parseJson<string[]>(exactMatch.forwarded_by_json);
+          const mergedForwarders = [...new Set([...prevForwarders, ...forwarders])];
+          const nextCount = Number(exactMatch.import_count ?? 1) + 1;
+          this.db
+            .prepare(
+              'UPDATE project_delivery_runs SET forwarded_by_json = ?, import_count = ?, updated_at = ? WHERE id = ?',
+            )
+            .run(JSON.stringify(mergedForwarders), nextCount, now, Number(exactMatch.id));
+          const updated = this.db
+            .prepare('SELECT * FROM project_delivery_runs WHERE id = ?')
+            .get(Number(exactMatch.id)) as Record<string, unknown>;
+          return this.mapDeliveryRun(updated);
+        }
+
+        // Same identity, DIFFERENT content => quarantine conflict on existing rows AND new row!
+        const hasIdentityCollision = sameIdRows.length > 0;
+        const conflictDetail = hasIdentityCollision
+          ? `同身份运行 (${projectNs}/${sourceNs}/${runId}/${batchId}) 出现不同内容摘要，已隔离双方。`
+          : null;
+        if (hasIdentityCollision) {
+          this.db
+            .prepare(
+              'UPDATE project_delivery_runs SET conflict_flag = 1, conflict_detail = ?, updated_at = ? WHERE workspace_id = ? AND project_ns = ? AND source_ns = ? AND run_id = ? AND batch_id = ?',
+            )
+            .run(conflictDetail, now, workspaceId, projectNs, sourceNs, runId, batchId);
+        }
+
+        const ins = this.db
+          .prepare(
+            `INSERT INTO project_delivery_runs(
+              workspace_id, candidate_id, project_ns, source_ns, run_id, batch_id,
+              content_sha256, loaded_artifacts_json, verdict, method, forwarded_by_json,
+              import_count, worktree_reuse_permitted, scope_note, conflict_flag, conflict_detail,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            workspaceId,
+            input.candidateId ?? null,
+            projectNs,
+            sourceNs,
+            runId,
+            batchId,
+            contentSha,
+            JSON.stringify(loaded),
+            input.verdict,
+            input.method,
+            JSON.stringify(forwarders),
+            input.worktreeReusePermitted ? 1 : 0,
+            input.scopeNote.trim().slice(0, 500),
+            hasIdentityCollision ? 1 : 0,
+            conflictDetail,
+            now,
+            now,
+          );
+        const created = this.db
+          .prepare('SELECT * FROM project_delivery_runs WHERE id = ?')
+          .get(Number(ins.lastInsertRowid)) as Record<string, unknown>;
+        return this.mapDeliveryRun(created);
+      }
+
+      // Missing runId or batchId -> store as pending without merging!
+      const ins = this.db
+        .prepare(
+          `INSERT INTO project_delivery_runs(
+            workspace_id, candidate_id, project_ns, source_ns, run_id, batch_id,
+            content_sha256, loaded_artifacts_json, verdict, method, forwarded_by_json,
+            import_count, worktree_reuse_permitted, scope_note, conflict_flag, conflict_detail,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?)`,
+        )
+        .run(
+          workspaceId,
+          input.candidateId ?? null,
+          projectNs,
+          sourceNs,
+          runId,
+          batchId,
+          contentSha,
+          JSON.stringify(loaded),
+          input.verdict,
+          input.method,
+          JSON.stringify(forwarders),
+          input.worktreeReusePermitted ? 1 : 0,
+          input.scopeNote.trim().slice(0, 500),
+          '缺少运行 ID 或批次号，暂存待核',
+          now,
+          now,
+        );
+      const created = this.db
+        .prepare('SELECT * FROM project_delivery_runs WHERE id = ?')
+        .get(Number(ins.lastInsertRowid)) as Record<string, unknown>;
+      return this.mapDeliveryRun(created);
     });
   }
 

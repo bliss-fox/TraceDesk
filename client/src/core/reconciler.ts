@@ -4,6 +4,7 @@ import { readProjectScopeDoubleCheck } from './project-scope.js';
 import { inspectGitWorktree, readScopeDoubleCheck } from './scope.js';
 import type { TraceDeskStore } from './store.js';
 import type { CheckVia, ReconcileResult, WorkspaceRecord } from './types.js';
+import { evaluateProjectWorktreeDoubleCheck } from './worktree-domain.js';
 
 export type ReconcilerOptions = {
   debounceMs?: number;
@@ -199,6 +200,19 @@ export class WorkspaceReconciler {
         if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
           watchTargets.push(wt.gitDir);
         }
+        // Watch ONLY gitDir of explicitly authorized sibling worktrees (never their root dir, avoiding Windows EPERM!)
+        const wtCfg = this.store.getWorktreeConfig(ws.workspaceId);
+        for (const sib of wtCfg.authorizedWorktrees) {
+          if (sib.reauthRequired || !sib.allowContentRead) continue;
+          try {
+            const swt = inspectGitWorktree(sib.realRootPath);
+            if (swt.isGitRepo && swt.gitDir && !swt.error && existsSync(swt.gitDir)) {
+              watchTargets.push(swt.gitDir);
+            }
+          } catch {
+            // ignore offline sibling during watch attach; periodic timer & manual reconcile still cover it
+          }
+        }
       }
     } else {
       watchTargets.push(
@@ -336,6 +350,9 @@ export class WorkspaceReconciler {
       } else {
         const outcome = readProjectScopeDoubleCheck(ws.rootPath, ws.realRootPath, ws.projectScope);
         result = this.store.applyProjectReconcileRead(workspaceId, gen, via, outcome);
+        if (outcome.ok && !result.discardedStaleGeneration) {
+          this.reconcileWorktreeNow(workspaceId, via, gen);
+        }
       }
     } else {
       const outcome = readScopeDoubleCheck(ws.rootPath, ws.realRootPath);
@@ -361,6 +378,38 @@ export class WorkspaceReconciler {
       this.onChanged(result);
     }
     return result;
+  }
+
+  reconcileWorktreeNow(
+    workspaceId: string,
+    via: CheckVia = 'manual',
+    expectedGeneration?: number,
+  ) {
+    const ws = this.store.getWorkspace(workspaceId);
+    if (!ws || ws.workspaceKind !== 'project_p2') return null;
+    const gen = expectedGeneration ?? ws.authGeneration;
+    if (ws.revoked || ws.paused || ws.reauthRequired || ws.authGeneration !== gen) {
+      return null;
+    }
+    const config = this.store.getWorktreeConfig(workspaceId);
+    const latestProjectSnapshot = this.store.listProjectSnapshots(workspaceId).at(-1) ?? null;
+    const tasks = this.store.listTasks(workspaceId);
+    const bindings = this.store.listTaskBindings(workspaceId);
+    const candidates = this.store.listCandidates(workspaceId);
+    const runs = this.store.listDeliveryRuns(workspaceId);
+    const backupStatus = this.store.getBackupStatus();
+
+    const evaluated = evaluateProjectWorktreeDoubleCheck({
+      workspace: ws,
+      config,
+      latestProjectSnapshot,
+      tasks,
+      bindings,
+      candidates,
+      runs,
+      backupStatus,
+    });
+    return this.store.applyWorktreeSnapshot(workspaceId, gen, via, evaluated);
   }
 
   stopWorkspace(workspaceId: string): void {

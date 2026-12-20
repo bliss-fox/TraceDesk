@@ -23,7 +23,7 @@ export function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-function normalizeForCompare(p: string): string {
+export function normalizeForCompare(p: string): string {
   const norm = normalize(p);
   return process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
@@ -186,7 +186,7 @@ function resolveHostAutocrlf(gitExe: string): string | null {
   return null;
 }
 
-function resolveTrustedGitExecutable(): string | null {
+export function resolveTrustedGitExecutable(): string | null {
   if (cachedTrustedGitExe !== undefined) return cachedTrustedGitExe;
   const pathEnv = process.env.PATH || process.env.Path || '';
   const pathDirs = pathEnv.split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
@@ -219,7 +219,7 @@ function resolveTrustedGitExecutable(): string | null {
   return null;
 }
 
-function buildSafeGitEnv(): NodeJS.ProcessEnv {
+export function buildSafeGitEnv(): NodeJS.ProcessEnv {
   return {
     ...process.env,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -232,7 +232,7 @@ function buildSafeGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-const BASE_SAFE_GIT_ARGS = [
+export const BASE_SAFE_GIT_ARGS = [
   '--no-optional-locks',
   '-c',
   'core.fsmonitor=false',
@@ -255,7 +255,7 @@ const BASE_SAFE_GIT_ARGS = [
  * to neutralize any `[filter "<name>"]` or `[diff "<name>"]` drivers via CLI `-c` overrides,
  * and rejects `[include]`/`[includeIf]` sections that could conceal external command hooks.
  */
-function inspectRepoGitConfigSafety(
+export function inspectRepoGitConfigSafety(
   gitDir: string,
   commonDir: string | null,
 ): { safe: true; overrideArgs: string[] } | { safe: false; reason: string } {
