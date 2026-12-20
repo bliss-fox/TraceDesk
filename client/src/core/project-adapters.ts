@@ -167,6 +167,8 @@ function mapGenesisStatus(raw: string): ProjectItemStatus {
   return 'ambiguous';
 }
 
+const SAFE_GENESIS_REVIEW_HREF_RE = /^reviews\/[A-Za-z0-9._-]+\.md$/;
+
 function requiredIdsForGenesisStage(stageId: string): string[] {
   if (/^M2\.[3456]$/.test(stageId)) return ['创作', '保护'];
   if (stageId === 'M2.2-AI-S1') return ['出口一', '出口二', 'R1', 'R2', 'R3', 'R4'];
@@ -282,6 +284,7 @@ function evaluateGenesisProject(
   }
 
   const stages: StageRowSummary[] = [];
+  const rawReleaseHrefs = new Map<string, string>();
   for (const row of releaseTable.rows) {
     const stageId = (row.cells[0] ?? '').trim();
     const prereqRaw = (row.cells[1] ?? '').trim();
@@ -301,12 +304,16 @@ function evaluateGenesisProject(
       });
     }
     const linkMatch = recordRaw.match(/\[([0-9a-f]{40})\]\(([^)]+)\)/i);
+    const rawHref = linkMatch ? linkMatch[2].trim() : null;
+    if (rawHref) rawReleaseHrefs.set(stageId, rawHref);
+    const safeRelRef =
+      rawHref && SAFE_GENESIS_REVIEW_HREF_RE.test(rawHref) ? `docs/${rawHref}` : null;
     stages.push({
       stageId,
       prerequisite: prereqRaw && prereqRaw !== '—' ? prereqRaw : null,
       projectWording: statusRaw,
       status,
-      releaseRecordRef: linkMatch ? `docs/${linkMatch[2].replace(/^\/+/, '')}` : null,
+      releaseRecordRef: safeRelRef,
       releaseCommit: linkMatch ? linkMatch[1].toLowerCase() : null,
       citation: makeCitation(
         archFile,
@@ -326,171 +333,254 @@ function evaluateGenesisProject(
   const currentRow: StageRowSummary | null =
     activeRows[0] ?? stages.filter((s) => s.status === 'passed').at(-1) ?? stages[0] ?? null;
 
-  // 2. Verify direct predecessor's independent signoff document (statement consistency ONLY!).
-  const prereqRow = currentRow?.prerequisite
-    ? stages.find((s) => s.stageId === currentRow.prerequisite) ?? null
-    : null;
+  // Helper to verify statement consistency of any `通过` row's independent signoff document.
+  const verifySignoffRow = (targetRow: StageRowSummary, roleLabel: string): 'verified' | 'unapproved' | 'failed' => {
+    const rawHref = rawReleaseHrefs.get(targetRow.stageId) ?? null;
+    if (!targetRow.releaseCommit || !rawHref) {
+      hasBlockingConflict = true;
+      promotionBlockedReason = `${roleLabel} ${targetRow.stageId} 缺少完整 40 位提交签署链接`;
+      gaps.push({
+        id: `genesis:signoff-link-missing:${targetRow.stageId}`,
+        kind: 'cross_source_conflict',
+        severity: 'blocker',
+        title: `${roleLabel} ${targetRow.stageId} 缺少合法独立放行链接`,
+        reason: `放行表中 ${targetRow.stageId} 状态为「${targetRow.projectWording}」，但缺少有效的 [40位提交](reviews/${targetRow.stageId}.md) 链接。停止自动晋级。`,
+        origin: 'rule_derivation',
+        citations: [targetRow.citation],
+      });
+      return 'failed';
+    }
+    if (!targetRow.releaseRecordRef || !SAFE_GENESIS_REVIEW_HREF_RE.test(rawHref)) {
+      hasBlockingConflict = true;
+      promotionBlockedReason = `${roleLabel} ${targetRow.stageId} 的独立放行链接目标非法（${rawHref}），拒绝越界读取并停止自动晋级`;
+      gaps.push({
+        id: `genesis:signoff-invalid-link:${targetRow.stageId}`,
+        kind: 'cross_source_conflict',
+        severity: 'blocker',
+        title: `${roleLabel} ${targetRow.stageId} 的独立放行链接非法（${rawHref}）`,
+        reason: `Genesis 独立摘要链接必须指向 reviews/<阶段>.md；检测到非约定或越界目标「${rawHref}」，已拒绝读取并停止自动晋级。`,
+        origin: 'local_observation',
+        citations: [targetRow.citation],
+      });
+      localObservations.push({
+        id: `genesis:review-check:${targetRow.stageId}`,
+        title: `独立签署链接安全核对 (${targetRow.stageId})`,
+        status: 'mismatch',
+        detail: `独立放行记录链接「${rawHref}」不符合 reviews/<阶段>.md 规范，已拒绝读取。`,
+        citations: [targetRow.citation],
+      });
+      return 'failed';
+    }
 
-  if (currentRow && prereqRow) {
-    const requiresPrereqPass = !(currentRow.stageId === 'M2.2-AI-S1' && prereqRow.stageId === 'M2.2');
-    if (requiresPrereqPass) {
-      if (prereqRow.status !== 'passed' || !prereqRow.releaseRecordRef || !prereqRow.releaseCommit) {
-        hasBlockingConflict = true;
-        promotionBlockedReason = `当前阶段 ${currentRow.stageId} 的前置阶段 ${prereqRow.stageId} 未满足「通过 + 40 位提交签署链接」条件`;
-        gaps.push({
-          id: `genesis:prereq-not-passed:${prereqRow.stageId}`,
-          kind: 'cross_source_conflict',
-          severity: 'blocker',
-          title: `前置阶段 ${prereqRow.stageId} 未具备合法独立放行记录`,
-          reason: `放行表中 ${currentRow.stageId} 状态为「${currentRow.projectWording}」，但前置 ${prereqRow.stageId} 状态为「${prereqRow.projectWording}」或缺少完整 40 位提交链接。停止自动晋级。`,
-          origin: 'rule_derivation',
-          citations: [currentRow.citation, prereqRow.citation],
-        });
-      } else {
-        // Verify statement consistency of the referenced review file (ONLY if within approved allowedPaths!).
-        const reviewRel = prereqRow.releaseRecordRef;
-        const reviewFile = getFile(batch, reviewRel);
-        if (!reviewFile) {
-          gaps.push({
-            id: `genesis:review-unapproved:${reviewRel}`,
-            kind: 'missing_material',
-            severity: 'warn',
-            title: `前置签署文件 ${reviewRel} 不在已批准读取清单中`,
-            reason: '文档链接仅作数据，不会自动扩大读取授权；请按需将该文件加入已批准范围以核对声明一致性。',
-            origin: 'local_observation',
-            citations: [prereqRow.citation],
-          });
-        } else if (!reviewFile.meta.exists || !reviewFile.text) {
-          hasBlockingConflict = true;
-          promotionBlockedReason = `前置签署文件 ${reviewRel} 缺失或不可读，停止自动推进 ${currentRow.stageId}`;
-          gaps.push({
-            id: `genesis:review-missing:${reviewRel}`,
-            kind: 'cross_source_conflict',
-            severity: 'blocker',
-            title: `放行表引用了不存在的独立签署文件：${reviewRel}`,
-            reason: `放行表将 ${prereqRow.stageId} 记为「通过」并指向 ${reviewRel} (${prereqRow.releaseCommit})，但该文件缺失或不可读。停止自动晋级。`,
-            origin: 'local_observation',
-            citations: [prereqRow.citation],
-          });
-          localObservations.push({
-            id: `genesis:review-check:${prereqRow.stageId}`,
-            title: `前置签署声明一致性核对 (${reviewRel})`,
-            status: 'mismatch',
-            detail: `引用的签署文件 ${reviewRel} 缺失或不可读。`,
-            citations: [prereqRow.citation],
-          });
+    const reviewRel = targetRow.releaseRecordRef;
+    const reviewFile = getFile(batch, reviewRel);
+    if (!reviewFile) {
+      gaps.push({
+        id: `genesis:review-unapproved:${reviewRel}`,
+        kind: 'missing_material',
+        severity: 'warn',
+        title: `签署文件 ${reviewRel} 不在已批准读取清单中`,
+        reason: '文档链接仅作数据，不会自动扩大读取授权；尚未完成该签署文件的声明一致性核对，请按需将其加入已批准范围。',
+        origin: 'local_observation',
+        citations: [targetRow.citation],
+      });
+      localObservations.push({
+        id: `genesis:review-check:${targetRow.stageId}`,
+        title: `签署声明一致性未核对 (${reviewRel})`,
+        status: 'unavailable',
+        detail: `${reviewRel} 不在当前已批准读取清单中，未自动读取，亦未宣称已完成声明一致性核对。`,
+        citations: [targetRow.citation],
+      });
+      return 'unapproved';
+    }
+    if (!reviewFile.meta.exists || !reviewFile.text) {
+      hasBlockingConflict = true;
+      promotionBlockedReason = `${roleLabel}签署文件 ${reviewRel} 缺失或不可读，停止自动推进`;
+      gaps.push({
+        id: `genesis:review-missing:${reviewRel}`,
+        kind: 'cross_source_conflict',
+        severity: 'blocker',
+        title: `放行表引用了不存在的独立签署文件：${reviewRel}`,
+        reason: `放行表将 ${targetRow.stageId} 记为「通过」并指向 ${reviewRel} (${targetRow.releaseCommit})，但该文件缺失或不可读。停止自动晋级。`,
+        origin: 'local_observation',
+        citations: [targetRow.citation],
+      });
+      localObservations.push({
+        id: `genesis:review-check:${targetRow.stageId}`,
+        title: `签署声明一致性核对 (${reviewRel})`,
+        status: 'mismatch',
+        detail: `引用的签署文件 ${reviewRel} 缺失或不可读。`,
+        citations: [targetRow.citation],
+      });
+      return 'failed';
+    }
+
+    const revDoc = parseMarkdownDocument(reviewFile.text);
+    const h1 = revDoc.sections.find((s) => s.level === 1);
+    const problems: string[] = [];
+
+    const h1Match = h1?.title.match(/^([A-Za-z0-9._-]+)\s+独立通过\s*[·•]\s*([0-9a-f]{40})$/i);
+    if (!h1Match) {
+      problems.push(`首行标题不符合「# ${targetRow.stageId} 独立通过 · <40位提交号>」格式（实际：${h1?.title ?? '缺失'}）`);
+    } else {
+      if (h1Match[1] !== targetRow.stageId) {
+        problems.push(`首行阶段编号不一致（表为 ${targetRow.stageId}，摘要为 ${h1Match[1]}）`);
+      }
+      if (h1Match[2].toLowerCase() !== targetRow.releaseCommit) {
+        problems.push(`40 位受测提交号不一致（表链接为 ${targetRow.releaseCommit}，摘要首行为 ${h1Match[2].toLowerCase()}）`);
+      }
+    }
+
+    const summaryTable = revDoc.allTables.find(
+      (t) =>
+        t.separatorValid &&
+        t.headers.length >= 3 &&
+        t.headers[0] === '编号' &&
+        t.headers[1] === '结论' &&
+        t.headers[2] === '证据',
+    );
+    const requiredIds = requiredIdsForGenesisStage(targetRow.stageId);
+    if (!summaryTable) {
+      problems.push('缺少合法的「| 编号 | 结论 | 证据 |」结论表');
+    } else {
+      for (const reqId of requiredIds) {
+        const row = summaryTable.rows.find((r) => (r.cells[0] ?? '').trim() === reqId);
+        if (!row) {
+          problems.push(`缺少必备编号「${reqId}」行`);
         } else {
-          const revDoc = parseMarkdownDocument(reviewFile.text);
-          const h1 = revDoc.sections.find((s) => s.level === 1);
-          const problems: string[] = [];
-
-          // Check H1: `# <Stage> 独立通过 · <40-hex>`
-          const h1Match = h1?.title.match(/^([A-Za-z0-9._-]+)\s+独立通过\s*[·•]\s*([0-9a-f]{40})$/i);
-          if (!h1Match) {
-            problems.push(`首行标题不符合「# ${prereqRow.stageId} 独立通过 · <40位提交号>」格式（实际：${h1?.title ?? '缺失'}）`);
-          } else {
-            if (h1Match[1] !== prereqRow.stageId) {
-              problems.push(`首行阶段编号不一致（表为 ${prereqRow.stageId}，摘要为 ${h1Match[1]}）`);
-            }
-            if (h1Match[2].toLowerCase() !== prereqRow.releaseCommit) {
-              problems.push(`40 位受测提交号不一致（表链接为 ${prereqRow.releaseCommit}，摘要首行为 ${h1Match[2].toLowerCase()}）`);
-            }
+          const verdict = (row.cells[1] ?? '').trim();
+          const evidenceText = (row.cells[2] ?? '').trim();
+          if (verdict !== '通过') {
+            problems.push(`编号「${reqId}」结论为「${verdict || '空'}」，非「通过」`);
           }
-
-          // Check required summary table `| 编号 | 结论 | 证据 |`
-          const summaryTable = revDoc.allTables.find(
-            (t) =>
-              t.separatorValid &&
-              t.headers.length >= 3 &&
-              t.headers[0] === '编号' &&
-              t.headers[1] === '结论' &&
-              t.headers[2] === '证据',
-          );
-          const requiredIds = requiredIdsForGenesisStage(prereqRow.stageId);
-          if (!summaryTable) {
-            problems.push('缺少合法的「| 编号 | 结论 | 证据 |」结论表');
-          } else {
-            for (const reqId of requiredIds) {
-              const row = summaryTable.rows.find((r) => (r.cells[0] ?? '').trim() === reqId);
-              if (!row) {
-                problems.push(`缺少必备编号「${reqId}」行`);
-              } else {
-                const verdict = (row.cells[1] ?? '').trim();
-                const evidenceText = (row.cells[2] ?? '').trim();
-                if (verdict !== '通过') {
-                  problems.push(`编号「${reqId}」结论为「${verdict || '空'}」，非「通过」`);
-                }
-                if (!evidenceText || evidenceText === '—' || evidenceText === '-') {
-                  problems.push(`编号「${reqId}」证据栏为空`);
-                }
-              }
-            }
-          }
-
-          if (problems.length > 0) {
-            hasBlockingConflict = true;
-            promotionBlockedReason = `前置签署摘要 ${reviewRel} 声明一致性核对失败：${problems.join('；')}`;
-            gaps.push({
-              id: `genesis:review-mismatch:${prereqRow.stageId}`,
-              kind: 'cross_source_conflict',
-              severity: 'blocker',
-              title: `前置独立签署摘要异常（${reviewRel}）`,
-              reason: problems.join('；'),
-              origin: 'local_observation',
-              citations: [
-                prereqRow.citation,
-                makeCitation(reviewFile, revDoc, `${reviewRel} · L1`, 1, Math.min(12, revDoc.lines.length), 'local_observation', '声明一致性核对未通过'),
-              ],
-            });
-            localObservations.push({
-              id: `genesis:review-check:${prereqRow.stageId}`,
-              title: `前置签署声明一致性核对 (${reviewRel})`,
-              status: 'mismatch',
-              detail: problems.join('；'),
-              citations: [
-                makeCitation(reviewFile, revDoc, `${reviewRel} · L1`, 1, Math.min(12, revDoc.lines.length), 'local_observation'),
-              ],
-            });
-          } else {
-            localObservations.push({
-              id: `genesis:review-check:${prereqRow.stageId}`,
-              title: `前置签署声明一致性核对 (${reviewRel})`,
-              status: 'verified',
-              detail: `核对通过：40 位提交 ${prereqRow.releaseCommit}、标题 ${prereqRow.stageId}、必备项（${requiredIds.join(' / ')}）均标「通过」且证据非空。注：仅做声明一致性检查，不代替本机独立复算。`,
-              citations: [
-                prereqRow.citation,
-                makeCitation(
-                  reviewFile,
-                  revDoc,
-                  `${reviewRel} · 结论表 (L${summaryTable!.headerLine}-L${summaryTable!.lineEnd})`,
-                  summaryTable!.headerLine,
-                  summaryTable!.lineEnd,
-                  'local_observation',
-                ),
-              ],
-            });
+          if (!evidenceText || evidenceText === '—' || evidenceText === '-') {
+            problems.push(`编号「${reqId}」证据栏为空`);
           }
         }
       }
     }
+
+    if (problems.length > 0) {
+      hasBlockingConflict = true;
+      promotionBlockedReason = `${roleLabel}签署摘要 ${reviewRel} 声明一致性核对失败：${problems.join('；')}`;
+      gaps.push({
+        id: `genesis:review-mismatch:${targetRow.stageId}`,
+        kind: 'cross_source_conflict',
+        severity: 'blocker',
+        title: `${roleLabel}独立签署摘要异常（${reviewRel}）`,
+        reason: problems.join('；'),
+        origin: 'local_observation',
+        citations: [
+          targetRow.citation,
+          makeCitation(reviewFile, revDoc, `${reviewRel} · L1`, 1, Math.min(12, revDoc.lines.length), 'local_observation', '声明一致性核对未通过'),
+        ],
+      });
+      localObservations.push({
+        id: `genesis:review-check:${targetRow.stageId}`,
+        title: `签署声明一致性核对 (${reviewRel})`,
+        status: 'mismatch',
+        detail: problems.join('；'),
+        citations: [
+          makeCitation(reviewFile, revDoc, `${reviewRel} · L1`, 1, Math.min(12, revDoc.lines.length), 'local_observation'),
+        ],
+      });
+      return 'failed';
+    }
+
+    localObservations.push({
+      id: `genesis:review-check:${targetRow.stageId}`,
+      title: `签署声明一致性核对 (${reviewRel})`,
+      status: 'verified',
+      detail: `核对通过：40 位提交 ${targetRow.releaseCommit}、标题 ${targetRow.stageId}、必备项（${requiredIds.join(' / ')}）均标「通过」且证据非空。注：仅做声明一致性检查，不代替本机独立复算。`,
+      citations: [
+        targetRow.citation,
+        makeCitation(
+          reviewFile,
+          revDoc,
+          `${reviewRel} · 结论表 (L${summaryTable!.headerLine}-L${summaryTable!.lineEnd})`,
+          summaryTable!.headerLine,
+          summaryTable!.lineEnd,
+          'local_observation',
+        ),
+      ],
+    });
+    return 'verified';
+  };
+
+  // 2. Verify direct predecessor signoff (when currentRow is active) AND currentRow's own signoff (when currentRow itself is `通过`!).
+  const prereqRow = currentRow?.prerequisite
+    ? stages.find((s) => s.stageId === currentRow.prerequisite) ?? null
+    : null;
+  let prereqSignoffStatus: 'verified' | 'unapproved' | 'failed' | 'not_applicable' = 'not_applicable';
+
+  if (currentRow && prereqRow) {
+    const requiresPrereqPass = !(currentRow.stageId === 'M2.2-AI-S1' && prereqRow.stageId === 'M2.2');
+    if (requiresPrereqPass) {
+      if (prereqRow.status !== 'passed') {
+        hasBlockingConflict = true;
+        promotionBlockedReason = `当前阶段 ${currentRow.stageId} 的前置阶段 ${prereqRow.stageId} 未满足「通过」条件（当前为「${prereqRow.projectWording}」）`;
+        gaps.push({
+          id: `genesis:prereq-not-passed:${prereqRow.stageId}`,
+          kind: 'cross_source_conflict',
+          severity: 'blocker',
+          title: `前置阶段 ${prereqRow.stageId} 未通过`,
+          reason: `放行表中 ${currentRow.stageId} 状态为「${currentRow.projectWording}」，但前置 ${prereqRow.stageId} 状态为「${prereqRow.projectWording}」。停止自动晋级。`,
+          origin: 'rule_derivation',
+          citations: [currentRow.citation, prereqRow.citation],
+        });
+        prereqSignoffStatus = 'failed';
+      } else {
+        prereqSignoffStatus = verifySignoffRow(prereqRow, '前置阶段');
+      }
+    }
   }
 
-  // 3. Cross-check docs/CURRENT_HANDOFF.md against authoritative release table (detect handoff ahead / contradiction!).
+  // Fix H-2: When no later stage is active and currentRow itself is marked `通过` (e.g. M2.6=通过, M3=未启动),
+  // verify currentRow's own independent signoff file too!
+  if (currentRow && currentRow.status === 'passed') {
+    verifySignoffRow(currentRow, '当前阶段');
+  }
+
+  // 3. Bidirectional cross-check between docs/CURRENT_HANDOFF.md and authoritative #genesis-release!
   if (handoffDoc && handoffFile) {
     const h1 = handoffDoc.sections.find((s) => s.level === 1);
     const h1Title = h1?.title ?? '';
     const leadText = (h1?.paragraphs ?? []).map((p) => stripMarkdownFormatting(p.text)).join(' ');
+    const nextSecText = (() => {
+      const ns = findSection(handoffDoc, {
+        headingPattern: /下一项本人操作与停点|下一项独立复验与停点|下一项操作与停点/i,
+        excludeNonAuthoritative: true,
+      });
+      if (!ns) return '';
+      return [...ns.paragraphs.map((p) => stripMarkdownFormatting(p.text)), ...ns.bullets.map((b) => stripMarkdownFormatting(b.text))].join(' ');
+    })();
     const combinedLead = `${h1Title} ${leadText}`;
+    const combinedAll = `${combinedLead} ${nextSecText}`;
 
-    // Detect if handoff claims a later stage has started/entered while release table says not_started/awaiting_verification.
     const m3Row = stages.find((s) => s.stageId === 'M3');
     const m26Row = stages.find((s) => s.stageId === 'M2.6');
+
+    // Direction 1: Handoff ahead of release table
     const handoffClaimsM3Entered =
       /M3\s*首台机械（已进入|已进入\s*M3|M2\.6.*均通过.*已进入\s*M3/i.test(combinedLead) &&
       !/M3\s*保持[「“]?未启动|严禁启动\s*M3/.test(combinedLead);
     const handoffClaimsM26Passed =
       /M2\.6\s*(?:创作与保护均)?通过/.test(combinedLead) &&
-      !/M2\.6[「“]?待独立验收/.test(combinedLead);
+      !/M2\.6[「“]?待独立验收|已退回\s*M2\.6|退回\s*M2\.6/.test(combinedLead);
+
+    // Direction 2 (Fix SS-1): Release table claims passed/M3 open, while CURRENT_HANDOFF states M2.6 待独立验收 / 退回 or M3 未启动 / 严禁启动 M3!
+    const handoffSaysM3NotStarted = /M3\s*保持[「“]?未启动|严禁启动\s*M3|禁止[^。\n]*启动\s*M3/i.test(combinedAll);
+    const handoffSaysM26PendingOrRejected =
+      /M2\.6[^。\n]*(?:待独立复验|待独立验收)|(?:独立验收)?已?退回\s*M2\.6|M2\.6[^。\n]*退回/i.test(combinedLead);
+
+    const handoffCit = makeCitation(
+      handoffFile,
+      handoffDoc,
+      `docs/CURRENT_HANDOFF.md · L${h1?.lineStart ?? 1}`,
+      h1?.lineStart ?? 1,
+      Math.min((h1?.lineStart ?? 1) + 6, handoffDoc.lines.length),
+      'project_record',
+    );
 
     if (handoffClaimsM3Entered && m3Row && m3Row.status === 'not_started') {
       hasBlockingConflict = true;
@@ -503,18 +593,7 @@ function evaluateGenesisProject(
         title: '跨来源冲突：交接文档超前于阶段放行表（M3）',
         reason: `CURRENT_HANDOFF.md 称已进入 M3，但 ARCHITECTURE.md#genesis-release 记 M3 为「${m3Row.projectWording}」、M2.6 为「${m26Row?.projectWording ?? '未知'}」。保留权威放行表判定，停止自动推荐晋级。`,
         origin: 'rule_derivation',
-        citations: [
-          m3Row.citation,
-          ...(m26Row ? [m26Row.citation] : []),
-          makeCitation(
-            handoffFile,
-            handoffDoc,
-            `docs/CURRENT_HANDOFF.md · L${h1?.lineStart ?? 1}`,
-            h1?.lineStart ?? 1,
-            Math.min((h1?.lineStart ?? 1) + 6, handoffDoc.lines.length),
-            'project_record',
-          ),
-        ],
+        citations: [m3Row.citation, ...(m26Row ? [m26Row.citation] : []), handoffCit],
       });
     } else if (handoffClaimsM26Passed && m26Row && m26Row.status !== 'passed') {
       hasBlockingConflict = true;
@@ -527,17 +606,23 @@ function evaluateGenesisProject(
         title: '跨来源冲突：交接文档超前于阶段放行表（M2.6）',
         reason: `CURRENT_HANDOFF.md 宣称 M2.6 已通过，但放行表仍为「${m26Row.projectWording}」。停止自动晋级。`,
         origin: 'rule_derivation',
-        citations: [
-          m26Row.citation,
-          makeCitation(
-            handoffFile,
-            handoffDoc,
-            `docs/CURRENT_HANDOFF.md · L${h1?.lineStart ?? 1}`,
-            h1?.lineStart ?? 1,
-            Math.min((h1?.lineStart ?? 1) + 6, handoffDoc.lines.length),
-            'project_record',
-          ),
-        ],
+        citations: [m26Row.citation, handoffCit],
+      });
+    } else if (
+      (m3Row && m3Row.status === 'in_progress' && (handoffSaysM3NotStarted || handoffSaysM26PendingOrRejected)) ||
+      (m26Row && m26Row.status === 'passed' && handoffSaysM26PendingOrRejected)
+    ) {
+      hasBlockingConflict = true;
+      promotionBlockedReason =
+        '阶段放行表 docs/ARCHITECTURE.md#genesis-release 已标记 M2.6 通过 / M3 开发中，但 docs/CURRENT_HANDOFF.md 仍声明 M2.6 待独立验收/已退回或 M3 未启动；双源矛盾，停止自动推进。';
+      gaps.push({
+        id: 'genesis:release-ahead-of-handoff',
+        kind: 'cross_source_conflict',
+        severity: 'blocker',
+        title: '跨来源冲突：阶段放行表与当前交接矛盾（放行表超前或未同步退回/待验状态）',
+        reason: `ARCHITECTURE.md#genesis-release 记 M2.6 为「${m26Row?.projectWording ?? '未知'}」、M3 为「${m3Row?.projectWording ?? '未知'}」，但 CURRENT_HANDOFF.md 仍写明 M2.6 待验/退回或 M3 保持未启动。并列双方出处并停止自动推荐晋级。`,
+        origin: 'rule_derivation',
+        citations: [...(m26Row ? [m26Row.citation] : []), ...(m3Row ? [m3Row.citation] : []), handoffCit],
       });
     }
 
@@ -676,7 +761,10 @@ function evaluateGenesisProject(
     noActiveTaskReason = '存在跨来源冲突或前置签署缺件，已暂停自动推导当前任务与晋级。';
   } else if (currentRow?.stageId === 'M3' && currentRow.status === 'in_progress') {
     stageTitle = 'M3 首台机械';
-    stageSummary = 'M2.6 创作与保护已通过并完成声明一致性核对，已进入 M3；亲手创造、带载运行、因果对照、重开再改四项均待现场核验（本人确认与独立物理复算分别留项）。';
+    stageSummary =
+      prereqSignoffStatus === 'verified'
+        ? 'M2.6 创作与保护已通过并完成声明一致性核对，已进入 M3；亲手创造、带载运行、因果对照、重开再改四项均待现场核验（本人确认与独立物理复算分别留项）。'
+        : '放行表标记 M2.6 通过并进入 M3（注：前置签署文件未在已批准读取清单中，尚未做声明一致性核对）；M3 亲手创造、带载运行、因果对照、重开再改四项均待现场核验。';
 
     const m3Items = ['亲手创造', '带载运行', '因果对照', '重开再改'];
     for (const itemLabel of m3Items) {

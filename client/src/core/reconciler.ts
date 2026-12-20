@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, lstatSync, unwatchFile, watch, watchFile, type FSWatcher } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readProjectScopeDoubleCheck } from './project-scope.js';
 import { inspectGitWorktree, readScopeDoubleCheck } from './scope.js';
@@ -17,6 +17,7 @@ type ActiveWatcherSlot = {
   workspaceId: string;
   authGeneration: number;
   watchers: FSWatcher[];
+  watchedRootFiles: { filePath: string; listener: () => void }[];
   expectedWatcherCount: number;
   pollTimer?: NodeJS.Timeout;
   debounceTimer?: NodeJS.Timeout;
@@ -92,6 +93,7 @@ export class WorkspaceReconciler {
       workspaceId: ws.workspaceId,
       authGeneration: ws.authGeneration,
       watchers: [],
+      watchedRootFiles: [],
       expectedWatcherCount: 0,
       lastSignalRecordedMs: 0,
       notificationsEnabled,
@@ -124,6 +126,7 @@ export class WorkspaceReconciler {
       workspaceId: ws.workspaceId,
       authGeneration: ws.authGeneration,
       watchers: [],
+      watchedRootFiles: [],
       expectedWatcherCount: 0,
       lastSignalRecordedMs: 0,
       notificationsEnabled:
@@ -161,8 +164,17 @@ export class WorkspaceReconciler {
       }
     }
     slot.watchers = [];
+    for (const rf of slot.watchedRootFiles) {
+      try {
+        unwatchFile(rf.filePath, rf.listener);
+      } catch {
+        // ignore
+      }
+    }
+    slot.watchedRootFiles = [];
 
     const watchTargets: string[] = [];
+    const rootLevelFiles: string[] = [];
     if (ws.workspaceKind === 'project_p2' && ws.projectScope) {
       // Watch ONLY safe subdirectories containing approved relative paths (never root itself, to avoid Windows EPERM on root rename).
       const subDirs = new Set<string>();
@@ -170,11 +182,13 @@ export class WorkspaceReconciler {
         const dirRel = dirname(rel);
         if (dirRel && dirRel !== '.' && dirRel !== '/') {
           subDirs.add(join(ws.realRootPath, dirRel));
-          // Also watch immediate parent subdir (e.g. docs/ if docs/reviews/M2.6.md is watched).
           const parentRel = dirname(dirRel);
           if (parentRel && parentRel !== '.' && parentRel !== '/') {
             subDirs.add(join(ws.realRootPath, parentRel));
           }
+        } else {
+          // Fix L-3: Root-level approved files (e.g. STATUS.md) use non-locking stat watchFile so root directory isn't locked on Windows!
+          rootLevelFiles.push(join(ws.realRootPath, rel));
         }
       }
       for (const d of subDirs) {
@@ -233,6 +247,16 @@ export class WorkspaceReconciler {
         slot.watchers.push(watcher);
       } catch {
         // Periodic timer still covers missing or unavailable watchers.
+      }
+    }
+
+    for (const filePath of [...new Set(rootLevelFiles)]) {
+      try {
+        const listener = () => onEvent();
+        watchFile(filePath, { persistent: false, interval: Math.min(slot.pollIntervalMs, 1000) }, listener);
+        slot.watchedRootFiles.push({ filePath, listener });
+      } catch {
+        // Periodic timer still covers unavailable files.
       }
     }
   }
@@ -354,14 +378,23 @@ export class WorkspaceReconciler {
       }
     }
     slot.watchers = [];
+    for (const rf of slot.watchedRootFiles) {
+      try {
+        unwatchFile(rf.filePath, rf.listener);
+      } catch {
+        // ignore
+      }
+    }
+    slot.watchedRootFiles = [];
   }
 
   getActiveWatcherCount(workspaceId?: string): number {
     if (workspaceId) {
-      return this.slots.get(workspaceId)?.watchers.length ?? 0;
+      const s = this.slots.get(workspaceId);
+      return s ? s.watchers.length + s.watchedRootFiles.length : 0;
     }
     let total = 0;
-    for (const s of this.slots.values()) total += s.watchers.length;
+    for (const s of this.slots.values()) total += s.watchers.length + s.watchedRootFiles.length;
     return total;
   }
 

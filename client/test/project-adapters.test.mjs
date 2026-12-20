@@ -879,3 +879,220 @@ test('P2A-10 · 隔离公开只读副本对照（Genesis 2cbd2aa / 89fff27 / 0ed
     scratch.dispose();
   }
 });
+
+test('P2A-11 · 独立复验候选 #1 缺陷回归：反向跨来源冲突、当前通过阶段签署核对、越界链接阻断、撤权零残留与重授权门禁', () => {
+  // 1. SS-1: Reverse cross-source conflict (release table claims M2.6=通过 & M3=开发中 while handoff says M2.6 待独立验收 or 退回)
+  for (const [tag, handoff] of [
+    [
+      'pending',
+      `# Genesis 当前交接｜M2.6 动力与负载（待独立复验）\n\n**下一责任角色为 Codex 独立验收者。** 放行表维持 M2.6「待独立验收」，M3 保持「未启动」。M2.6 独立签署前严禁启动 M3。\n`,
+    ],
+    [
+      'rejected',
+      `# Genesis 当前交接｜M2.6 动力与负载（独立验收退回）\n\n**独立验收已退回 M2.6（R1–R4 阻断），下一责任角色为开发者。** M3 保持「未启动」，严禁启动 M3。\n`,
+    ],
+  ]) {
+    const fx = createTempDir(`td-p2-ss1-${tag}-`);
+    try {
+      const files = buildSyntheticGenesisFiles('m3_open');
+      files['docs/CURRENT_HANDOFF.md'] = handoff;
+      writeFixtureFiles(fx.root, files);
+      const prev = previewProjectScope(fx.root);
+      const r = readProjectScopeDoubleCheck(fx.root, fx.root, makeProjectScope(prev, { allowGit: false }));
+      assert.equal(r.ok, true);
+      const ov = evaluateProjectBatch(r.batch, `Reverse ${tag}`, 'synthetic_sample');
+      assert.equal(ov.hasBlockingConflict, true, `SS-1 failed for ${tag}`);
+      assert.equal(ov.stage.status, 'ambiguous');
+      assert.equal(ov.currentTasks.length, 0);
+      assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    } finally {
+      fx.dispose();
+    }
+  }
+
+  // 2. H-2: Current stage marked `通过` with M3 `未启动` and broken M2.6.md signoff MUST fail consistency check!
+  {
+    const fx = createTempDir('td-p2-h2-');
+    try {
+      const files = buildSyntheticGenesisFiles('m3_open');
+      files['docs/ARCHITECTURE.md'] = files['docs/ARCHITECTURE.md'].replace('| M3 | M2.6 | 开发中 |', '| M3 | M2.6 | 未启动 |');
+      files['docs/CURRENT_HANDOFF.md'] = '# Genesis 当前交接｜M2.6 通过（M3 未启动）\n\nM2.6 创作与保护均通过，M3 保持「未启动」。\n';
+      files['docs/reviews/M2.6.md'] = '# M2.6 独立通过 · ffffffffffffffffffffffffffffffffffffffff\n\n| 编号 | 结论 | 证据 |\n| --- | --- | --- |\n| 创作 | 退回 | — |\n';
+      writeFixtureFiles(fx.root, files);
+      const prev = previewProjectScope(fx.root);
+      const r = readProjectScopeDoubleCheck(fx.root, fx.root, makeProjectScope(prev, { allowGit: false }));
+      assert.equal(r.ok, true);
+      const ov = evaluateProjectBatch(r.batch, 'H2 Broken Current Passed', 'synthetic_sample');
+      assert.equal(ov.hasBlockingConflict, true);
+      assert.ok(ov.localObservations.some((o) => o.status === 'mismatch' && o.title.includes('M2.6.md')));
+    } finally {
+      fx.dispose();
+    }
+  }
+
+  // 3. M-1: Unapproved signoff must NOT falsely claim verified in summary; traversal link in table MUST block promotion!
+  {
+    const fx = createTempDir('td-p2-m1-');
+    try {
+      const files = buildSyntheticGenesisFiles('m3_open');
+      writeFixtureFiles(fx.root, files);
+      const prev = previewProjectScope(fx.root);
+      const rUnapp = readProjectScopeDoubleCheck(
+        fx.root,
+        fx.root,
+        makeProjectScope(prev, {
+          allowedPaths: ['docs/ARCHITECTURE.md', 'docs/CURRENT_HANDOFF.md'],
+          allowGit: false,
+        }),
+      );
+      assert.equal(rUnapp.ok, true);
+      const ovUnapp = evaluateProjectBatch(rUnapp.batch, 'M1 Unapproved', 'synthetic_sample');
+      assert.equal(ovUnapp.stage.summary.includes('并完成声明一致性核对'), false);
+      assert.ok(ovUnapp.stage.summary.includes('尚未做声明一致性核对'));
+
+      // Traversal link in release table
+      files['docs/ARCHITECTURE.md'] = files['docs/ARCHITECTURE.md'].replace('(reviews/M2.6.md)', '(../../secret.md)');
+      writeFixtureFiles(fx.root, files);
+      const rTrav = readProjectScopeDoubleCheck(fx.root, fx.root, makeProjectScope(prev, { allowGit: false }));
+      assert.equal(rTrav.ok, true);
+      const ovTrav = evaluateProjectBatch(rTrav.batch, 'M1 Traversal', 'synthetic_sample');
+      assert.equal(ovTrav.hasBlockingConflict, true);
+      assert.ok(ovTrav.gaps.some((g) => g.kind === 'cross_source_conflict' && g.title.includes('非法')));
+    } finally {
+      fx.dispose();
+    }
+  }
+
+  // 4. H-1 + L-1 + L-2 + L-3: Raw SQLite canary scrub after VACUUM, reauth confirmation gate, blob purge on disable retain, root-file non-locking watch!
+  for (const retainSanitized of [false, true]) {
+    const baseTmp = createTempDir('td-p2-h1base-');
+    const dbDir = createTempDir('td-p2-h1db-');
+    const secretDir = join(baseTmp.root, 'SECRET_PROJ_DIR_CANARY999');
+    mkdirSync(secretDir, { recursive: true });
+    let store = null;
+    let reconciler = null;
+    try {
+      const files = buildSyntheticGenesisFiles('m3_open');
+      files['docs/CURRENT_HANDOFF.md'] = files['docs/CURRENT_HANDOFF.md']
+        .replace('以 `89fff27` 的签署状态为准。', '以 `89fff27` 的签署状态为准。CANARY_IDENTITY_EXCERPT')
+        .replace('不提前开发 M3.1 接触与摩擦', '不提前开发 M3.1 接触与摩擦 CANARY_STOP_POINT');
+      writeFixtureFiles(secretDir, files);
+      const dbPath = join(dbDir.root, 'tracedesk.sqlite');
+      store = new TraceDeskStore(dbPath);
+      reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+
+      const prev = previewProjectScope(secretDir);
+      const ws = store.authorizeProjectWorkspace({
+        rootPath: secretDir,
+        label: prev.suggestedLabel,
+        sourceClass: 'real_project',
+        profile: 'genesis',
+        allowedPaths: prev.proposedAllowedPaths,
+        permissions: { allowRetainHistory: true, allowGit: false },
+      });
+      const r1 = reconciler.reconcileNow(ws.workspaceId, 'start');
+      assert.equal(r1.state, 'readable');
+      store.saveProjectConfirmation({
+        workspaceId: ws.workspaceId,
+        fieldKey: 'personal_priority',
+        targetLabel: '优先核对',
+        choice: 'custom_priority',
+        note: 'CANARY_CONF_NOTE',
+        boundPaths: ['docs/CURRENT_HANDOFF.md'],
+        boundSnapshotId: r1.lastProjectSnapshot.id,
+      });
+
+      // Test L-2 before revocation: disabling allowRetainHistory immediately purges snapshot blobs!
+      store.updateProjectScope(ws.workspaceId, { permissions: { allowRetainHistory: false } });
+      const evAfterDisable = store.getProjectSnapshotEvidence({
+        workspaceId: ws.workspaceId,
+        snapshotId: r1.lastProjectSnapshot.id,
+        relativePath: 'docs/CURRENT_HANDOFF.md',
+      });
+      // Because live file still matches snapshot SHA-256, liveMatchesSnapshot is true; mutate live file -> refused!
+      assert.equal(evAfterDisable.liveMatchesSnapshot, true);
+      writeFileSync(join(secretDir, 'docs/CURRENT_HANDOFF.md'), '# mutated\n', 'utf8');
+      const evAfterMut = store.getProjectSnapshotEvidence({
+        workspaceId: ws.workspaceId,
+        snapshotId: r1.lastProjectSnapshot.id,
+        relativePath: 'docs/CURRENT_HANDOFF.md',
+      });
+      assert.equal(evAfterMut.readable, false);
+      assert.equal(evAfterMut.reason, 'live_file_changed_historical_blob_unavailable');
+
+      // Backup, restore -> verify L-1 (confirmations blocked while reauthRequired=true)
+      const bk = store.createAndVerifyBackup(join(dbDir.root, 'backups'), '0.2.0-p2.1a', null);
+      const rest = store.restoreFromVerifiedBackup(bk.backupPath, bk.manifestPath);
+      assert.equal(rest.ok, true);
+      assert.throws(
+        () =>
+          store.saveProjectConfirmation({
+            workspaceId: ws.workspaceId,
+            fieldKey: 'personal_priority',
+            targetLabel: 'blocked',
+            choice: 'defer',
+            note: '',
+            boundPaths: ['docs/CURRENT_HANDOFF.md'],
+            boundSnapshotId: r1.lastProjectSnapshot.id,
+          }),
+        /reauth_required/,
+      );
+      const existingConfs = store.listProjectConfirmations(ws.workspaceId);
+      assert.throws(
+        () => store.revokeProjectConfirmation(ws.workspaceId, existingConfs[0].id),
+        /reauth_required/,
+      );
+
+      // Revoke and inspect raw SQLite bytes after VACUUM -> ZERO canary leaks!
+      store.revokeWorkspace(ws.workspaceId, retainSanitized);
+      reconciler.closeAll();
+      reconciler = null;
+      store.close();
+      store = null;
+
+      const rawBytes = readFileSync(dbPath).toString('latin1');
+      assert.equal(rawBytes.includes('SECRET_PROJ_DIR_CANARY999'), false, `dir basename leaked (retainSanitized=${retainSanitized})`);
+      assert.equal(rawBytes.includes('CANARY_IDENTITY_EXCERPT'), false, `identity excerpt leaked (retainSanitized=${retainSanitized})`);
+      assert.equal(rawBytes.includes('CANARY_STOP_POINT'), false, `stop point text leaked (retainSanitized=${retainSanitized})`);
+      assert.equal(rawBytes.includes('CANARY_CONF_NOTE'), false, `confirmation note leaked (retainSanitized=${retainSanitized})`);
+    } finally {
+      reconciler?.closeAll();
+      store?.close();
+      baseTmp.dispose();
+      dbDir.dispose();
+    }
+  }
+
+  // 5. L-3: Root-only non-Git generic project attaches watchFile without locking root dir on Windows!
+  {
+    const fx = createTempDir('td-p2-l3-');
+    const dbDir = createTempDir('td-p2-l3db-');
+    const renamed = `${fx.root}-renamed`;
+    let store = null;
+    let reconciler = null;
+    try {
+      writeFixtureFiles(fx.root, { 'STATUS.md': '# Generic\n\n## 状态\n进行中\n' });
+      store = new TraceDeskStore(join(dbDir.root, 'tracedesk.sqlite'));
+      reconciler = new WorkspaceReconciler(store, { notificationsEnabled: true, pollIntervalMs: 5000 });
+      const ws = store.authorizeProjectWorkspace({
+        rootPath: fx.root,
+        label: 'Root-Only Generic',
+        sourceClass: 'real_project',
+        profile: 'generic',
+        allowedPaths: ['STATUS.md'],
+        permissions: { allowRetainHistory: true, allowGit: false },
+      });
+      reconciler.startWorkspace(ws.workspaceId);
+      assert.ok(reconciler.getActiveWatcherCount(ws.workspaceId) >= 1, 'root-level file must be watched');
+      // Rename root while watchFile is active -> MUST succeed without Windows EPERM!
+      renameSync(fx.root, renamed);
+      assert.equal(existsSync(renamed), true);
+    } finally {
+      reconciler?.closeAll();
+      store?.close();
+      if (existsSync(renamed)) renameSync(renamed, fx.root);
+      fx.dispose();
+      dbDir.dispose();
+    }
+  }
+});

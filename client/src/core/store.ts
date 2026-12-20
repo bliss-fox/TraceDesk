@@ -709,7 +709,8 @@ export class TraceDeskStore {
       permissions?: { allowRetainHistory?: boolean; allowGit?: boolean };
     },
   ): WorkspaceRecord {
-    return this.withImmediateTx(() => {
+    let purgedBlobs = false;
+    const updated = this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
       if (ws.workspaceKind !== 'project_p2' || !ws.projectScope) throw new Error('not_project_workspace');
@@ -753,8 +754,23 @@ export class TraceDeskStore {
         )
         .run(nextSourceClass, nextProfile, JSON.stringify(nextScope), nextGen, now, workspaceId);
 
+      // Fix L-2: If user revoked history-text retention, immediately purge previously stored snapshot text blobs.
+      if (ws.projectScope.permissions.allowRetainHistory && !nextScope.permissions.allowRetainHistory) {
+        this.db.prepare('DELETE FROM project_snapshot_blobs WHERE workspace_id = ?').run(workspaceId);
+        purgedBlobs = true;
+      }
+
       return this.getWorkspace(workspaceId)!;
     });
+
+    if (purgedBlobs) {
+      try {
+        this.db.exec('VACUUM');
+      } catch {
+        // ignore
+      }
+    }
+    return updated;
   }
 
   updateWatchPolicy(
@@ -843,16 +859,26 @@ export class TraceDeskStore {
     reason: string,
     now: string,
   ): void {
+    // Fix H-1: Scrub label & project_scope_json on BOTH full wipe and sanitized retain so directory basenames never leak!
+    const scrubbedLabel = retainSanitized ? `[revoked:${ws.workspaceId}]` : '[revoked]';
     this.db
       .prepare(
         `UPDATE workspaces
          SET auth_generation = ?, paused = 1, revoked = 1, reauth_required = 0, retain_sanitized = ?,
-             root_path = '[revoked]', real_root_path = ?,
+             label = ?, root_path = '[revoked]', real_root_path = ?, project_scope_json = NULL,
              updated_at = ?, last_check_state = 'revoked', last_check_reason = ?,
              last_worktree_json = NULL
          WHERE workspace_id = ?`,
       )
-      .run(nextGen, retainSanitized ? 1 : 0, `[revoked:${ws.workspaceId}]`, now, reason, ws.workspaceId);
+      .run(
+        nextGen,
+        retainSanitized ? 1 : 0,
+        scrubbedLabel,
+        `[revoked:${ws.workspaceId}]`,
+        now,
+        reason,
+        ws.workspaceId,
+      );
 
     // Always purge local evidence caches, raw run copies, source revisions, drafts, and P2 raw snapshot text blobs.
     this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(ws.workspaceId);
@@ -867,9 +893,6 @@ export class TraceDeskStore {
       this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(ws.workspaceId);
-      this.db
-        .prepare('UPDATE workspaces SET project_scope_json = NULL WHERE workspace_id = ?')
-        .run(ws.workspaceId);
     } else {
       const reviewRows = this.db
         .prepare('SELECT id, worktree_json, frame_json FROM reviews WHERE workspace_id = ?')
@@ -887,7 +910,8 @@ export class TraceDeskStore {
         upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
       }
 
-      // Sanitize P2 project snapshots: strip raw worktree paths & raw excerpts while keeping high-level status/conflict summary.
+      // Fix H-1: Thoroughly sanitize P2 project snapshots — scrub projectName, ALL excerpts (including identities[*].citation),
+      // verbatim stop-point/task/nextStep/gap prose, and confirmation notes while retaining sanitized dispute/stage summary!
       const p2Rows = this.db
         .prepare('SELECT id, worktree_json, overview_json FROM project_snapshots WHERE workspace_id = ?')
         .all(ws.workspaceId) as { id: number; worktree_json: string; overview_json: string }[];
@@ -900,36 +924,57 @@ export class TraceDeskStore {
         wt.gitDir = null;
         wt.error = null;
         const ov = parseJson<ProjectOverview>(row.overview_json);
-        const scrubCitations = (cits: { excerpt: string }[]) =>
-          cits.map((c) => ({ ...c, excerpt: '[sanitized after revocation]' }));
-        ov.stage.citations = scrubCitations(ov.stage.citations) as typeof ov.stage.citations;
+        const scrubCitation = <T extends { excerpt: string }>(c: T): T => ({
+          ...c,
+          excerpt: '[sanitized after revocation]',
+        });
+        const scrubCitations = <T extends { excerpt: string }>(cits: T[]): T[] => cits.map(scrubCitation);
+
+        ov.projectName = scrubbedLabel;
+        ov.versionContext.identities = ov.versionContext.identities.map((id) => ({
+          ...id,
+          citation: id.citation ? scrubCitation(id.citation) : null,
+        }));
+        ov.stage.projectWording = '[sanitized]';
+        ov.stage.summary = '[sanitized after revocation]';
+        ov.stage.citations = scrubCitations(ov.stage.citations);
         ov.stage.stages = ov.stage.stages.map((s) => ({
           ...s,
-          citation: { ...s.citation, excerpt: '[sanitized after revocation]' },
+          citation: scrubCitation(s.citation),
         }));
         ov.currentTasks = ov.currentTasks.map((t) => ({
           ...t,
-          citations: scrubCitations(t.citations) as typeof t.citations,
+          projectWording: '[sanitized]',
+          detail: '[sanitized after revocation]',
+          citations: scrubCitations(t.citations),
         }));
-        ov.nextOwnerRole.citations = scrubCitations(ov.nextOwnerRole.citations) as typeof ov.nextOwnerRole.citations;
+        ov.nextOwnerRole.citations = scrubCitations(ov.nextOwnerRole.citations);
         ov.nextSteps = ov.nextSteps.map((n) => ({
           ...n,
-          citations: scrubCitations(n.citations) as typeof n.citations,
+          minimumAction: '[sanitized after revocation]',
+          citations: scrubCitations(n.citations),
         }));
         ov.stopPoints = ov.stopPoints.map((sp) => ({
           ...sp,
-          citations: scrubCitations(sp.citations) as typeof sp.citations,
+          text: '[sanitized after revocation]',
+          citations: scrubCitations(sp.citations),
         }));
         ov.gaps = ov.gaps.map((g) => ({
           ...g,
-          citations: scrubCitations(g.citations) as typeof g.citations,
+          reason: '[sanitized after revocation]',
+          citations: scrubCitations(g.citations),
         }));
         ov.localObservations = ov.localObservations.map((o) => ({
           ...o,
-          citations: scrubCitations(o.citations) as typeof o.citations,
+          detail: '[sanitized after revocation]',
+          citations: scrubCitations(o.citations),
         }));
         updP2.run(JSON.stringify(wt), JSON.stringify(ov), row.id);
       }
+
+      this.db
+        .prepare("UPDATE project_confirmations SET note = '[sanitized]' WHERE workspace_id = ?")
+        .run(ws.workspaceId);
 
       this.db
         .prepare(
@@ -1711,6 +1756,7 @@ export class TraceDeskStore {
       if (!ws) throw new Error('workspace_not_found');
       if (ws.workspaceKind !== 'project_p2') throw new Error('not_project_workspace');
       if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
 
       const snap = this.getProjectSnapshotById(input.workspaceId, input.boundSnapshotId);
       if (!snap) throw new Error('snapshot_not_found');
@@ -1770,6 +1816,7 @@ export class TraceDeskStore {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
       if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
       const existing = this.db
         .prepare('SELECT * FROM project_confirmations WHERE workspace_id = ? AND id = ?')
         .get(workspaceId, confirmationId) as Record<string, unknown> | undefined;
