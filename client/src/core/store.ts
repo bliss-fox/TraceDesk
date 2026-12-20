@@ -105,7 +105,8 @@ function recordRevocationInLedger(dbPath: string, entry: RevocationLedgerEntry):
     ledger.entries[idx] = {
       workspaceId: entry.workspaceId,
       realRootPathSha256: entry.realRootPathSha256 ?? prev.realRootPathSha256,
-      revokedAt: entry.revokedAt > prev.revokedAt ? entry.revokedAt : prev.revokedAt,
+      // Keep original revocation timestamp immutable so repeated restores never advance revokedAt past newer re-authorized workspaces.
+      revokedAt: prev.revokedAt <= entry.revokedAt ? prev.revokedAt : entry.revokedAt,
       retainSanitized: entry.retainSanitized && prev.retainSanitized,
       minAuthGeneration: Math.max(prev.minAuthGeneration, entry.minAuthGeneration),
     };
@@ -695,12 +696,13 @@ export class TraceDeskStore {
             : ws.retainSanitized;
           const nextGen =
             Math.max(ws.authGeneration, matched?.minAuthGeneration ?? ws.authGeneration) + 1;
+          const preservedRevokedAt = matched?.revokedAt ?? ws.updatedAt;
           this.scrubWorkspaceAsRevokedTx(
             ws,
             retainSanitized,
             nextGen,
             'revoked_preserved_across_restore',
-            now,
+            preservedRevokedAt,
           );
           revokedEnforcedCount += 1;
         } else {
@@ -1512,6 +1514,16 @@ export class TraceDeskStore {
         message: '工作区已撤权，拒绝提交决定。',
         preservedDraft: null,
         latestReview: null,
+        diff: null,
+      };
+    }
+    if (wsInitial.reauthRequired) {
+      return {
+        ok: false,
+        code: 'reauth_required',
+        message: '该工作区系从备份恢复，需重新授权目录访问并完成可读核对后方可提交决定。',
+        preservedDraft: this.getDecisionDraft(draftInput.workspaceId),
+        latestReview: this.listReviews(draftInput.workspaceId).at(-1) ?? null,
         diff: null,
       };
     }

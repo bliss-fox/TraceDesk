@@ -305,6 +305,76 @@ test('S4 · 异常对照：恢复旧备份永不复活已撤权工作区（完�
     assert.equal(reopened.getWorkspace(wsB.workspaceId).revoked, true);
     assert.equal(reopened.getWorkspace(wsB.workspaceId).rootPath, '[revoked]');
     assert.equal(reopened.listRunVariants(wsB.workspaceId).length, 0);
+
+    // Case D: Revoke ws-1 -> freshly re-authorize same path (ws-2) -> commit decision -> backup B2 ->
+    // restore B2 -> reauthorize ws-2 -> backup B3 -> restore B3 -> ws-2 decisions & reviews MUST survive intact!
+    const wsFresh = reopened.authorizeWorkspace(fx.root, 'reauthed-same-path');
+    assert.notEqual(wsFresh.workspaceId, wsA.workspaceId);
+    const rec2 = new WorkspaceReconciler(reopened, { notificationsEnabled: false });
+    try {
+      const check2 = rec2.reconcileNow(wsFresh.workspaceId, 'start');
+      const bkFresh1 = reopened.createAndVerifyBackup(backupDir, '0.1.0-p1');
+      const committed = reopened.commitDecision(
+        {
+          workspaceId: wsFresh.workspaceId,
+          reviewId: check2.lastReview.id,
+          fingerprint: check2.lastReview.fingerprint,
+          authGeneration: wsFresh.authGeneration,
+          worktreeHead: null,
+          worktreeBranch: null,
+          worktreeStatusDigest: 'non-git',
+          decisionVersion: 0,
+          kind: 'accept',
+          owner: '负责人',
+          scopeNote: 'fresh reauth',
+          rationale: '重新授权后正式决定',
+          expiresAt: null,
+        },
+        () => rec2.reconcileNow(wsFresh.workspaceId, 'pre-decision'),
+      );
+      assert.equal(committed.ok, true);
+      const bkFresh2 = reopened.createAndVerifyBackup(backupDir, '0.1.0-p1');
+
+      // 1st restore drill of bkFresh2
+      assert.equal(reopened.restoreFromVerifiedBackup(bkFresh2.backupPath, bkFresh2.manifestPath).ok, true);
+      assert.equal(reopened.getWorkspace(wsFresh.workspaceId).revoked, false);
+      assert.equal(reopened.getWorkspace(wsFresh.workspaceId).reauthRequired, true);
+      // commitDecision while reauth_required MUST return code 'reauth_required' even before backup_required!
+      const blockedReauth = reopened.commitDecision(
+        {
+          workspaceId: wsFresh.workspaceId,
+          reviewId: check2.lastReview.id,
+          fingerprint: check2.lastReview.fingerprint,
+          authGeneration: reopened.getWorkspace(wsFresh.workspaceId).authGeneration,
+          worktreeHead: null,
+          worktreeBranch: null,
+          worktreeStatusDigest: 'non-git',
+          decisionVersion: 1,
+          kind: 'reverify',
+          owner: '负责人',
+          scopeNote: 'blocked',
+          rationale: 'should fail with reauth_required',
+          expiresAt: null,
+        },
+        () => rec2.reconcileNow(wsFresh.workspaceId, 'pre-decision'),
+      );
+      assert.equal(blockedReauth.ok, false);
+      assert.equal(blockedReauth.code, 'reauth_required');
+
+      // Re-authorize wsFresh, take brand-new backup bkFresh3, restore bkFresh3 -> wsFresh MUST NOT be falsely revoked!
+      reopened.reauthorizeWorkspace(wsFresh.workspaceId, fx.root);
+      const bkFresh3 = reopened.createAndVerifyBackup(backupDir, '0.1.0-p1');
+      assert.equal(reopened.restoreFromVerifiedBackup(bkFresh3.backupPath, bkFresh3.manifestPath).ok, true);
+      assert.equal(reopened.getWorkspace(wsFresh.workspaceId).revoked, false);
+      assert.equal(reopened.getWorkspace(wsFresh.workspaceId).reauthRequired, true);
+      assert.equal(reopened.listDecisions(wsFresh.workspaceId).length, 1);
+      assert.ok(reopened.listReviews(wsFresh.workspaceId).length >= 1);
+      // Meanwhile old wsA stays revoked if still present or absent
+      assert.ok(!reopened.getWorkspace(wsA.workspaceId) || reopened.getWorkspace(wsA.workspaceId).revoked === true);
+      void bkFresh1;
+    } finally {
+      rec2.closeAll();
+    }
   } finally {
     reopened.close();
   }
