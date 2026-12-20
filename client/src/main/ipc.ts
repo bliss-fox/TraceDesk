@@ -838,7 +838,7 @@ export function registerIpcHandlers(options: {
     if (pick.canceled || !pick.filePaths[0]) {
       return { canceled: true as const };
     }
-    const proc = process as NodeJS.Process & { noAsar?: boolean };
+    const proc = process as unknown as { noAsar?: boolean };
     const prevNoAsar = proc.noAsar;
     proc.noAsar = true;
     let pickedReal: string;

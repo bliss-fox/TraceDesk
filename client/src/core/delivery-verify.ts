@@ -66,7 +66,7 @@ export function hashAuthorizedDeliveryFile(
   // Inside packaged Electron utilityProcess, Electron's fs patch intercepts `*.asar` paths as virtual
   // directories unless `process.noAsar = true`. Since this routine is purely synchronous and never
   // loads JS modules, temporarily disabling ASAR interception lets us hash real `app.asar` packages!
-  const proc = process as NodeJS.Process & { noAsar?: boolean };
+  const proc = process as unknown as { noAsar?: boolean };
   const prevNoAsar = proc.noAsar;
   proc.noAsar = true;
   try {
