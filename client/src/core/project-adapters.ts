@@ -1420,6 +1420,12 @@ function tdExtractPrimaryPhase(raw: string): string | null {
   return nonP0 ?? matches[0];
 }
 
+function tdExtractLeadPhase(raw: string): string | null {
+  const cleaned = stripMarkdownFormatting(raw);
+  const m = cleaned.match(/^(?:历史退回[：:]\s*)?(P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?)\s+候选\s*#\d+/i);
+  return m ? m[1] : null;
+}
+
 function tdExtractCandidate(raw: string): { candidateNum: number; rev: number | null } | null {
   const cleaned = stripMarkdownFormatting(raw);
   const m = cleaned.match(TD_CANDIDATE_RE);
@@ -1471,7 +1477,7 @@ function tdClassifyClauseStates(raw: string): Set<TdStateKind> {
     }
 
     const isRejected =
-      /(?:当前候选[^。；;\n]{0,16}已退回|独立复验退回|结论\s*REJECT|已退回)/i.test(c) &&
+      /(?:当前候选[^。；;\n]{0,16}已退回|独立复验退回|结论\s*REJECT|负责人(?:已)?(?:裁决|决定)?退回|已退回)/i.test(c) &&
       !/(?:历史退回|曾退回|接受[、或/]补验[、或/]退回|接受[、或/]退回)/.test(c);
     if (isRejected) {
       out.add('rejected');
@@ -1765,7 +1771,8 @@ function evaluateTraceDeskProject(
       if (bodySignals.stateLine === null) bodySignals.stateLine = line;
     }
 
-    const linePhase = tdExtractPrimaryPhase(clean);
+    const isCandLedBullet = /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(clean);
+    const linePhase = isCandLedBullet ? tdExtractLeadPhase(clean) : tdExtractPrimaryPhase(clean);
     const lineCand = tdExtractCandidate(clean);
     const isBaselineLine = isBaselineReferenceLine(clean);
     const hasSubjectContext =
@@ -1792,11 +1799,40 @@ function evaluateTraceDeskProject(
           (bodySignals.cand.candidateNum === lineCand.candidateNum && bodySignals.cand.rev === null && lineCand.rev !== null)
         ) {
           bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
+        } else if (
+          bodySignals.cand.candidateNum === lineCand.candidateNum &&
+          bodySignals.cand.rev !== null &&
+          lineCand.rev !== null &&
+          bodySignals.cand.rev !== lineCand.rev
+        ) {
+          bodySignals.subjectConflicts.push(
+            `生效正文前后修订号不一致（候选 #${lineCand.candidateNum} rev ${bodySignals.cand.rev} vs rev ${lineCand.rev}）。`,
+          );
+          if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
         } else if (checkInternalConflict && lineCand.candidateNum !== bodySignals.cand.candidateNum) {
           bodySignals.subjectConflicts.push(
             `生效正文前后候选编号不一致（候选 #${bodySignals.cand.candidateNum} vs 候选 #${lineCand.candidateNum}）。`,
           );
           if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
+        }
+        // Also inspect repeated mentions of the SAME candidate number on an active ruling/next-step line
+        // (e.g., "审阅候选 #3 rev 2 报告，决定对候选 #3 rev 1 接受") so intra-line rev mismatches are caught!
+        if (checkInternalConflict && !isCandLedBullet && bodySignals.cand) {
+          for (const m of clean.matchAll(/候选\s*#(\d+)(?:\s*rev\s*(\d+))?/gi)) {
+            const cNum = Number(m[1]);
+            const cRev = m[2] ? Number(m[2]) : null;
+            if (
+              cNum === bodySignals.cand.candidateNum &&
+              cRev !== null &&
+              bodySignals.cand.rev !== null &&
+              cRev !== bodySignals.cand.rev
+            ) {
+              bodySignals.subjectConflicts.push(
+                `生效正文前后修订号不一致（候选 #${cNum} rev ${bodySignals.cand.rev} vs rev ${cRev}）。`,
+              );
+              if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
+            }
+          }
         }
       }
       if (!isBaselineLine) {
@@ -1819,7 +1855,7 @@ function evaluateTraceDeskProject(
 
     // Active candidate-led bullet (already filtered from superseded/historical candidates).
     if (/^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(clean) && lineCand) {
-      const effectivePhase = linePhase ?? sectionPhaseHint;
+      const effectivePhase = tdExtractLeadPhase(clean) ?? sectionPhaseHint;
       if (effectivePhase && !bodySignals.phase) {
         bodySignals.phase = effectivePhase;
         bodySignals.phaseLine = line;
@@ -1828,6 +1864,16 @@ function evaluateTraceDeskProject(
         bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
       } else if (bodySignals.cand.candidateNum === lineCand.candidateNum && bodySignals.cand.rev === null && lineCand.rev !== null) {
         bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
+      } else if (
+        bodySignals.cand.candidateNum === lineCand.candidateNum &&
+        bodySignals.cand.rev !== null &&
+        lineCand.rev !== null &&
+        bodySignals.cand.rev !== lineCand.rev
+      ) {
+        bodySignals.subjectConflicts.push(
+          `生效正文前后修订号不一致（候选 #${lineCand.candidateNum} rev ${bodySignals.cand.rev} vs rev ${lineCand.rev}）。`,
+        );
+        if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
       }
       const cm = clean.match(TD_CODE_COMMIT_RE);
       if (cm && !bodySignals.candidateCodeCommit) {
@@ -1840,8 +1886,8 @@ function evaluateTraceDeskProject(
     }
   };
 
-  // Pre-collect all candidate-led bullets across ALL active status H2 subtrees so evolution lists
-  // cleanly identify the latest active candidate vs superseded / rejected prior candidates!
+  // Pre-collect all candidate-led bullets AND candidate-bearing level >= 3 subheadings across active status H2 subtrees
+  // so evolution lists & per-candidate subheadings cleanly separate latest active candidate from historical ones!
   type CandidateLedEntry = {
     clean: string;
     line: number;
@@ -1851,12 +1897,18 @@ function evaluateTraceDeskProject(
     supersededOrRejected: boolean;
   };
   const candidateLedEntries: CandidateLedEntry[] = [];
+  const subheadingCandKeys: number[] = [];
 
   for (const sec of activeStatusSections) {
     const rootTitle = stripMarkdownFormatting(sec.title);
     const rootPhase = tdExtractPrimaryPhase(rootTitle);
     for (const sub of getAuthoritativeSubtree(sec)) {
-      const subPhase = tdExtractPrimaryPhase(stripMarkdownFormatting(sub.title)) ?? rootPhase;
+      const subTitle = stripMarkdownFormatting(sub.title);
+      const subPhase = (sub.level > 2 ? tdExtractLeadPhase(subTitle) ?? tdExtractPrimaryPhase(subTitle) : null) ?? rootPhase;
+      if (sub.level > 2) {
+        const sc = tdExtractCandidate(subTitle);
+        if (sc) subheadingCandKeys.push(candSortKey(sc));
+      }
       for (const b of sub.bullets) {
         const clean = stripMarkdownFormatting(b.text);
         if (isKnownLimitationBullet(clean)) continue;
@@ -1881,6 +1933,10 @@ function evaluateTraceDeskProject(
     candidateLedEntries.length > 0
       ? Math.max(...candidateLedEntries.map((e) => e.key))
       : -1;
+  const maxSubheadingCandKey =
+    subheadingCandKeys.length > 0
+      ? Math.max(maxCandidateKey, ...subheadingCandKeys)
+      : maxCandidateKey;
   const candidateLedByLine = new Map<number, CandidateLedEntry>(
     candidateLedEntries.map((e) => [e.line, e]),
   );
@@ -1904,18 +1960,54 @@ function evaluateTraceDeskProject(
 
     for (const sub of getAuthoritativeSubtree(sec)) {
       const subTitle = stripMarkdownFormatting(sub.title);
-      const subPhase = (sub.level > 2 ? tdExtractPrimaryPhase(subTitle) : null) ?? rootPhase;
+      const subPhase = (sub.level > 2 ? tdExtractLeadPhase(subTitle) ?? tdExtractPrimaryPhase(subTitle) : null) ?? rootPhase;
       const subCand = sub.level > 2 ? tdExtractCandidate(subTitle) : null;
       const isStopSubheading = sub.level > 2 && /^(?:停点|禁止事项|红线)/.test(subTitle);
 
+      if (sub.level > 2 && subCand) {
+        const subKey = candSortKey(subCand);
+        const subIsHistoricalWording = isSupersededOrRejectedWording(subTitle) || /历史退回/.test(subTitle);
+        const refCand = h1Cand ?? metaCand;
+        const isOlderSubheading =
+          subKey < maxSubheadingCandKey ||
+          (subIsHistoricalWording && refCand !== null && candSortKey(refCand) > subKey);
+        if (isOlderSubheading) {
+          const subText = [
+            subTitle,
+            ...sub.paragraphs.map((p) => stripMarkdownFormatting(p.text)),
+            ...sub.bullets.map((b) => stripMarkdownFormatting(b.text)),
+          ].join(' ');
+          historicalRejections.push({
+            phase: tdExtractLeadPhase(subTitle) ?? rootPhase,
+            candidateNum: subCand.candidateNum,
+            rev: subCand.rev,
+            commit: subText.match(TD_CODE_COMMIT_RE)?.[1] ?? null,
+            line: sub.lineStart,
+            summary: subTitle.slice(0, 140),
+          });
+          continue;
+        }
+      }
+
       if (sub.level > 2) {
-        // Check level >= 3 heading itself for phase/candidate/state signals (e.g., "### 候选 #2 进展").
-        if (subCand && (!bodySignals.cand || candSortKey(subCand) >= candSortKey(bodySignals.cand))) {
+        // Check active level >= 3 heading itself for phase/candidate/state signals (e.g., "### 候选 #3 待负责人裁决").
+        if (subCand) {
           if (
             !bodySignals.cand ||
+            candSortKey(subCand) > candSortKey(bodySignals.cand) ||
             (bodySignals.cand.candidateNum === subCand.candidateNum && bodySignals.cand.rev === null && subCand.rev !== null)
           ) {
             bodySignals.cand = { candidateNum: subCand.candidateNum, rev: subCand.rev, line: sub.lineStart };
+          } else if (
+            bodySignals.cand.candidateNum === subCand.candidateNum &&
+            bodySignals.cand.rev !== null &&
+            subCand.rev !== null &&
+            bodySignals.cand.rev !== subCand.rev
+          ) {
+            bodySignals.subjectConflicts.push(
+              `生效正文前后修订号不一致（候选 #${subCand.candidateNum} rev ${bodySignals.cand.rev} vs rev ${subCand.rev}）。`,
+            );
+            if (bodySignals.conflictLine === null) bodySignals.conflictLine = sub.lineStart;
           }
         }
         for (const st of tdClassifyClauseStates(subTitle)) {
@@ -1947,7 +2039,7 @@ function evaluateTraceDeskProject(
           const rc = tdExtractCandidate(clean);
           if (rc) {
             historicalRejections.push({
-              phase: tdExtractPrimaryPhase(clean) ?? subPhase,
+              phase: tdExtractLeadPhase(clean) ?? subPhase,
               candidateNum: rc.candidateNum,
               rev: rc.rev,
               commit: clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null,
@@ -1969,7 +2061,9 @@ function evaluateTraceDeskProject(
 
           if (isStrictlyOlderThanEvolutionLatest || isOlderRejectedComparedToH1) {
             historicalRejections.push({
-              phase: tdExtractPrimaryPhase(clean) ?? candEntry.secPhase,
+              // Strictly attribute historical bullet to its explicit candidate-lead phase or owning section phase,
+              // NEVER letting narrative references to other stages (e.g. P1 archive or old bug text) hijack ownership!
+              phase: tdExtractLeadPhase(clean) ?? candEntry.secPhase,
               candidateNum: candEntry.cand.candidateNum,
               rev: candEntry.cand.rev,
               commit: clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null,
@@ -1979,7 +2073,7 @@ function evaluateTraceDeskProject(
             continue;
           }
           // Latest / active candidate entry: record with high candidate-commit precedence!
-          recordActiveLineSignals(clean, b.line, candEntry.secPhase, 'high', false, true);
+          recordActiveLineSignals(clean, b.line, candEntry.secPhase, 'high', true, true);
           continue;
         }
 
@@ -2042,51 +2136,149 @@ function evaluateTraceDeskProject(
   }
 
   // Check artifact section heading as fallback for rev / frozen code commit if matching current candidate.
-  let artifactCand: { candidateNum: number; rev: number | null } | null = null;
+  let artifactPhase: string | null = null;
+  let artifactCand: { candidateNum: number; rev: number | null; line: number } | null = null;
   let artifactCodeCommit: { hash: string; line: number } | null = null;
   for (const sec of artifactSections) {
     const titleClean = stripMarkdownFormatting(sec.title);
+    const ap = tdExtractPrimaryPhase(titleClean);
     const ac = tdExtractCandidate(titleClean);
     const am = titleClean.match(TD_CODE_COMMIT_RE);
-    if (ac && !artifactCand) artifactCand = ac;
+    if (ap && !artifactPhase) artifactPhase = ap;
+    if (ac && !artifactCand) artifactCand = { ...ac, line: sec.lineStart };
     if (am && !artifactCodeCommit) artifactCodeCommit = { hash: am[1], line: sec.lineStart };
   }
 
-  // 5. Cross-check H1 vs Active Body (and internal active body) for conflicts!
+  // 5. Cross-check H1 vs H1 Metadata vs Active Body vs Artifact Heading for status/phase/candidate/revision conflicts!
   const bodyStatePicked = tdPickSingleState(bodySignals.states);
-  const conflicts: string[] = [...bodySignals.subjectConflicts];
+  const rawConflicts: string[] = [...bodySignals.subjectConflicts];
+  const extraConflictLines: { label: string; line: number }[] = [];
 
   if (h1StatePicked.conflict) {
-    conflicts.push(`标题「${h1Text}」自身同时包含互相矛盾的状态表述。`);
+    rawConflicts.push(`标题「${h1Text}」自身同时包含互相矛盾的状态表述。`);
   }
   if (bodyStatePicked.conflict) {
-    conflicts.push('交接生效正文同时声明已验收归档与待裁决/进行中等矛盾状态。');
+    rawConflicts.push('交接生效正文同时声明已验收归档与待裁决/进行中等矛盾状态。');
   }
   if (
     h1StatePicked.state &&
     bodyStatePicked.state &&
     h1StatePicked.state !== bodyStatePicked.state
   ) {
-    conflicts.push(
+    rawConflicts.push(
       `交接标题状态（${h1StatePicked.state}）与生效正文状态（${bodyStatePicked.state}）矛盾。`,
     );
   }
   if (h1Phase && bodySignals.phase && h1Phase !== bodySignals.phase) {
-    conflicts.push(`交接标题阶段（${h1Phase}）与生效正文阶段（${bodySignals.phase}）不一致。`);
+    rawConflicts.push(`交接标题阶段（${h1Phase}）与生效正文阶段（${bodySignals.phase}）不一致。`);
   }
   if (h1Cand && bodySignals.cand && h1Cand.candidateNum !== bodySignals.cand.candidateNum) {
-    conflicts.push(
+    rawConflicts.push(
       `交接标题候选编号（候选 #${h1Cand.candidateNum}）与生效正文候选编号（候选 #${bodySignals.cand.candidateNum}）不一致。`,
     );
   }
+  // Same-candidate revision consistency checks (omitted rev on one side is compatible; explicit rev mismatch MUST block!).
+  if (
+    h1Cand &&
+    bodySignals.cand &&
+    h1Cand.candidateNum === bodySignals.cand.candidateNum &&
+    h1Cand.rev !== null &&
+    bodySignals.cand.rev !== null &&
+    h1Cand.rev !== bodySignals.cand.rev
+  ) {
+    rawConflicts.push(
+      `交接标题修订号（候选 #${h1Cand.candidateNum} rev ${h1Cand.rev}）与生效正文修订号（候选 #${bodySignals.cand.candidateNum} rev ${bodySignals.cand.rev}）不一致。`,
+    );
+    extraConflictLines.push({ label: '生效正文修订位置', line: bodySignals.cand.line });
+  }
+  const metaMatchesPhase = !metaPhase || !h1Phase || metaPhase === h1Phase;
+  if (
+    metaMatchesPhase &&
+    h1Cand &&
+    metaCand &&
+    h1Cand.candidateNum === metaCand.candidateNum &&
+    h1Cand.rev !== null &&
+    metaCand.rev !== null &&
+    h1Cand.rev !== metaCand.rev
+  ) {
+    rawConflicts.push(
+      `交接标题修订号（候选 #${h1Cand.candidateNum} rev ${h1Cand.rev}）与版本说明行修订号（候选 #${metaCand.candidateNum} rev ${metaCand.rev}）不一致。`,
+    );
+    extraConflictLines.push({ label: '版本说明行', line: h1MetaLine });
+  }
+  if (
+    metaMatchesPhase &&
+    bodySignals.cand &&
+    metaCand &&
+    bodySignals.cand.candidateNum === metaCand.candidateNum &&
+    bodySignals.cand.rev !== null &&
+    metaCand.rev !== null &&
+    bodySignals.cand.rev !== metaCand.rev
+  ) {
+    rawConflicts.push(
+      `生效正文修订号（候选 #${bodySignals.cand.candidateNum} rev ${bodySignals.cand.rev}）与版本说明行修订号（候选 #${metaCand.candidateNum} rev ${metaCand.rev}）不一致。`,
+    );
+    extraConflictLines.push({ label: '版本说明行', line: h1MetaLine });
+  }
+  const artifactMatchesPhase = !artifactPhase || !h1Phase || artifactPhase === h1Phase;
+  if (
+    artifactMatchesPhase &&
+    h1Cand &&
+    artifactCand &&
+    h1Cand.candidateNum === artifactCand.candidateNum &&
+    h1Cand.rev !== null &&
+    artifactCand.rev !== null &&
+    h1Cand.rev !== artifactCand.rev
+  ) {
+    rawConflicts.push(
+      `交接标题修订号（候选 #${h1Cand.candidateNum} rev ${h1Cand.rev}）与打包产物标题修订号（候选 #${artifactCand.candidateNum} rev ${artifactCand.rev}）不一致。`,
+    );
+    extraConflictLines.push({ label: '打包产物标题', line: artifactCand.line });
+  }
+  if (
+    artifactMatchesPhase &&
+    bodySignals.cand &&
+    artifactCand &&
+    bodySignals.cand.candidateNum === artifactCand.candidateNum &&
+    bodySignals.cand.rev !== null &&
+    artifactCand.rev !== null &&
+    bodySignals.cand.rev !== artifactCand.rev
+  ) {
+    rawConflicts.push(
+      `生效正文修订号（候选 #${bodySignals.cand.candidateNum} rev ${bodySignals.cand.rev}）与打包产物标题修订号（候选 #${artifactCand.candidateNum} rev ${artifactCand.rev}）不一致。`,
+    );
+    extraConflictLines.push({ label: '打包产物标题', line: artifactCand.line });
+  }
+
+  const conflicts = [...new Set(rawConflicts)];
 
   if (conflicts.length > 0) {
     const conflictLine =
-      bodySignals.conflictLine ?? bodySignals.phaseLine ?? bodySignals.stateLine ?? activeDecisionSec?.lineStart ?? nextSec?.lineStart ?? 1;
-    const conflictCitations = [
+      bodySignals.conflictLine ??
+      bodySignals.cand?.line ??
+      bodySignals.phaseLine ??
+      bodySignals.stateLine ??
+      activeDecisionSec?.lineStart ??
+      nextSec?.lineStart ??
+      1;
+    const citedLines = new Set<number>([h1Line]);
+    const conflictCitations: EvidenceCitation[] = [
       makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · H1 (L${h1Line})`, h1Line, h1Line, 'project_record'),
-      makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · 正文冲突位置 (L${conflictLine})`, conflictLine, conflictLine, 'project_record'),
     ];
+    if (!citedLines.has(conflictLine)) {
+      citedLines.add(conflictLine);
+      conflictCitations.push(
+        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · 正文冲突位置 (L${conflictLine})`, conflictLine, conflictLine, 'project_record'),
+      );
+    }
+    for (const extra of extraConflictLines) {
+      if (!citedLines.has(extra.line)) {
+        citedLines.add(extra.line);
+        conflictCitations.push(
+          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · ${extra.label} (L${extra.line})`, extra.line, extra.line, 'project_record'),
+        );
+      }
+    }
     gaps.push({
       id: 'tracedesk:h1-body-conflict',
       kind: 'cross_source_conflict',
@@ -2582,7 +2774,10 @@ function evaluateTraceDeskProject(
     const histRejSummary =
       priorRejected.length > 0
         ? `历史退回：${priorRejected
-            .map((r) => `${r.phase ?? currentPhase} 候选 #${r.candidateNum}${r.commit ? ` (${r.commit})` : ''}`)
+            .map((r) => {
+              const lbl = tdFormatSubject(r.phase ?? currentPhase, r.candidateNum, r.rev) ?? `候选 #${r.candidateNum}`;
+              return r.commit ? `${lbl} (${r.commit})` : lbl;
+            })
             .join('、')}。`
         : '';
     const futureStopSummary =

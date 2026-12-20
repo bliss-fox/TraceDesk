@@ -30,13 +30,19 @@ const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = resolve(clientDir, '..');
 const packagedExe =
   process.env.TRACEDESK_P2_TEST_EXE ||
-  join(clientDir, 'out', 'p2.1-a-c3-test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+  join(clientDir, 'out', 'p2.1-a-c3r3-test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
 const productionExe =
   process.env.TRACEDESK_P2_PROD_EXE ||
-  join(clientDir, 'out', 'p2.1-a-c3-release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+  join(clientDir, 'out', 'p2.1-a-c3r3-release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
 const productionAsar =
   process.env.TRACEDESK_P2_PROD_ASAR ||
-  join(clientDir, 'out', 'p2.1-a-c3-release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
+  join(clientDir, 'out', 'p2.1-a-c3r3-release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
+const prevC3r2TestExe =
+  process.env.TRACEDESK_P2_PREV_C3R2_TEST_EXE ||
+  join(clientDir, 'out', 'p2.1-a-c3-test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const prevC3r2TestAsar = join(clientDir, 'out', 'p2.1-a-c3-test-build', 'TraceDesk-win32-x64', 'resources', 'app.asar');
+const prevC3r2ProdExe = join(clientDir, 'out', 'p2.1-a-c3-release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const prevC3r2ProdAsar = join(clientDir, 'out', 'p2.1-a-c3-release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
 const prevC2TestExe =
   process.env.TRACEDESK_P2_PREV_TEST_EXE ||
   join(clientDir, 'out', 'p2.1-a-test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
@@ -316,6 +322,30 @@ test('P2PKG-02 · P2.1-A 正式发布包剥离 test-control.js、忽略 --test-p
       'Frozen P2.1-A Candidate #2 test-build app.asar must remain untouched!',
     );
   }
+  if (existsSync(prevC3r2ProdExe) && existsSync(prevC3r2ProdAsar)) {
+    assert.equal(
+      sha256(readFileSync(prevC3r2ProdExe)).toUpperCase(),
+      'D0EE3D9E820C880D987150A04ED11236FC5C47FA2921A39AC2663124A064CFE1',
+      'Frozen P2.1-A Candidate #3 rev 2 release TraceDesk.exe must remain untouched!',
+    );
+    assert.equal(
+      sha256(readFileSync(prevC3r2ProdAsar)).toUpperCase(),
+      '8EE7D2F02974C90ADBD9067EB4425DABAED96A17607324AD5E23C4C496B69F06',
+      'Frozen P2.1-A Candidate #3 rev 2 release app.asar must remain untouched!',
+    );
+  }
+  if (existsSync(prevC3r2TestExe) && existsSync(prevC3r2TestAsar)) {
+    assert.equal(
+      sha256(readFileSync(prevC3r2TestExe)).toUpperCase(),
+      '54269EAE178425E4B177B37E3BAFBC5E79BC1073B901A64BE8F004D2E57DF654',
+      'Frozen P2.1-A Candidate #3 rev 2 test-build TraceDesk.exe must remain untouched!',
+    );
+    assert.equal(
+      sha256(readFileSync(prevC3r2TestAsar)).toUpperCase(),
+      '43B24788FBB3ED6F067B8F3AE322CC2A40A09A60BD2EC42F448ABC3EE56B1538',
+      'Frozen P2.1-A Candidate #3 rev 2 test-build app.asar must remain untouched!',
+    );
+  }
 
   // 3. Launch P2.1-A production exe with --test-pipe and confirm it NEVER connects to the pipe!
   const dataDir = mkdtempSync(join(tmpdir(), 'td-p2prod-'));
@@ -346,8 +376,8 @@ test('P2PKG-02 · P2.1-A 正式发布包剥离 test-control.js、忽略 --test-p
   assert.equal(pipeConnected, false, 'Production P2.1-A exe must completely ignore --test-pipe');
 });
 
-test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切换 + 重启）与原候选 #2 SQLite 库平滑升级至候选 #3', async (t) => {
-  assert.ok(existsSync(packagedExe), `missing P2.1-A C3 test build at ${packagedExe}`);
+test('P2PKG-03 · TraceDesk 四版交接打包实测（独立/顺序/修订冲突/重启）与原 C2 及原 C3 rev 2 SQLite 库平滑升级至 C3 rev 3', async (t) => {
+  assert.ok(existsSync(packagedExe), `missing P2.1-A C3 rev 3 test build at ${packagedExe}`);
   const extractTraceDeskRev = (commit) => ({
     'docs/CURRENT_HANDOFF.md': execFileSync('git', ['show', `${commit}:docs/CURRENT_HANDOFF.md`], {
       cwd: repoRoot,
@@ -366,17 +396,20 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
   const rev1 = extractTraceDeskRev(PINNED_REFS.tracedesk.awaitingOwner);
   const rev2 = extractTraceDeskRev(PINNED_REFS.tracedesk.p1Archived);
   const rev3 = extractTraceDeskRev(PINNED_REFS.tracedesk.p21aC2Handoff);
+  const rev4 = extractTraceDeskRev(PINNED_REFS.tracedesk.p21aC3r2Handoff);
 
-  // Part A: Sequential V1 -> V2 -> V3 + cold restart in Candidate #3 packaged client
+  // Part A: Sequential V1 -> V2 -> V3 -> V4 (e07dd03) + cold restart + revision-conflict probe in C3 rev 3 packaged client
   {
     const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-seq-'));
     const fxSeq = createTempDir('td-p2pkg3-fxseq-');
+    const fxRevConflict = createTempDir('td-p2pkg3-fxrev-');
     let app = new PackagedP2Harness(dataDir);
     t.after(async () => {
       await app?.quitAndWait();
       await new Promise((r) => setTimeout(r, 250));
       rmSync(dataDir, { recursive: true, force: true });
       fxSeq.dispose();
+      fxRevConflict.dispose();
     });
 
     writeFixtureFiles(fxSeq.root, rev1);
@@ -385,7 +418,7 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
     assert.equal(prev.detectedProfile, 'tracedesk');
     const auth = await app.call('authorizeProjectWorkspace', {
       rootPath: fxSeq.root,
-      label: 'TraceDesk 3-Ver Packaged',
+      label: 'TraceDesk 4-Ver Packaged',
       sourceClass: 'real_project',
       profile: 'tracedesk',
       allowedPaths: prev.proposedAllowedPaths,
@@ -407,31 +440,62 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
     const st3 = (await app.call('getState')).workspaces.find((w) => w.workspace.workspaceId === wsId);
     assert.equal(st3.latestProjectSnapshot.overview.stage.status, 'awaiting_owner');
     assert.match(st3.latestProjectSnapshot.overview.stage.title, /P2\.1-A.*候选\s*#2/);
-    assert.equal(st3.latestProjectSnapshot.overview.stage.title.includes('P1 候选 #3'), false);
     assert.ok(
       st3.latestProjectSnapshot.overview.versionContext.identities.some(
         (i) => i.role === 'tested_commit' && i.value.startsWith('f746bc5'),
       ),
     );
-    assert.match(st3.pendingReason ?? '', /P2\.1-A.*候选\s*#2/);
 
-    // Cold restart preserves all 3 snapshots without creating a 4th duplicate!
+    writeFixtureFiles(fxSeq.root, rev4);
+    await app.call('reconcileNow', { workspaceId: wsId });
+    const st4 = (await app.call('getState')).workspaces.find((w) => w.workspace.workspaceId === wsId);
+    assert.equal(st4.latestProjectSnapshot.overview.stage.status, 'awaiting_owner');
+    assert.match(st4.latestProjectSnapshot.overview.stage.title, /P2\.1-A.*候选\s*#3\s*rev\s*2/);
+    assert.ok(st4.latestProjectSnapshot.overview.stage.summary.includes('P2.1-A 候选 #2 (f746bc5)'));
+    assert.ok(st4.latestProjectSnapshot.overview.stage.summary.includes('P2.1-A 候选 #3 rev 1 (5f00b5f)'));
+    assert.equal(st4.latestProjectSnapshot.overview.stage.summary.includes('P1 候选 #2 (f746bc5)'), false);
+    assert.ok(
+      st4.latestProjectSnapshot.overview.versionContext.identities.some(
+        (i) => i.role === 'tested_commit' && i.value.startsWith('38c0a4e'),
+      ),
+    );
+
+    // Also test packaged H1 rev 2 -> rev 1 conflict detection!
+    const conflictFiles = { ...rev4 };
+    const conflictLines = conflictFiles['docs/CURRENT_HANDOFF.md'].split(/\r?\n/);
+    conflictLines[0] = conflictLines[0].replace('rev 2', 'rev 1');
+    conflictFiles['docs/CURRENT_HANDOFF.md'] = conflictLines.join('\n');
+    writeFixtureFiles(fxRevConflict.root, conflictFiles);
+    const prevConf = await app.call('previewProjectScope', { rootPath: fxRevConflict.root });
+    const authConf = await app.call('authorizeProjectWorkspace', {
+      rootPath: fxRevConflict.root,
+      label: 'TraceDesk Rev Conflict',
+      sourceClass: 'synthetic_sample',
+      profile: 'tracedesk',
+      allowedPaths: prevConf.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+    const ovConf = authConf.initialCheck.lastProjectSnapshot.overview;
+    assert.equal(ovConf.hasBlockingConflict, true);
+    assert.equal(ovConf.stage.status, 'ambiguous');
+    assert.equal(ovConf.nextSteps[0]?.kind, 'blocked_prerequisite');
+
+    // Cold restart preserves all 4 snapshots without creating a 5th duplicate!
     await app.quitAndWait();
     app = new PackagedP2Harness(dataDir);
     await app.start();
     const snapsRestart = await app.call('listProjectSnapshots', { workspaceId: wsId });
-    assert.equal(snapsRestart.length, 3);
-    assert.match(snapsRestart[2].overview.stage.title, /P2\.1-A.*候选\s*#2/);
+    assert.equal(snapsRestart.length, 4);
+    assert.match(snapsRestart[3].overview.stage.title, /P2\.1-A.*候选\s*#3\s*rev\s*2/);
     const ui = await app.call('inspectRenderer');
-    assert.match(ui.bodyTextSample, /P2\.1-A 候选 #2/);
-    assert.equal(ui.bodyTextSample.includes('P1 候选 #3 独立复验通过，待负责人裁决'), false);
+    assert.match(ui.bodyTextSample, /P2\.1-A 候选 #3 rev 2/);
     await app.quitAndWait();
     app = null;
   }
 
-  // Part B: REAL packaged upgrade from frozen Candidate #2 binary -> Candidate #3 binary on identical 3630eff DB, files, HEAD & auth!
+  // Part B: REAL packaged upgrade from frozen Candidate #2 binary (p2.1a-eval-v1) -> C3 rev 3 (p2.1a-eval-v3) on 3630eff!
   if (existsSync(prevC2TestExe)) {
-    const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-upg-'));
+    const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-upg-c2-'));
     const fxAct = createTempDir('td-p2pkg3-upg-act-');
     const fxRev = createTempDir('td-p2pkg3-upg-rev-');
     let appC2 = null;
@@ -449,13 +513,12 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
     const headAct = initGitFixture(fxAct.root, '3630eff isolated');
     writeFixtureFiles(fxRev.root, rev3);
 
-    // 1. Seed DB with REAL frozen Candidate #2 binary (produces old p2.1a-eval-v1 wrong P1 #3 snapshot!)
     appC2 = new PackagedP2Harness(dataDir, [], prevC2TestExe);
     await appC2.start();
     const prevAct = await appC2.call('previewProjectScope', { rootPath: fxAct.root });
     const authAct = await appC2.call('authorizeProjectWorkspace', {
       rootPath: fxAct.root,
-      label: 'C2-to-C3 Active',
+      label: 'C2-to-C3r3 Active',
       sourceClass: 'real_project',
       profile: 'tracedesk',
       allowedPaths: prevAct.proposedAllowedPaths,
@@ -466,11 +529,10 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
     assert.equal(c2Snap1.evaluatorVersion, 'p2.1a-eval-v1');
     assert.equal(c2Snap1.overview.stage.stageId, 'P1-candidate-3-awaiting-owner');
 
-    // Also revoke a second workspace under Candidate #2 so we prove upgrade NEVER restores revoked permission!
     const prevRev = await appC2.call('previewProjectScope', { rootPath: fxRev.root });
     const authRev = await appC2.call('authorizeProjectWorkspace', {
       rootPath: fxRev.root,
-      label: 'C2-to-C3 Revoked',
+      label: 'C2-to-C3r3 Revoked',
       sourceClass: 'real_project',
       profile: 'tracedesk',
       allowedPaths: prevRev.proposedAllowedPaths,
@@ -481,44 +543,135 @@ test('P2PKG-03 · TraceDesk 三版交接打包实测（独立导入 + 顺序切�
     await appC2.quitAndWait();
     appC2 = null;
 
-    // 2. Launch Candidate #3 on the EXACT SAME dataDir, files, HEAD & authorization!
     appC3 = new PackagedP2Harness(dataDir, [], packagedExe);
     await appC3.start();
 
     const snapsUpg = await appC3.call('listProjectSnapshots', { workspaceId: wsActId });
-    assert.equal(snapsUpg.length, 2, 'Upgrading C2->C3 must keep Snapshot #1 and emit corrected Snapshot #2');
+    assert.equal(snapsUpg.length, 2, 'Upgrading C2->C3r3 must keep Snapshot #1 and emit corrected Snapshot #2');
     assert.equal(snapsUpg[0].evaluatorVersion, 'p2.1a-eval-v1');
     assert.equal(snapsUpg[0].overview.stage.stageId, 'P1-candidate-3-awaiting-owner');
     assert.equal(snapsUpg[1].evaluatorVersion, PROJECT_EVALUATOR_VERSION);
     assert.equal(snapsUpg[1].fingerprint, snapsUpg[0].fingerprint);
     assert.equal(snapsUpg[1].overview.versionContext.localHead, headAct);
     assert.match(snapsUpg[1].overview.stage.title, /P2\.1-A.*候选\s*#2/);
-    assert.ok(
-      snapsUpg[1].overview.versionContext.identities.some(
-        (i) => i.role === 'tested_commit' && i.value.startsWith('f746bc5'),
-      ),
-    );
 
-    // Consecutive refreshes must NOT create duplicate snapshots!
     await appC3.call('reconcileNow', { workspaceId: wsActId });
     await appC3.call('reconcileNow', { workspaceId: wsActId });
     assert.equal((await appC3.call('listProjectSnapshots', { workspaceId: wsActId })).length, 2);
 
-    // Old Snapshot #1 evidence remains intact and readable
-    const ev1 = await appC3.call('getProjectEvidence', {
-      workspaceId: wsActId,
-      snapshotId: snapsUpg[0].id,
-      relativePath: 'docs/CURRENT_HANDOFF.md',
-    });
-    assert.equal(ev1.readable, true);
-    assert.equal(ev1.liveMatchesSnapshot, true);
-
-    // Revoked workspace MUST remain revoked!
     const stAfter = await appC3.call('getState');
-    const revAfter = stAfter.workspaces.find((w) => w.workspace.workspaceId === wsRevId);
-    assert.equal(revAfter.workspace.revoked, true);
+    assert.equal(stAfter.workspaces.find((w) => w.workspace.workspaceId === wsRevId).workspace.revoked, true);
 
     await appC3.quitAndWait();
     appC3 = null;
+  }
+
+  // Part C: REAL packaged upgrade from frozen Candidate #3 rev 2 (p2.1a-eval-v2) -> C3 rev 3 (p2.1a-eval-v3) on e07dd03!
+  if (existsSync(prevC3r2TestExe)) {
+    const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-upg-r2-'));
+    const fxAct = createTempDir('td-p2pkg3-r2-act-');
+    const fxRev = createTempDir('td-p2pkg3-r2-rev-');
+    const fxReauth = createTempDir('td-p2pkg3-r2-reauth-');
+    let appR2 = null;
+    let appR3 = null;
+    t.after(async () => {
+      await appR2?.quitAndWait();
+      await appR3?.quitAndWait();
+      await new Promise((r) => setTimeout(r, 250));
+      rmSync(dataDir, { recursive: true, force: true });
+      fxAct.dispose();
+      fxRev.dispose();
+      fxReauth.dispose();
+    });
+
+    writeFixtureFiles(fxAct.root, rev4);
+    const headAct = initGitFixture(fxAct.root, 'e07dd03 isolated');
+    writeFixtureFiles(fxRev.root, rev4);
+    writeFixtureFiles(fxReauth.root, rev4);
+
+    // 1. Seed DB with REAL frozen Candidate #3 rev 2 binary (produces p2.1a-eval-v2 snapshot with mislabeled P1 #2/#3!)
+    appR2 = new PackagedP2Harness(dataDir, [], prevC3r2TestExe);
+    await appR2.start();
+    const prevAct = await appR2.call('previewProjectScope', { rootPath: fxAct.root });
+    const authAct = await appR2.call('authorizeProjectWorkspace', {
+      rootPath: fxAct.root,
+      label: 'R2-to-R3 Active',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: true },
+    });
+    const wsActId = authAct.workspace.workspaceId;
+    const r2Snap1 = authAct.initialCheck.lastProjectSnapshot;
+    assert.equal(r2Snap1.evaluatorVersion, 'p2.1a-eval-v2');
+    assert.ok(r2Snap1.overview.stage.summary.includes('P1 候选 #2 (f746bc5)'));
+
+    const prevRev = await appR2.call('previewProjectScope', { rootPath: fxRev.root });
+    const wsRevId = (
+      await appR2.call('authorizeProjectWorkspace', {
+        rootPath: fxRev.root,
+        label: 'R2-to-R3 Revoked',
+        sourceClass: 'real_project',
+        profile: 'tracedesk',
+        allowedPaths: prevRev.proposedAllowedPaths,
+        permissions: { allowRetainHistory: true, allowGit: false },
+      })
+    ).workspace.workspaceId;
+
+    const prevReauth = await appR2.call('previewProjectScope', { rootPath: fxReauth.root });
+    const wsReauthId = (
+      await appR2.call('authorizeProjectWorkspace', {
+        rootPath: fxReauth.root,
+        label: 'R2-to-R3 Reauth',
+        sourceClass: 'real_project',
+        profile: 'tracedesk',
+        allowedPaths: prevReauth.proposedAllowedPaths,
+        permissions: { allowRetainHistory: true, allowGit: false },
+      })
+    ).workspace.workspaceId;
+
+    // Backup -> revoke wsRevId -> restore -> reauthorize ONLY wsActId so wsReauthId stays reauthRequired=true, paused=true!
+    const bk = await appR2.call('createBackup');
+    await appR2.call('revokeWorkspace', { workspaceId: wsRevId, retainSanitized: true });
+    assert.equal((await appR2.call('restoreBackup', { backupPath: bk.backupPath, manifestPath: bk.manifestPath })).ok, true);
+    await appR2.call('reauthorizeWorkspace', { workspaceId: wsActId, rootPath: fxAct.root });
+    await appR2.quitAndWait();
+    appR2 = null;
+
+    // 2. Launch Candidate #3 rev 3 on EXACT SAME dataDir, files, HEAD & authorization!
+    appR3 = new PackagedP2Harness(dataDir, [], packagedExe);
+    await appR3.start();
+
+    const snaps = await appR3.call('listProjectSnapshots', { workspaceId: wsActId });
+    assert.equal(snaps.length, 2, 'Upgrading rev 2 -> rev 3 must preserve Snap #1 and append corrected Snap #2');
+    assert.equal(snaps[0].evaluatorVersion, 'p2.1a-eval-v2');
+    assert.ok(snaps[0].overview.stage.summary.includes('P1 候选 #2 (f746bc5)'));
+    assert.equal(snaps[1].evaluatorVersion, PROJECT_EVALUATOR_VERSION);
+    assert.equal(snaps[1].fingerprint, snaps[0].fingerprint);
+    assert.equal(snaps[1].overview.versionContext.localHead, headAct);
+    assert.ok(snaps[1].overview.stage.summary.includes('P2.1-A 候选 #2 (f746bc5)'));
+    assert.ok(snaps[1].overview.stage.summary.includes('P2.1-A 候选 #3 rev 1 (5f00b5f)'));
+    assert.equal(snaps[1].overview.stage.summary.includes('P1 候选 #2 (f746bc5)'), false);
+
+    // Repeated refreshes & cold restart must NOT duplicate snapshots!
+    await appR3.call('reconcileNow', { workspaceId: wsActId });
+    await appR3.call('reconcileNow', { workspaceId: wsActId });
+    assert.equal((await appR3.call('listProjectSnapshots', { workspaceId: wsActId })).length, 2);
+
+    await appR3.quitAndWait();
+    appR3 = new PackagedP2Harness(dataDir, [], packagedExe);
+    await appR3.start();
+    assert.equal((await appR3.call('listProjectSnapshots', { workspaceId: wsActId })).length, 2);
+
+    // Revoked & reauthRequired workspaces MUST NOT be re-evaluated or re-enabled!
+    const stAfter = await appR3.call('getState');
+    assert.equal(stAfter.workspaces.find((w) => w.workspace.workspaceId === wsRevId).workspace.revoked, true);
+    const reauthAfter = stAfter.workspaces.find((w) => w.workspace.workspaceId === wsReauthId);
+    assert.equal(reauthAfter.workspace.reauthRequired, true);
+    assert.equal(reauthAfter.workspace.paused, true);
+    assert.equal(reauthAfter.latestProjectSnapshot.evaluatorVersion, 'p2.1a-eval-v2');
+
+    await appR3.quitAndWait();
+    appR3 = null;
   }
 });

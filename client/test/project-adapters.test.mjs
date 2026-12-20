@@ -1722,3 +1722,304 @@ test('P2A-14 · 独立复验 C3 rev 1 四项缺陷回归（H-C3-1 演进补验/�
     assert.equal(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '8eb7e6b'), false);
   }
 });
+
+test('P2A-15 · 最终交接 e07dd03 历史退回归属与修订保真、同号修订正反冲突与非冲突对照，以及 E6/E4 交集回归', () => {
+  const realHandoff = execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC3r2Handoff}:docs/CURRENT_HANDOFF.md`], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  const realMem = execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC3r2Handoff}:docs/PROJECT_MEMORY.md`], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+
+  const evalTraceDeskFiles = (handoffText, label = 'TraceDesk e07dd03') => {
+    const fx = createTempDir('td-p2-c3r3-');
+    try {
+      writeFixtureFiles(fx.root, {
+        'docs/CURRENT_HANDOFF.md': handoffText,
+        'docs/PROJECT_MEMORY.md': realMem,
+      });
+      const prev = previewProjectScope(fx.root);
+      const r = readProjectScopeDoubleCheck(
+        fx.root,
+        fx.root,
+        makeProjectScope(prev, {
+          profile: 'tracedesk',
+          allowedPaths: ['docs/CURRENT_HANDOFF.md', 'docs/PROJECT_MEMORY.md'],
+          allowGit: false,
+        }),
+      );
+      assert.equal(r.ok, true);
+      return evaluateProjectBatch(r.batch, label, 'real_project');
+    } finally {
+      fx.dispose();
+    }
+  };
+
+  // 1. Real e07dd03: current is P2.1-A #3 rev 2 (38c0a4e), P1 archived (35ba83a, 8eb7e6b),
+  //    historical rejections MUST be P2.1-A #1 (e78d4b1), P2.1-A #2 (f746bc5), P2.1-A #3 rev 1 (5f00b5f) — NEVER P1!
+  {
+    const ov = evalTraceDeskFiles(realHandoff, 'TraceDesk e07dd03 real');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.match(ov.stage.title, /P2\.1-A\s*候选\s*#3\s*rev\s*2/);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '38c0a4e'));
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'signoff_commit' && i.value === '35ba83a' && i.note.includes('8eb7e6b')));
+    assert.ok(ov.stage.summary.includes('P2.1-A 候选 #1 (e78d4b1)'), `summary missing A #1: ${ov.stage.summary}`);
+    assert.ok(ov.stage.summary.includes('P2.1-A 候选 #2 (f746bc5)'), `summary mislabeled A #2: ${ov.stage.summary}`);
+    assert.ok(ov.stage.summary.includes('P2.1-A 候选 #3 rev 1 (5f00b5f)'), `summary mislabeled or dropped rev 1: ${ov.stage.summary}`);
+    assert.equal(ov.stage.summary.includes('P1 候选 #2 (f746bc5)'), false);
+    assert.equal(ov.stage.summary.includes('P1 候选 #3 (5f00b5f)'), false);
+    const histGap = ov.gaps.find((g) => g.id === 'tracedesk:historical-rejections');
+    assert.ok(histGap);
+    assert.ok(histGap.reason.includes('P2.1-A 候选 #1 (e78d4b1)'));
+    assert.ok(histGap.reason.includes('P2.1-A 候选 #2 (f746bc5)'), `histGap mislabeled A #2: ${histGap.reason}`);
+    assert.ok(histGap.reason.includes('P2.1-A 候选 #3 rev 1 (5f00b5f)'), `histGap mislabeled A #3 rev 1: ${histGap.reason}`);
+    assert.equal(histGap.reason.includes('P1 候选 #2 (f746bc5)'), false);
+    assert.equal(histGap.reason.includes('P1 候选 #3 rev 1 (5f00b5f)'), false);
+    const soakGap = ov.gaps.find((g) => g.id === 'tracedesk:c2-soak-boundary');
+    assert.ok(soakGap && soakGap.reason.includes('P1 候选 #2') && soakGap.reason.includes('b4cc808'));
+  }
+
+  // 2A. Synthetic forward conflict: ONLY Line 1 H1 rev 2 -> rev 1; body/meta/table/next unchanged -> MUST block & NOT stitch rev 1 + 38c0a4e!
+  {
+    const lines = realHandoff.split(/\r?\n/);
+    assert.match(lines[0], /rev 2/);
+    lines[0] = lines[0].replace('rev 2', 'rev 1');
+    const ov = evalTraceDeskFiles(lines.join('\n'), 'e07dd03 H1 rev1 conflict');
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.equal(ov.stage.stageId, null);
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker' && g.reason.includes('rev 1') && g.reason.includes('rev 2')));
+    assert.ok(ov.confirmationPrompts.length >= 1);
+    assert.equal(ov.nextSteps[0]?.kind, 'blocked_prerequisite');
+    assert.equal(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.label.includes('rev 1') && i.value === '38c0a4e'), false);
+  }
+
+  // 2B. Synthetic reverse conflicts: H1 stays rev 2; ONLY body current candidate (L12+L67, OR L12 alone, OR L3+L12+L13+L67) changed rev 2 -> rev 1!
+  {
+    // Variant 2B-1: L12 active bullet only changed rev 2 -> rev 1
+    const bodyOnlyL12 = realHandoff.replace(
+      '- **候选 #3 rev 2（本地提交 `38c0a4e`',
+      '- **候选 #3 rev 1（本地提交 `38c0a4e`',
+    );
+    const ov1 = evalTraceDeskFiles(bodyOnlyL12, 'e07dd03 L12 rev1 conflict');
+    assert.equal(ov1.hasBlockingConflict, true);
+    assert.equal(ov1.stage.status, 'ambiguous');
+    assert.ok(ov1.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    assert.ok(ov1.confirmationPrompts.length >= 1);
+    assert.equal(ov1.nextSteps[0]?.kind, 'blocked_prerequisite');
+
+    // Variant 2B-2: L12 + L67 changed rev 2 -> rev 1 while H1 stays rev 2
+    const bodyL12L67 = bodyOnlyL12.replace(
+      /P2\.1-A 候选 #3 rev 2（冻结代码 `38c0a4e`/g,
+      'P2.1-A 候选 #3 rev 1（冻结代码 `38c0a4e`',
+    );
+    const ov2 = evalTraceDeskFiles(bodyL12L67, 'e07dd03 L12+L67 rev1 conflict');
+    assert.equal(ov2.hasBlockingConflict, true);
+    assert.equal(ov2.stage.status, 'ambiguous');
+    assert.ok(ov2.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    assert.equal(ov2.nextSteps[0]?.kind, 'blocked_prerequisite');
+
+    // Variant 2B-3: L67 next-steps only changed rev 2 -> rev 1 while H1 & L12 stay rev 2
+    const bodyOnlyL67 = realHandoff.replace(
+      /P2\.1-A 候选 #3 rev 2（冻结代码 `38c0a4e`/g,
+      'P2.1-A 候选 #3 rev 1（冻结代码 `38c0a4e`',
+    );
+    const ov3 = evalTraceDeskFiles(bodyOnlyL67, 'e07dd03 L67 rev1 conflict');
+    assert.equal(ov3.hasBlockingConflict, true);
+    assert.equal(ov3.stage.status, 'ambiguous');
+    assert.ok(ov3.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+  }
+
+  // 2C. Non-conflict control: H1 omits rev 2 while body/meta/table agree on rev 2 & history mentions rev 1 -> NO false conflict!
+  {
+    const lines = realHandoff.split(/\r?\n/);
+    lines[0] = lines[0].replace(' rev 2', '');
+    const ov = evalTraceDeskFiles(lines.join('\n'), 'e07dd03 H1 omit rev');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.match(ov.stage.title, /P2\.1-A\s*候选\s*#3\s*rev\s*2/);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '38c0a4e'));
+  }
+
+  // 2D. Non-conflict control: Next-steps omits rev 2 while H1 & body say rev 2 -> NO false conflict!
+  {
+    const nextOmitRev = realHandoff.replace(
+      '决定对 P2.1-A 候选 #3 rev 2（冻结代码 `38c0a4e`',
+      '决定对 P2.1-A 候选 #3（冻结代码 `38c0a4e`',
+    );
+    const ov = evalTraceDeskFiles(nextOmitRev, 'e07dd03 next omit rev');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.match(ov.stage.title, /P2\.1-A\s*候选\s*#3\s*rev\s*2/);
+  }
+
+  // 3. E6 intersection: stale H1 待负责人裁决 + active body bare 负责人裁决退回 -> MUST escalate to blocking conflict!
+  {
+    const e6Doc = `# TraceDesk 当前交接｜P2.1-A 候选 #3 rev 2 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点
+
+- **候选 #3 rev 2（本地提交 \`38c0a4e\`，负责人裁决退回）**：发现新增边界缺陷，退回修改。
+`;
+    const ov = evalTraceDeskFiles(e6Doc, 'E6 bare owner reject conflict');
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    assert.equal(ov.nextSteps[0]?.kind, 'blocked_prerequisite');
+  }
+
+  // 4. E4 intersection: unconventional ### 候选 #2 历史退回 placed above ### 候选 #3 待负责人裁决 -> MUST NOT false-conflict!
+  {
+    const e4Doc = `# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+### 候选 #2 历史退回
+
+- 本地提交 \`f746bc5\`，定向补验退回。
+
+### 候选 #3 待负责人裁决
+
+- 本地提交 \`38c0a4e\`，独立复验结论 \`ACCEPT\`，待负责人裁决。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P2.1-A 候选 #3（代码 \`38c0a4e\`）决定接受、补验或退回。
+`;
+    const ov = evalTraceDeskFiles(e4Doc, 'E4 historical H3 above active H3');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.equal(ov.stage.stageId, 'P2.1-A-candidate-3-awaiting-owner');
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '38c0a4e'));
+    const histGap = ov.gaps.find((g) => g.id === 'tracedesk:historical-rejections');
+    assert.ok(histGap && histGap.reason.includes('P2.1-A 候选 #2') && histGap.reason.includes('f746bc5'));
+  }
+});
+
+test('P2A-16 · 旧库评估器升级（rev 2 p2.1a-eval-v2 → rev 3 p2.1a-eval-v3）：e07dd03 同材料同 HEAD 纠偏历史退回归属，不重复新增且不恢复撤权/待重授权工作区', () => {
+  assert.notEqual(PROJECT_EVALUATOR_VERSION, 'p2.1a-eval-v2', 'Candidate #3 rev 3 must bump PROJECT_EVALUATOR_VERSION past p2.1a-eval-v2');
+  const fxActive = createTempDir('td-p2-r2r3-act-');
+  const fxRevoked = createTempDir('td-p2-r2r3-rev-');
+  const fxReauth = createTempDir('td-p2-r2r3-reauth-');
+  const dbDir = createTempDir('td-p2-r2r3-db-');
+  let store = null;
+  let reconciler = null;
+  try {
+    const revE07 = {
+      'docs/CURRENT_HANDOFF.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC3r2Handoff}:docs/CURRENT_HANDOFF.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+      'docs/PROJECT_MEMORY.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC3r2Handoff}:docs/PROJECT_MEMORY.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+      'README.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC3r2Handoff}:README.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+    };
+    writeFixtureFiles(fxActive.root, revE07);
+    writeFixtureFiles(fxRevoked.root, revE07);
+    writeFixtureFiles(fxReauth.root, revE07);
+    const headActive = initGitFixture(fxActive.root, 'seed e07dd03');
+
+    const dbPath = join(dbDir.root, 'r2-to-r3.sqlite');
+    store = new TraceDeskStore(dbPath);
+    reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+
+    const prevAct = previewProjectScope(fxActive.root);
+    const wsActive = store.authorizeProjectWorkspace({
+      rootPath: fxActive.root,
+      label: 'TraceDesk R2->R3 Active',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: true },
+    });
+    const wsRevoked = store.authorizeProjectWorkspace({
+      rootPath: fxRevoked.root,
+      label: 'TraceDesk R2->R3 Revoked',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+    const wsReauth = store.authorizeProjectWorkspace({
+      rootPath: fxReauth.root,
+      label: 'TraceDesk R2->R3 Reauth',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+
+    reconciler.reconcileNow(wsActive.workspaceId, 'start');
+    reconciler.reconcileNow(wsRevoked.workspaceId, 'start');
+    reconciler.reconcileNow(wsReauth.workspaceId, 'start');
+
+    const bk = store.createAndVerifyBackup(join(dbDir.root, 'backups'), '0.2.0-p2.1a', null);
+    store.revokeWorkspace(wsRevoked.workspaceId, true);
+    assert.equal(store.restoreFromVerifiedBackup(bk.backupPath, bk.manifestPath).ok, true);
+    store.reauthorizeWorkspace(wsActive.workspaceId, fxActive.root);
+
+    const snapBefore = store.listProjectSnapshots(wsActive.workspaceId).at(-1);
+    assert.ok(snapBefore);
+    reconciler.closeAll();
+    reconciler = null;
+    store.close();
+    store = null;
+
+    // Downgrade DB rows to exact frozen rev 2 (`p2.1a-eval-v2`) output on e07dd03 (mislabeled P1 #2 / P1 #3)!
+    const oldRev2Overview = structuredClone(snapBefore.overview);
+    oldRev2Overview.stage.summary =
+      'P2.1-A 候选 #3 rev 2（代码 38c0a4e）已通过独立复验（ACCEPT），当前停在负责人裁决之前。 P1 已归档（35ba83a）。 历史退回：P2.1-A 候选 #1 (e78d4b1)、P1 候选 #2 (f746bc5)、P1 候选 #3 (5f00b5f)。';
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb
+      .prepare('UPDATE project_snapshots SET evaluator_version = ?, overview_json = ? WHERE workspace_id = ?')
+      .run('p2.1a-eval-v2', JSON.stringify(oldRev2Overview), wsActive.workspaceId);
+    rawDb
+      .prepare('UPDATE project_snapshots SET evaluator_version = ? WHERE workspace_id IN (?, ?)')
+      .run('p2.1a-eval-v2', wsRevoked.workspaceId, wsReauth.workspaceId);
+    rawDb.prepare("UPDATE meta SET value = 'p2.1a-eval-v2' WHERE key = 'project_evaluator_version'").run();
+    rawDb.close();
+
+    // Reopen with rev 3 evaluator -> MUST keep Snap #1 verbatim & append corrected Snap #2 ONCE!
+    store = new TraceDeskStore(dbPath);
+    reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+    reconciler.startAllActive();
+
+    const snaps = store.listProjectSnapshots(wsActive.workspaceId);
+    assert.equal(snaps.length, 2);
+    assert.equal(snaps[0].evaluatorVersion, 'p2.1a-eval-v2');
+    assert.ok(snaps[0].overview.stage.summary.includes('P1 候选 #2 (f746bc5)'));
+    assert.equal(snaps[1].evaluatorVersion, PROJECT_EVALUATOR_VERSION);
+    assert.equal(snaps[1].fingerprint, snaps[0].fingerprint);
+    assert.equal(snaps[1].overview.versionContext.localHead, headActive);
+    assert.ok(snaps[1].overview.stage.summary.includes('P2.1-A 候选 #2 (f746bc5)'));
+    assert.ok(snaps[1].overview.stage.summary.includes('P2.1-A 候选 #3 rev 1 (5f00b5f)'));
+    assert.equal(snaps[1].overview.stage.summary.includes('P1 候选 #2 (f746bc5)'), false);
+
+    // Consecutive refreshes must NOT duplicate!
+    assert.equal(reconciler.reconcileNow(wsActive.workspaceId, 'manual').added, false);
+    assert.equal(reconciler.reconcileNow(wsActive.workspaceId, 'timer').added, false);
+    assert.equal(store.listProjectSnapshots(wsActive.workspaceId).length, 2);
+
+    // Revoked & reauthRequired MUST remain untouched!
+    assert.equal(store.getWorkspace(wsRevoked.workspaceId).revoked, true);
+    assert.equal(store.getWorkspace(wsReauth.workspaceId).reauthRequired, true);
+    assert.equal(store.getWorkspace(wsReauth.workspaceId).paused, true);
+    assert.equal(store.listProjectSnapshots(wsReauth.workspaceId).at(-1).evaluatorVersion, 'p2.1a-eval-v2');
+  } finally {
+    reconciler?.closeAll();
+    store?.close();
+    fxActive.dispose();
+    fxRevoked.dispose();
+    fxReauth.dispose();
+    dbDir.dispose();
+  }
+});

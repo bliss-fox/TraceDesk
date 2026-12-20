@@ -40,6 +40,8 @@ export const PINNED_REFS = {
     p1Archived: '35ba83a379728e5626736be8071fc01a0e7e5210',
     p21aC2Code: 'f746bc50817a31d3ad6ff6ba364a8abf91926e8d',
     p21aC2Handoff: '3630eff9b75e729606150cbe51f688eadbd7b5d0',
+    p21aC3r2Code: '38c0a4eb0519c3fefc5d8777967b73ddbf70dbb3',
+    p21aC3r2Handoff: 'e07dd03b36dc7a4eced82f86a8f072494e9d5c00',
   },
 };
 
