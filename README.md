@@ -11,9 +11,9 @@ I’m designing a local-first engineering workbench. Months later, with a differ
 > **Ultimately, I want to make tools that help other people become creators too.**<br>
 > [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
 
-**先做独立工程复核客户端。** 第一件事是找回一条消失的反证。P0 合成原型与 P1 离线 Windows 桌面客户端均已验收归档（候选 #3 rev 2，限定 Windows 本地单用户与合成工程环境）。P2 将先开展独立产品规划与真实工程需求分析；个人练习与知识迁移属于长期探索。
+**现在可以从项目交接接着工作。** P2.1-A 候选 #3 rev 3 已按限定范围验收归档。在 Windows 离线客户端中选择允许读取的项目材料，即可查看阶段、下一步和原文依据。P2.1-B 尚未启动。
 
-**First, an independent desktop client for engineering review.** Both the P0 synthetic prototype and the P1 offline Windows desktop client (Candidate #3 rev 2, scoped to a local single-user Windows synthetic environment) are accepted and archived. P2 will begin with independent product planning and real-project requirements analysis; personal practice and learning across domains remain longer-term goals.
+**Resume work from a project handoff.** P2.1-A candidate #3 rev 3 has been accepted and archived within its tested scope. Choose which project records the offline Windows client may read to see the current stage, the next step and the sources behind them. P2.1-B has not started.
 
 **[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
 
@@ -52,8 +52,8 @@ Tested with Node.js 24.20.0. The demo uses temporary fixture directories and a l
 node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
 
-# P1 Windows 桌面客户端构建、正式发布打包（剥离测试桥）与打包端到端复核
-# P1 desktop build, production release package (test bridge stripped) & packaged E2E
+# Windows 桌面客户端构建及 P1 兼容性回归。仅在独立构建目录运行，保留冻结产物。
+# Build the Windows client and run P1 regression tests in a separate checkout to preserve frozen packages.
 npm --prefix client install
 npm --prefix client run typecheck
 npm --prefix client test
@@ -61,9 +61,9 @@ npm --prefix client run package
 npm --prefix client run test:packaged
 ```
 
-**当前实现范围（P0、P1 已验收归档）**　P0 提供固定输入的无界面原型与离线回放；[P1 独立桌面客户端](client/package.json)（候选 #3 rev 2，代码提交 `8eb7e6b`）已由负责人按 Windows 本地单用户、合成工程环境范围接受归档，实现固定 Electron `45.8.2` + `@electron/fuses`、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者、内建 `node:sqlite` `3.54.1`、持久化撤权台账与备份恢复断权保护，本地正式构建（`client/out/release/TraceDesk-win32-x64/`）已剥离 `test-control.js`（暂不发布二进制 Release；已知限制见[当前交接](docs/CURRENT_HANDOFF.md)）。真实项目适配器（P2，下一步先做独立产品规划与真实工程需求分析）、C++ 语义分析（P3）、个人认知练习与跨项目对照试验尚未启动功能开发。
+**已验收范围**　P0 提供合成回放。P1（`8eb7e6b`）交付了 Windows 单用户离线[桌面客户端](client/package.json)，在合成工程环境验证了托盘、沙箱窗口、SQLite 历史、撤权和恢复后重新授权。该版本固定使用 Electron `45.8.2` 和安全熔丝，由 `utilityProcess` 单独写入内建的 `node:sqlite`（`3.54.1`）。本地正式包已剥离测试桥。P2.1-A（`39aa927`）增加只读项目概况、依据追溯和本机确认。核对使用 Genesis、ReplayDelta 和 TraceDesk 的固定公开版本及合成对照，覆盖 A 候选 #2 和 #3 rev 2 到 rev 3 的升级。私人项目实测和跨项目协作不在本次验收范围内。未发布二进制 Release。详见[当前交接与限制](docs/CURRENT_HANDOFF.md)。
 
-**Status (P0 & P1 accepted and archived)**　P0 offers the headless prototype and offline replay. The [P1 Windows desktop client](client/package.json) (Candidate #3 rev 2, code commit `8eb7e6b`) has been accepted and archived by the owner for a local single-user Windows synthetic environment, delivering pinned Electron `45.8.2` with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` `3.54.1`, a durable revocation ledger, disarmed backup restore (`reauth_required`), and a local production build (`client/out/release/TraceDesk-win32-x64/`) with `test-control.js` stripped (no binary release published yet; known limits are documented in [Status](docs/CURRENT_HANDOFF.md)). Real project adapters (P2, next starting with independent product planning and real-project requirements analysis), C++ analysis (P3), personal practice, and cross-project comparison have not started implementation.
+**Accepted scope**　P0 provides synthetic replay. P1 (`8eb7e6b`) delivered the offline, single-user [Windows client](client/package.json). Tests on synthetic workspaces covered the tray, sandboxed window, SQLite history, revocation and reauthorization after restore. That build uses Electron `45.8.2` with security fuses and a single `utilityProcess` writer for `node:sqlite` (`3.54.1`). The local production package excludes the test bridge. P2.1-A (`39aa927`) adds a read-only project overview, links to supporting records and local confirmations. Checks used fixed public versions of Genesis, ReplayDelta and TraceDesk, synthetic cases and upgrades from A candidates #2 and #3 rev 2 to rev 3. Private project trials and cross-project collaboration remain outside this acceptance. No binary release has been published. See [handoff and limits](docs/CURRENT_HANDOFF.md).
 
 ## 目标架构 · How a decision is reviewed
 
