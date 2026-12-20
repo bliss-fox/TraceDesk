@@ -1,12 +1,30 @@
-# TraceDesk 愿景｜让人能理解工程判断，也能用证据推翻它
+# TraceDesk 愿景｜在不断创造的过程中，我自己能够成长为什么样的人？
 
-[产品蓝图](../README.md) · [独立价值研究](value-study.md) · [系统设计](design.md) · [长期记忆](PROJECT_MEMORY.md) · [当前交接](CURRENT_HANDOFF.md)
+[个人工程工作台](product-form.md) · [当前原型](../README.md) · [独立价值研究](value-study.md) · [系统设计](design.md) · [长期记忆](PROJECT_MEMORY.md) · [当前交接](CURRENT_HANDOFF.md) · [共同愿景](#shared-vision)
 
-**产品方向 · 2026-12-19**　TraceDesk 是一款本地优先的独立工程复核客户端。关闭所有 Agent 后，它仍应持续感知已授权项目的变化。重新打开时，工程师能看到哪些判断需要复查、系统在何时失去观察能力，以及哪些变化无从追溯。工具接入可以增强交接，不能成为维持工程记录的前提。
+**当 AI 能够替我完成越来越多的工作时，我怎样才能确保自己也在变得越来越强大？**
+
+我可以把大量实现交给 Codex，甚至今天就开始做一件原以为要再学几年才敢动手的事。关掉对话，代码会留在 Git 里。可下一次遇到一个陌生问题，我能不能比从前更早看出哪里值得怀疑，亲手设计一个实验，并对自己的判断负责？
+
+我希望 TraceDesk 成为一款面向 AI 时代的个人工程工作台。它帮助创造者持续理解自己构建的复杂系统，将一次次研发经历转化为可以长期积累、独立检验和跨领域迁移的能力。**无论使用哪一个 AI，经历多少次项目迭代，创造者始终拥有对自己作品的理解权、判断权和选择权。**
+
+## 什么值得留到下一个项目
+
+**工程记忆，留住当时的选择。** 代码告诉我最后采用了什么。我还想知道，另一种方案当时卡在哪里。曾经因为缺少可靠的回归验证而搁置的重构，今天若有了能抓住原故障的测试，值得重新摆上桌面。条件变了，人可以重新选择，旧决定依然保留当时的理由。
+
+**实验记忆，留住改变判断的机会。** 同一个案例，先失败后成功。两个结果都值得保存。下一位接手者能追到当时的观察，知道固定了什么、改变了什么、哪些量根本没有记录，还能换一个条件再试。一次失败的实验，也可能成为另一项创造的起点。
+
+**个人认知记忆，留给自己。** 我可以选择一个当时靠提示才理解的判断，过一段时间，用陌生的题目试试自己的直觉。项目只需要获准共享的工程依据。我的预测、提示和练习属于我自己。我有权跳过、删除，带走自己的记录，也有权关掉这部分功能。
+
+[三种记忆怎样配合](product-form.md#memories)是长期设计。理解要靠人的行动来检验。软件不能凭一份通过的报告，替人宣称已经掌握了某种能力。
+
+## 从一次独立复核开始
+
+**近期产品 · 第 4 版方向延续**　TraceDesk 首先是一款本地优先的独立工程复核客户端。关闭所有 Agent 后，它仍应持续感知已授权项目的变化。重新打开时，工程师能看到哪些判断需要复查、系统在何时失去观察能力，以及哪些变化无从追溯。用户可以留在原来的 Codex 或 Antigravity 窗口里工作。拿掉这些工具，工程记录依然应当可用。
 
 **下一次改动到来，换一个没看过原对话的工程师。他能找到哪条旧假设被触及，解释当初为什么这样设计，亲手做一个足以推翻它的检查，并决定这份构建还缺什么吗？**
 
-开发者可以把大量实现交给 Codex 和 Antigravity。随着代码、案例和版本增加，人仍需要掌握系统的因果关系和设计边界。TraceDesk 希望把这种理解落实到可以检验的判断上。每条重要判断应当能回答四个问题。
+我想让每条重要判断都经得起四个追问。
 
 1. **为什么成立？** 从架构决定回到需求、约束、曾经失败的替代方案和原始依据。
 2. **什么变化会影响它？** 追到行为实现、观测位置、比较方法和适用版本。明确未掌握的部分。
@@ -43,8 +61,51 @@
 
 真正的复测留给未见过的变体。把两次任务的完成顺序反过来，或把一段被截断的成交记录换成仿真事件流。开发者能否独立写出检查、解释边界，指出还缺哪项观察？提示、个人补丁和复测结果由本人保留。项目可以继续交付，个人稍后再学。仓库现有[两道纸上推演题](field-notes.md)，可编译实验室仍在设计中。
 
+更难的迁移是知道什么时候**不能照搬**。取消计算后，排队中的旧结果可以失去写回资格。换成已提交但丢失回执的请求，重试却可能需要取回原结果。能说清计算代次和请求身份各自保护什么，能写出把两者混用时必然失败的例子，才是我想留下的成长。详见[换题实验设想](product-form.md#transfer)。
+
 ## 用什么判断值得继续投入
 
 与 T3 Code 加三个 Skill、项目脚本、历史决策和可执行检查公平对照。换人、换版本、插入未见变体后，观察受影响反例是否更容易找齐，正确的历史依据是否少被作废，真实的缺口是否更少被漏掉。计入规则维护、关联录入与培训成本。
 
 独立客户端先做能在没有代理、没有会话时发现并解释变化的最小闭环。对照组可复用相同脚本、定时任务和交互报告。若已有工具追平，缩小常驻范围，保留有效的复核规则与案例。详见[新选型与验证路线](client-study.md)和[初次价值研究](value-study.md)。
+
+我希望一个人的创造时间越来越多。如果每天都要维护一堆关联、处理几十条提醒、给每次试错写报告，工具本身就会消耗创造的自由。新的提醒、关联和练习，只有帮人找回了值得重审的决定、想出了更好的问题，或者节省了反复追查的时间，才值得留下。
+
+最后还有一项更难的检验。把项目交给一个从未读过原对话的人，不给他我的私人笔记，也不替他解释。他能否凭获准留下的记录，质疑我当年的选择，找出一条我没走过的路，并独立做出下一版？
+
+## 同一个实验，三个问题
+
+假设 AI 同时移动支点、减轻负载，机器达标了。要知道移支点有没有用，三款工具各能帮人回答一个问题。这是协作设想，三者都应能独立使用。
+
+- [Genesis · 原负载下，改过的机构能否完成任务？](https://github.com/bliss-fox/Genesis/blob/main/docs/WORLD_ENGINE.md#collaboration)
+- [ReplayDelta · 两次运行实际改变了哪些条件？](https://github.com/bliss-fox/ReplayDelta/blob/main/docs/design.md#integration)
+- [TraceDesk · 原来的证据还支持哪一条判断？](https://github.com/bliss-fox/TraceDesk/blob/main/docs/product-form.md#controlled-comparison)
+
+<a id="shared-vision"></a>
+
+## 共同愿景 · 让更多人拥有创造的自由
+
+> **我希望探索人工智能时代，一个人的创造力究竟能够抵达怎样的边界。**
+>
+> 为此，我尝试构建能够自由创造的工程世界，能够理解复杂行为的实验工具，以及能够陪伴创造者持续成长的研发环境。
+>
+> 我希望人能够凭借好奇心进入陌生的领域，借助科学理解世界，通过工程改变世界，并在这一过程中不断拓展自己的知识、判断力与想象力。
+>
+> 我希望自己创造的每一个工具，都能够帮助人提出更大胆的问题，尝试更复杂的想法，拥有更多面对未知的勇气。
+>
+> **最终，我希望自己能够创造出那些让别人也成为创造者的工具。**
+
+<details>
+<summary>Our shared vision · The freedom to create</summary>
+
+**I want to find out how far one person’s creativity can reach in the age of AI.**
+
+I’m building a world where people can invent freely, tools for experiments that make complex behavior intelligible, and a workspace where engineers can grow with every project.
+
+I want people to follow their curiosity into unfamiliar fields, use science to understand the world and engineering to change it, and expand their knowledge, judgment and imagination along the way.
+
+I hope every tool I build helps someone ask a bolder question, try a more ambitious idea and find the courage to venture further into the unknown.
+
+**Ultimately, I want to make tools that help other people become creators too.**
+
+</details>

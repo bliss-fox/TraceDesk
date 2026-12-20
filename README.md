@@ -1,12 +1,33 @@
 # TraceDesk
 
-**独立工程复核客户端 · A local desktop client for engineering review**
+**当 AI 能够替我完成越来越多的工作时，我怎样才能确保自己也在变得越来越强大？**<br>
+*As AI takes on more of my work, how can I tell whether I’m growing as an engineer?*
 
-关掉所有 AI 窗口，昨天支持交付的依据今天还成立吗？TraceDesk 计划在本地跟踪项目变化，把变化连回设计理由、可推翻它的反例和实际运行记录，让工程师判断该沿用、重算、补采还是重验。
+我想做一款本地优先的个人工程工作台。几个月后，换掉模型，关掉对话，我依然能解释当初为什么这样设计，找到足以推翻它的反例，亲手改出下一版。另一个没读过对话的人，也能从这里接着做。
 
-Which engineering decisions still hold after a change? TraceDesk is designed to track approved project sources locally, explain how a change affects a claim, and preserve the evidence for and against it. No agent session is required.
+I’m designing a local-first engineering workbench. Months later, with a different model and the chat closed, I want to explain why I chose a design, find a case that could prove me wrong and build the next version. Someone who never saw the conversation should be able to pick up where I left off.
+
+> **最终，我希望自己能够创造出那些让别人也成为创造者的工具。**<br>
+> **Ultimately, I want to make tools that help other people become creators too.**<br>
+> [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
+
+**先做独立工程复核客户端。** 第一件事是找回一条消失的反证。P0 可在合成目录里复跑，P1 离线 Windows 桌面包已完成打包与对抗复验（候选 #3 待负责人裁决）。个人练习与知识迁移属于长期探索。
+
+**First, an independent desktop client for engineering review.** The P0 prototype tracks a missing counterexample in a synthetic workspace. The P1 offline Windows desktop client is packaged and under final acceptance (Candidate #3 awaiting owner decision). Personal practice and learning across domains are longer-term goals.
 
 **[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
+
+## 三种记忆 · What should survive a project?
+
+| 长期设计 / Long-term design | 下次我能做什么？ | What can I do next time? |
+| --- | --- | --- |
+| 工程记忆 · Decisions | 找到当初放弃某条路的理由，判断今天是否值得再试。 | Recover a constraint that ruled out a design and ask whether it still applies. |
+| 实验记忆 · Experiments | 重做一次能推翻我猜想的对照，把失败记录也交给接手人。 | Repeat a test that could overturn my hypothesis and let the next engineer inspect the failed runs. |
+| 个人认知记忆 · Personal learning | 私下换一道题，看看离开提示后还能否独立判断。 | Try an unfamiliar problem in private and see what I can work out without hints. |
+
+交接只带走获准分享的理由与证据。私人练习由本人选择、保留或删除，关闭后仍能完整复核项目。详见[产品蓝图](docs/product-form.md#memories)。
+
+The [design](docs/product-form.md#memories) keeps personal practice optional and private. Project review must work in full with it turned off.
 
 ## 先看一条消失的反证 · Start with a missing counterexample
 
@@ -31,18 +52,24 @@ Tested with Node.js 24.20.0. The demo uses temporary fixture directories and a l
 node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
 
-# P1 Windows 桌面客户端构建、单测与离线打包复核 / P1 desktop build, unit tests & packaged E2E
+# P1 Windows 桌面客户端构建、正式发布打包（剥离测试桥）与打包端到端复核
+# P1 desktop build, production release package (test bridge stripped) & packaged E2E
 npm --prefix client install
 npm --prefix client run typecheck
 npm --prefix client test
+npm --prefix client run package
 npm --prefix client run test:packaged
 ```
 
-**第 4 版进度（P1 已完成独立复验与 30 分钟长测，待负责人签署）**　已完成 [P1 独立桌面客户端](client/package.json)（固定 Electron 45.8.2、安全熔丝加固、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者与内建 `node:sqlite` 3.54.1），经独立对抗复验发现并修复 19 项问题后，在离线打包产物 `TraceDesk.exe` 上通过全部功能、安全、灾难恢复回归与 30 分钟无窗口空闲长测（私有内存 148.00 MiB、平均 CPU 0.2% 单核、通知 P95 491 ms）。真实项目适配器（P2）、C++ 语义分析（P3）与人工桌面交互/物理断电演练待续。
+**当前实现范围（P0 已留档，P1 候选 #3 待最终裁决）**　P0 提供固定输入的无界面原型与离线回放；[P1 独立桌面客户端](client/package.json)已实现固定 Electron `45.8.2` + `@electron/fuses`、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者、内建 `node:sqlite` `3.54.1`、持久化撤权台账与备份恢复断权保护，正式发布构建（`client/out/release/TraceDesk-win32-x64/`）已剥离 `test-control.js`。真实项目适配器（P2）、C++ 语义分析（P3）、个人认知练习与跨项目对照试验仍处于设计阶段。
 
-**Status (P1 verified with 30-min soak, awaiting owner decision)**　The [P1 Windows desktop client](client/package.json) (pinned Electron 45.8.2 with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` 3.54.1) passed independent adversarial re-verification after fixing 19 findings, plus a 30-minute headless tray soak (148.00 MiB private memory, 0.2% of 1 core CPU, 491 ms notify P95). Real project adapters (P2), C++ analysis (P3), and manual desktop/power-loss checks remain next.
+**Status (P0 archived, P1 Candidate #3 awaiting owner decision)**　P0 offers the headless prototype and offline replay. The [P1 Windows desktop client](client/package.json) implements pinned Electron `45.8.2` with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` `3.54.1`, a durable revocation ledger, disarmed backup restore (`reauth_required`), and a production release build (`client/out/release/TraceDesk-win32-x64/`) with `test-control.js` stripped. Real project adapters (P2), C++ analysis (P3), personal practice, and cross-project comparison remain planned.
 
-## 一条判断的生命周期 · Lifecycle of a claim
+## 目标架构 · How a decision is reviewed
+
+拟由 Windows 托盘管理工作区授权，独立工作进程核对材料，SQLite 保存复核历史。人可把最小补验请求带回原来的 Codex 窗口。关闭所有 Agent 后，客户端仍应能发现新反证。
+
+In the proposed Windows tray app, users choose which sources to share. A worker reconciles changes and SQLite retains review history. Engineers can take a focused request back to Codex. The client should still notice new counterevidence when every agent is offline.
 
 ```mermaid
 flowchart LR
@@ -62,6 +89,10 @@ flowchart LR
 | **TraceDesk** | 跟踪变化、解释依赖、保存争议、重审历史结论。 | Tracks changes, evidence, review history and unresolved dissent. |
 | 人、CI、T3、Codex、Antigravity | 按需提出方案、执行任务和独立复验。 | Optional producers and consumers of review material. |
 
+**未来协作示例。** AI 移动了支点，又减轻了负载。方案通过了测试，凭什么说是移动支点起了作用？[怎样重做这次对照](docs/product-form.md#controlled-comparison)
+
+**A future workflow.** An AI moves the pivot and reduces the load. The design passes. What evidence would let us credit the pivot? [Design a controlled comparison](docs/product-form.md#controlled-comparison).
+
 ## 案例与规范 · Cases and contracts
 
 - [联合时序推演 / Timing](examples/timing.md) · [方案摘要与反例 / Proposal review](examples/workbench/index.html) · [跨工作树合入 / Worktrees](examples/integration.md)
@@ -71,9 +102,10 @@ flowchart LR
 
 <a id="lab"></a>
 
-### C++20 实验室 · C++20 lab
+## 换一道题 · Testing what I learned
 
-[纸上推演题](docs/field-notes.md)使用隔离的合成材料。个人练习记录不参与工程放行。<br>
-The [reasoning exercises](docs/field-notes.md) use synthetic examples. Personal learning stays separate from engineering decisions.
+C++20 里，一次计算已经取消，它投递的消息却仍在队列里。换成[已提交但丢了回执的请求](docs/product-form.md#transfer)，旧结果应该丢弃，还是保留给重试者？我想看看自己能否说清楚，什么时候该核对计算代次，什么时候该查请求身份。现在可以做[两道纸上推演](docs/field-notes.md)。可编译实验室仍在设计中。
+
+A cancelled C++20 task can leave a result in a queue. Now consider [a request that committed but lost its reply](docs/product-form.md#transfer). Should we discard the old result or keep it for a retry? When should I check the run number and when should I check the request ID? Try [two reasoning exercises](docs/field-notes.md) today. An executable lab is still a design goal.
 
 [愿景 / Vision](docs/PROJECT_VISION.md) · [长期记忆 / Memory](docs/PROJECT_MEMORY.md) · [换机 / Migration](docs/PROJECT_MEMORY.md#move) · [接手约定 / Agent guide](AGENTS.md)
