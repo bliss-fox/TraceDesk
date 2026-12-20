@@ -1,0 +1,699 @@
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { decode } from './domain.js';
+import type { EvidenceFileView, Frame, SourceDigests, WorktreeIdentity } from './types.js';
+
+export const MAX_EVIDENCE_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_EXTRA_MANIFESTS = 256;
+export const MAX_EXTRA_MANIFEST_BYTES = 256 * 1024; // 256 KiB
+const MAX_GIT_CONFIG_BYTES = 256 * 1024;
+
+export class ScopeSecurityError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'ScopeSecurityError';
+    this.code = code;
+  }
+}
+
+export function sha256(data: Buffer | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function normalizeForCompare(p: string): string {
+  const norm = normalize(p);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+export function isPathStrictlyInside(rootReal: string, targetReal: string): boolean {
+  const rootNorm = normalizeForCompare(rootReal).replace(/[\\/]+$/, '');
+  const targetNorm = normalizeForCompare(targetReal);
+  return targetNorm === rootNorm || targetNorm.startsWith(rootNorm + sep);
+}
+
+/**
+ * Validates and canonicalizes an authorized workspace root directory.
+ * Rejects symlinks / NTFS junctions as root to avoid hidden cross-directory mounts.
+ */
+export function validateAuthorizedRoot(inputPath: string): { rootPath: string; realRootPath: string } {
+  if (!inputPath || typeof inputPath !== 'string' || inputPath.includes('\0')) {
+    throw new ScopeSecurityError('invalid_root', '工作区路径无效');
+  }
+  const abs = resolve(inputPath);
+  let st;
+  try {
+    st = lstatSync(abs);
+  } catch {
+    throw new ScopeSecurityError('root_unavailable', '工作区目录不存在或不可访问');
+  }
+  if (st.isSymbolicLink()) {
+    throw new ScopeSecurityError('symlink_root_rejected', '拒绝将符号链接或目录联接直接作为授权根目录');
+  }
+  if (!st.isDirectory()) {
+    throw new ScopeSecurityError('root_not_directory', '授权目标必须是普通目录');
+  }
+  const realRootPath = realpathSync(abs);
+  return { rootPath: abs, realRootPath };
+}
+
+/**
+ * Verifies the authorized root still exists, is not swapped to a symlink/junction,
+ * and still resolves to the exact canonical realRootPath captured at authorization time.
+ */
+export function verifyRootIntegrity(rootPath: string, expectedRealRootPath: string): void {
+  let st;
+  try {
+    st = lstatSync(rootPath);
+  } catch {
+    throw new ScopeSecurityError('root_offline', '授权根目录已离线或不可访问');
+  }
+  if (st.isSymbolicLink()) {
+    throw new ScopeSecurityError('symlink_or_junction_rejected', '授权根目录已被替换为符号链接或目录联接');
+  }
+  if (!st.isDirectory()) {
+    throw new ScopeSecurityError('root_not_directory', '授权根目录不再是目录');
+  }
+  const currentReal = realpathSync(rootPath);
+  if (normalizeForCompare(currentReal) !== normalizeForCompare(expectedRealRootPath)) {
+    throw new ScopeSecurityError('root_identity_changed', '授权根目录真实路径已改变，需要重新授权');
+  }
+}
+
+/**
+ * Safely reads a file strictly inside `realRootPath`, rejecting:
+ * - absolute paths, `..` traversal, NUL bytes
+ * - symlinks / NTFS directory junctions / reparse points on ANY path segment
+ * - NTFS hardlinks (nlink > 1) that could alias files outside the authorized root
+ * - files exceeding `maxBytes`
+ */
+export function readBoundedFileInScope(
+  rootPath: string,
+  expectedRealRootPath: string,
+  relPath: string,
+  maxBytes = MAX_EVIDENCE_BYTES,
+): Buffer {
+  verifyRootIntegrity(rootPath, expectedRealRootPath);
+
+  if (!relPath || typeof relPath !== 'string' || relPath.includes('\0') || isAbsolute(relPath)) {
+    throw new ScopeSecurityError('path_traversal_rejected', '非法相对路径');
+  }
+  const cleanRel = relPath.replace(/\\/g, '/');
+  const segments = cleanRel.split('/').filter(Boolean);
+  if (!segments.length || segments.some((s) => s === '.' || s === '..' || s.includes(':'))) {
+    throw new ScopeSecurityError('path_traversal_rejected', '拒绝越界或含保留字符的路径');
+  }
+
+  let cursor = expectedRealRootPath;
+  for (let i = 0; i < segments.length; i++) {
+    cursor = join(cursor, segments[i]);
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch {
+      throw new ScopeSecurityError('file_missing', `缺失授权文件：${cleanRel}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new ScopeSecurityError(
+        'symlink_or_junction_rejected',
+        `拒绝通过符号链接或目录联接读取：${cleanRel}`,
+      );
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast && !st.isDirectory()) {
+      throw new ScopeSecurityError('invalid_directory', `路径中间段不是目录：${cleanRel}`);
+    }
+    if (isLast) {
+      if (!st.isFile()) {
+        throw new ScopeSecurityError('not_regular_file', `目标不是普通文件：${cleanRel}`);
+      }
+      if (st.nlink > 1) {
+        throw new ScopeSecurityError(
+          'hardlink_rejected',
+          `拒绝读取多硬链接文件（可能指向授权根目录之外）：${cleanRel}`,
+        );
+      }
+      if (st.size > maxBytes) {
+        throw new ScopeSecurityError('file_too_large', `文件超出读取上限 (${maxBytes} bytes)：${cleanRel}`);
+      }
+    }
+  }
+
+  const targetReal = realpathSync(cursor);
+  if (!isPathStrictlyInside(expectedRealRootPath, targetReal)) {
+    throw new ScopeSecurityError('cross_root_escape_rejected', `目标真实路径越出授权根：${cleanRel}`);
+  }
+  const relCheck = relative(expectedRealRootPath, targetReal);
+  if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
+    throw new ScopeSecurityError('cross_root_escape_rejected', `目标相对路径越界：${cleanRel}`);
+  }
+
+  const buf = readFileSync(targetReal);
+  if (buf.length > maxBytes) {
+    throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${cleanRel}`);
+  }
+  return buf;
+}
+
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+let cachedTrustedGitExe: string | null | undefined = undefined;
+
+function resolveTrustedGitExecutable(): string | null {
+  if (cachedTrustedGitExe !== undefined) return cachedTrustedGitExe;
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const pathDirs = pathEnv.split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  const exeName = process.platform === 'win32' ? 'git.exe' : 'git';
+  for (const dir of pathDirs) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, exeName);
+    try {
+      const st = lstatSync(candidate);
+      if (st.isFile() || st.isSymbolicLink()) {
+        cachedTrustedGitExe = realpathSync(candidate);
+        return cachedTrustedGitExe;
+      }
+    } catch {
+      // continue
+    }
+  }
+  if (process.platform === 'win32') {
+    for (const fallback of [
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+      'C:\\Program Files\\Git\\bin\\git.exe',
+    ]) {
+      if (existsSync(fallback)) {
+        cachedTrustedGitExe = fallback;
+        return cachedTrustedGitExe;
+      }
+    }
+  }
+  cachedTrustedGitExe = null;
+  return null;
+}
+
+function buildSafeGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: NULL_DEVICE,
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_EXTERNAL_DIFF: '',
+    GIT_PAGER: 'cat',
+  };
+}
+
+const BASE_SAFE_GIT_ARGS = [
+  '--no-optional-locks',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  `core.hooksPath=${NULL_DEVICE}`,
+  '-c',
+  'protocol.ext.allow=never',
+  '-c',
+  'credential.helper=',
+  '-c',
+  `core.attributesFile=${NULL_DEVICE}`,
+  '-c',
+  'core.pager=cat',
+  '-c',
+  'diff.external=',
+];
+
+/**
+ * Inspects repo-local Git config files in pure Node (read-only, zero command execution)
+ * to neutralize any `[filter "<name>"]` or `[diff "<name>"]` drivers via CLI `-c` overrides,
+ * and rejects `[include]`/`[includeIf]` sections that could conceal external command hooks.
+ */
+function inspectRepoGitConfigSafety(
+  gitDir: string,
+  commonDir: string | null,
+): { safe: true; overrideArgs: string[] } | { safe: false; reason: string } {
+  const candidates = new Set<string>([
+    join(gitDir, 'config'),
+    join(gitDir, 'config.worktree'),
+  ]);
+  if (commonDir) {
+    candidates.add(join(commonDir, 'config'));
+  }
+
+  const filterNames = new Set<string>();
+  const diffDrivers = new Set<string>();
+
+  for (const cfgPath of candidates) {
+    let st;
+    try {
+      st = lstatSync(cfgPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { safe: false, reason: 'git_config_symlink_rejected' };
+    }
+    if (st.size > MAX_GIT_CONFIG_BYTES) {
+      return { safe: false, reason: 'git_config_too_large' };
+    }
+    const text = readFileSync(cfgPath, 'utf8');
+    const lines = text.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+      if (!line.startsWith('[')) continue;
+
+      const lower = line.toLowerCase();
+      // Reject config includes that could load external executable directives.
+      if (/^\[include(\s|\])|^\[includeif\b/.test(lower)) {
+        return { safe: false, reason: 'git_config_include_rejected' };
+      }
+
+      const filterMatch = line.match(/^\[filter\s+"((?:\\.|[^"\\])+)"\]/i);
+      if (filterMatch) {
+        const name = filterMatch[1].replace(/\\(.)/g, '$1');
+        filterNames.add(name);
+        continue;
+      }
+      if (/^\[filter\b/i.test(line)) {
+        return { safe: false, reason: 'git_config_unparseable_filter_section' };
+      }
+
+      const diffMatch = line.match(/^\[diff\s+"((?:\\.|[^"\\])+)"\]/i);
+      if (diffMatch) {
+        const name = diffMatch[1].replace(/\\(.)/g, '$1');
+        diffDrivers.add(name);
+        continue;
+      }
+    }
+  }
+
+  const overrideArgs: string[] = [];
+  for (const name of filterNames) {
+    overrideArgs.push(
+      '-c',
+      `filter.${name}.clean=`,
+      '-c',
+      `filter.${name}.smudge=`,
+      '-c',
+      `filter.${name}.process=`,
+      '-c',
+      `filter.${name}.required=false`,
+    );
+  }
+  for (const name of diffDrivers) {
+    overrideArgs.push(
+      '-c',
+      `diff.${name}.command=`,
+      '-c',
+      `diff.${name}.textconv=`,
+    );
+  }
+
+  return { safe: true, overrideArgs };
+}
+
+/**
+ * Strictly read-only Git worktree inspection. Never executes hooks, clean/smudge/process filters,
+ * or external diff drivers. Falls back gracefully to non-git file-level facts if not a Git repo.
+ */
+export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
+  const empty: WorktreeIdentity = {
+    isGitRepo: false,
+    gitAvailable: true,
+    worktreeRoot: null,
+    gitDir: null,
+    head: null,
+    branch: null,
+    detached: false,
+    dirty: false,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    conflictedCount: 0,
+    statusDigest: 'non-git',
+    error: null,
+  };
+
+  const gitExe = resolveTrustedGitExecutable();
+  if (!gitExe) {
+    return { ...empty, gitAvailable: false, error: 'git_not_installed' };
+  }
+  // Never execute a git binary located inside the workspace itself.
+  if (isPathStrictlyInside(realRootPath, gitExe)) {
+    return { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' };
+  }
+
+  const gitEnv = buildSafeGitEnv();
+  let revOut: string;
+  try {
+    revOut = execFileSync(
+      gitExe,
+      [...BASE_SAFE_GIT_ARGS, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'],
+      {
+        cwd: realRootPath,
+        env: gitEnv,
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 3000,
+        maxBuffer: 512 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return { ...empty, gitAvailable: false, error: 'git_not_installed' };
+    }
+    return empty;
+  }
+
+  const revLines = revOut
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const worktreeRoot = revLines[0] ? resolve(revLines[0]) : null;
+  const gitDir = revLines[1] ? resolve(revLines[1]) : null;
+  const commonDir = revLines[2] ? resolve(realRootPath, revLines[2]) : null;
+  // Ensure this directory isn't merely inside a parent repo outside the authorized root!
+  if (!worktreeRoot || !gitDir || normalizeForCompare(worktreeRoot) !== normalizeForCompare(realRootPath)) {
+    return empty;
+  }
+
+  const safety = inspectRepoGitConfigSafety(gitDir, commonDir);
+  if (!safety.safe) {
+    return {
+      ...empty,
+      isGitRepo: true,
+      worktreeRoot,
+      gitDir,
+      statusDigest: 'git-unsafe-config',
+      error: safety.reason,
+    };
+  }
+
+  let statusBuf: Buffer;
+  try {
+    statusBuf = execFileSync(
+      gitExe,
+      [
+        ...BASE_SAFE_GIT_ARGS,
+        ...safety.overrideArgs,
+        'status',
+        '--porcelain=v2',
+        '-z',
+        '--branch',
+        '--untracked-files=all',
+      ],
+      {
+        cwd: realRootPath,
+        env: gitEnv,
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 4 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+  } catch (err) {
+    return {
+      ...empty,
+      isGitRepo: true,
+      worktreeRoot,
+      gitDir,
+      statusDigest: 'git-status-error',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const records = statusBuf.toString('utf8').split('\0');
+  let head: string | null = null;
+  let branch: string | null = null;
+  let detached = false;
+  let stagedCount = 0;
+  let unstagedCount = 0;
+  let untrackedCount = 0;
+  let conflictedCount = 0;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec) continue;
+    if (rec.startsWith('# branch.oid ')) {
+      const oid = rec.slice('# branch.oid '.length).trim();
+      head = oid === '(initial)' ? null : oid;
+    } else if (rec.startsWith('# branch.head ')) {
+      const b = rec.slice('# branch.head '.length).trim();
+      if (b === '(detached)') {
+        detached = true;
+        branch = null;
+      } else {
+        branch = b;
+      }
+    } else if (rec.startsWith('1 ') || rec.startsWith('2 ')) {
+      const xy = rec.slice(2, 4);
+      if (xy[0] && xy[0] !== '.') stagedCount++;
+      if (xy[1] && xy[1] !== '.') unstagedCount++;
+      if (rec.startsWith('2 ')) i++; // rename/copy has an extra NUL-terminated original path
+    } else if (rec.startsWith('u ')) {
+      conflictedCount++;
+    } else if (rec.startsWith('? ')) {
+      untrackedCount++;
+    }
+  }
+
+  const dirty = stagedCount + unstagedCount + untrackedCount + conflictedCount > 0;
+  const statusDigest = sha256(statusBuf);
+
+  return {
+    isGitRepo: true,
+    gitAvailable: true,
+    worktreeRoot,
+    gitDir,
+    head,
+    branch,
+    detached,
+    dirty,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    conflictedCount,
+    statusDigest,
+    error: null,
+  };
+}
+
+export type ScopedReadBatch = {
+  fingerprint: string;
+  frame: Frame;
+  worktree: WorktreeIdentity;
+  sourceDigests: SourceDigests;
+};
+
+function readExplicitManifestList(
+  rootPath: string,
+  realRootPath: string,
+): { present: boolean; indexBuf?: Buffer; files: string[] } {
+  const indexRel = 'manifests/index.json';
+  const indexCandidate = join(realRootPath, 'manifests', 'index.json');
+  let st;
+  try {
+    st = lstatSync(indexCandidate);
+  } catch {
+    return { present: false, files: [] };
+  }
+  if (st.isSymbolicLink()) {
+    throw new ScopeSecurityError(
+      'symlink_or_junction_rejected',
+      `拒绝通过符号链接读取清单索引：${indexRel}`,
+    );
+  }
+  const indexBuf = readBoundedFileInScope(rootPath, realRootPath, indexRel, MAX_EXTRA_MANIFEST_BYTES);
+  const parsed = JSON.parse(indexBuf.toString('utf8'));
+  if (parsed?.schema !== 1 || !Array.isArray(parsed.files)) {
+    throw new ScopeSecurityError('invalid_manifest_index', 'manifests/index.json 格式无效');
+  }
+  if (parsed.files.length > MAX_EXTRA_MANIFESTS) {
+    throw new ScopeSecurityError('too_many_manifests', '显式清单数量超出 P1 限制');
+  }
+  const files: string[] = [];
+  for (const rel of parsed.files) {
+    if (typeof rel !== 'string' || !rel.startsWith('manifests/') || rel.includes('..')) {
+      throw new ScopeSecurityError('invalid_manifest_entry', '显式清单只允许引用 manifests/ 内路径');
+    }
+    files.push(rel.replace(/\\/g, '/'));
+  }
+  return { present: true, indexBuf, files };
+}
+
+function readExtraManifestsIfExplicit(
+  rootPath: string,
+  realRootPath: string,
+): { count: number; digest: string | null } {
+  const listed = readExplicitManifestList(rootPath, realRootPath);
+  if (!listed.present || !listed.indexBuf) {
+    return { count: 0, digest: null };
+  }
+  const parts: string[] = [sha256(listed.indexBuf)];
+  for (const rel of listed.files) {
+    const content = readBoundedFileInScope(rootPath, realRootPath, rel, MAX_EXTRA_MANIFEST_BYTES);
+    parts.push(`${rel}:${sha256(content)}`);
+  }
+  return { count: listed.files.length, digest: sha256(parts.join('\n')) };
+}
+
+function readScopeOnce(rootPath: string, realRootPath: string): ScopedReadBatch {
+  const artifactBuf = readBoundedFileInScope(rootPath, realRootPath, 'Genesis/artifact.bin');
+  const manifestBuf = readBoundedFileInScope(rootPath, realRootPath, 'Genesis/runs.json');
+  const matcherBuf = readBoundedFileInScope(rootPath, realRootPath, 'ReplayDelta/matcher.json');
+  const extra = readExtraManifestsIfExplicit(rootPath, realRootPath);
+
+  const targetSha256 = sha256(artifactBuf);
+  const manifestSha256 = sha256(manifestBuf);
+  const matcherSha256 = sha256(matcherBuf);
+  const frame = decode(targetSha256, manifestBuf.toString('utf8'), matcherBuf.toString('utf8'));
+  const worktree = inspectGitWorktree(realRootPath);
+
+  // Never mask a broken/corrupted Git worktree or unsafe repo config as a healthy readable snapshot.
+  if (worktree.isGitRepo && worktree.error) {
+    throw new ScopeSecurityError('git_worktree_unreadable', `Git 工作树不可读：${worktree.error}`);
+  }
+
+  // Distinguish branch literally named "detached" from detached HEAD, and include statusDigest so
+  // dirty edits and merge conflicts produce an explicit snapshot delta instead of staying invisible.
+  const worktreeKey = worktree.isGitRepo
+    ? `git:${worktree.detached ? 'detached' : `branch:${worktree.branch ?? ''}`}:${worktree.head ?? 'initial'}:${worktree.statusDigest}`
+    : 'non-git';
+
+  const fingerprint = sha256(
+    [
+      targetSha256,
+      manifestSha256,
+      matcherSha256,
+      extra.digest ?? 'no-extra',
+      worktreeKey,
+      'p1-v2',
+    ].join('/'),
+  );
+
+  return {
+    fingerprint,
+    frame,
+    worktree,
+    sourceDigests: {
+      targetSha256,
+      manifestSha256,
+      matcherSha256,
+      extraManifestCount: extra.count,
+      extraManifestDigest: extra.digest,
+    },
+  };
+}
+
+/**
+ * Double-read consistency check per design.md §2.2:
+ * Reads authorized sources twice; if fingerprint or worktree identity shifts mid-read,
+ * reports unknown (`inconsistent_read`) rather than inventing partial truth.
+ */
+export function readScopeDoubleCheck(
+  rootPath: string,
+  realRootPath: string,
+): { ok: true; batch: ScopedReadBatch } | { ok: false; reason: string } {
+  try {
+    const a = readScopeOnce(rootPath, realRootPath);
+    const b = readScopeOnce(rootPath, realRootPath);
+    if (
+      a.fingerprint !== b.fingerprint ||
+      a.worktree.head !== b.worktree.head ||
+      a.worktree.branch !== b.worktree.branch ||
+      a.worktree.statusDigest !== b.worktree.statusDigest
+    ) {
+      return { ok: false, reason: 'inconsistent_read' };
+    }
+    return { ok: true, batch: b };
+  } catch (err) {
+    if (err instanceof ScopeSecurityError) {
+      return { ok: false, reason: `${err.code}: ${err.message}` };
+    }
+    if (err instanceof Error) {
+      return { ok: false, reason: err.message };
+    }
+    throw err;
+  }
+}
+
+const ALLOWED_CORE_EVIDENCE_FILES = new Set([
+  'Genesis/runs.json',
+  'ReplayDelta/matcher.json',
+  'Genesis/artifact.bin',
+  'manifests/index.json',
+]);
+
+export function readAuthorizedEvidencePreview(
+  workspaceId: string,
+  rootPath: string,
+  realRootPath: string,
+  relativePath: string,
+): EvidenceFileView {
+  const cleanRel = relativePath.replace(/\\/g, '/');
+  try {
+    let allowed = ALLOWED_CORE_EVIDENCE_FILES.has(cleanRel);
+    if (!allowed && cleanRel.startsWith('manifests/')) {
+      // Strictly enforce explicit manifest listing (review-contract.md: 禁止递归/隐式发现材料).
+      const listed = readExplicitManifestList(rootPath, realRootPath);
+      allowed = listed.present && listed.files.includes(cleanRel);
+    }
+    if (!allowed) {
+      return {
+        workspaceId,
+        relativePath: cleanRel,
+        readable: false,
+        sha256: null,
+        sizeBytes: null,
+        contentPreview: null,
+        truncated: false,
+        reason: 'file_not_in_authorized_manifest_scope',
+      };
+    }
+
+    const buf = readBoundedFileInScope(rootPath, realRootPath, cleanRel);
+    const digest = sha256(buf);
+    if (cleanRel.endsWith('.bin')) {
+      const hexHead = buf.subarray(0, 64).toString('hex');
+      return {
+        workspaceId,
+        relativePath: cleanRel,
+        readable: true,
+        sha256: digest,
+        sizeBytes: buf.length,
+        contentPreview: `[binary artifact · ${buf.length} bytes · head hex: ${hexHead}${buf.length > 64 ? '…' : ''}]`,
+        truncated: buf.length > 64,
+        reason: null,
+      };
+    }
+    const maxPreview = 32 * 1024;
+    const text = buf.toString('utf8');
+    const truncated = text.length > maxPreview;
+    return {
+      workspaceId,
+      relativePath: cleanRel,
+      readable: true,
+      sha256: digest,
+      sizeBytes: buf.length,
+      contentPreview: truncated ? text.slice(0, maxPreview) + '\n…(已截断显示)' : text,
+      truncated,
+      reason: null,
+    };
+  } catch (err) {
+    return {
+      workspaceId,
+      relativePath: cleanRel,
+      readable: false,
+      sha256: null,
+      sizeBytes: null,
+      contentPreview: null,
+      truncated: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

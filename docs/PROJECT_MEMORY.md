@@ -79,6 +79,18 @@ S2 有时序依据，S3 新增同条件反证。新证据应改变今天的处�
 
 Genesis 的公开交接由 `c198164` 更新到 `89fff27`，受测提交、产品来源和签署版本需要分开保存。记录器从实际事件改为计划事件，即便字段名与数值不变，也需停止沿用观察。D9–D11 又说明要单列异输入违规、跨次争议及不再适用的旧规则。只有有效范围能匹配，才能对历史和当前作联合判断。
 
+### P1 离线打包实测发现了哪些运行时与 Windows 边界
+
+2026-12-19 · 第 4 版 P1 · 离线打包实测（[client/package.json](../client/package.json)、[packaged.test.mjs](../client/test/packaged.test.mjs)、[bench-p1.mjs](../client/scripts/bench-p1.mjs)）。在固定版本 Electron `45.8.2`（内嵌 Node `24.24.0`、Chromium `156.0.8078.159`）且启用 `app.asar` 的离线 Windows 打包产物 `TraceDesk.exe` 中，内建 `node:sqlite`（SQLite `3.54.1`，默认 `journal_mode = DELETE`）可在独立 `utilityProcess` 直接完成 `BEGIN IMMEDIATE`、`VACUUM INTO` 一致性备份与 `PRAGMA integrity_check`，免除了 `better-sqlite3` 等原生 C++ 扩展的 ABI 重编风险；数据库访问仍隔离在 [store.ts](../client/src/core/store.ts) 适配层中，若后续版本移除或变动 `node:sqlite` 可局部替换驱动。
+
+打包实测中暴露出两条 Windows 专有行为并已修正：其一，对授权根目录本身挂载 `fs.watch` 会持有目录句柄，导致外部重命名/移走目录报 `EPERM`；将监听收窄到明确子目录（`Genesis`、`ReplayDelta`、存在时的 `manifests` 与 Git 工作树 `gitDir`）并把每工作区的通知/轮询策略持久化到 SQLite，使工作进程强杀重启后仍保持一致且不锁死根目录。其二，在未完成一次可校验的 `VACUUM INTO` 备份前拒绝正式决定写入，提交前先同步重查来源并在事务内核对复核 ID、清单指纹、授权代次与 Git 工作树状态，恢复备份前清除遗留的 `-journal`/`-wal`/`-shm` 旁路文件。
+
+**独立对抗复验补充的关键边界（候选 #1 退回 → 候选 #2 修复，2026-12-19）。** 独立复验在候选 #1 实测复现了 4 项阻断与 15 项高中低缺陷，改变了以下长期约束：
+1. **只读 `git status` 仍可触发任意命令执行**：仅禁用 `core.fsmonitor`/`core.hooksPath` 不足以阻断仓库内 `.gitattributes` + `.git/config` 定义的 `filter.<name>.clean` 与 `filter.<name>.process` 驱动。必须在调用 `git` 前用纯 Node 预扫 `gitDir`/`commonDir` 配置，按节名以命令行 `-c filter.<name>.clean=/smudge=/process=` 覆盖并拒绝 `[include]`/`[includeIf]`，隔离 `GIT_CONFIG_NOSYSTEM`/`GIT_CONFIG_GLOBAL`/`GIT_ATTR_NOSYSTEM` 并固定系统 `git.exe` 绝对路径。
+2. **文件边界需额外拦截 NTFS 硬链接与隐式目录通配**：`lstatSync().isSymbolicLink()` 挡不住同卷硬链接（`st.nlink > 1`）；`manifests/*.json` 预览也必须核对显式 `manifests/index.json` 名单，不能按后缀放行。
+3. **单写入者与损坏库恢复必须闭环**：`WorkerHost.restartManual()` 须取消待发崩溃退避计时器并串行等待旧子进程退出后再拉新进程，否则会遗留活的孤儿写入者；冷启动遇到损坏 `tracedesk.sqlite` 时不得因未捕获拒绝卡死托盘，须停留在降级恢复态并由界面直接列出、校验与冷恢复已验证备份；`getBackupStatus()` 须实时复核最新备份文件与清单的 SHA-256，防止原位篡改绕过门禁；撤权时启用 `PRAGMA secure_delete = ON` 并执行 `VACUUM` 擦除残留页，脱敏保留模式同时剥离 `frame_json.runs`。
+4. **打包安全熔丝与 30 分钟长测**：对 `TraceDesk.exe` 翻转 `@electron/fuses`（关闭 `RunAsNode`/`NODE_OPTIONS`/inspect，启用 `OnlyLoadAppFromAsar`）。候选 #2 在双 Git 工作树 1 万普通文件、100 份显式小清单下完成完整 30 分钟（1815.6 秒、31 次采样）无窗口托盘空闲测试：冷启动 182 ms、通知 P95 491 ms、私有内存 145.21–153.48 MiB（末值 148.00 MiB，句柄稳定在 2285，无泄漏）、平均 CPU 0.2% 单核，30 分钟后监听仍在 472 ms 内触发。若引入 P2/P3 解析后持续超预算，再复评 Tauri。
+
 <a id="move"></a>
 
 ## 换电脑、换目录或移交评审时怎样核对

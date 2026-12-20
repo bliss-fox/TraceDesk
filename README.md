@@ -30,11 +30,17 @@ Tested with Node.js 24.20.0. The demo uses temporary fixture directories and a l
 ```sh
 node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
+
+# P1 Windows 桌面客户端构建、单测与离线打包复核 / P1 desktop build, unit tests & packaged E2E
+npm --prefix client install
+npm --prefix client run typecheck
+npm --prefix client test
+npm --prefix client run test:packaged
 ```
 
-**第 4 版进度**　已实现固定输入的无界面研究原型和离线回放。Windows 托盘客户端、真实项目采集、C++ 分析、权限管理和签署流程在设计中。未安装后台服务。
+**第 4 版进度（P1 已完成独立复验与 30 分钟长测，待负责人签署）**　已完成 [P1 独立桌面客户端](client/package.json)（固定 Electron 45.8.2、安全熔丝加固、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者与内建 `node:sqlite` 3.54.1），经独立对抗复验发现并修复 19 项问题后，在离线打包产物 `TraceDesk.exe` 上通过全部功能、安全、灾难恢复回归与 30 分钟无窗口空闲长测（私有内存 148.00 MiB、平均 CPU 0.2% 单核、通知 P95 491 ms）。真实项目适配器（P2）、C++ 语义分析（P3）与人工桌面交互/物理断电演练待续。
 
-**Status**　A headless research prototype and offline replay are available. The Windows tray app, real project adapters, C++ analysis, permission management and decision workflow are planned.
+**Status (P1 verified with 30-min soak, awaiting owner decision)**　The [P1 Windows desktop client](client/package.json) (pinned Electron 45.8.2 with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` 3.54.1) passed independent adversarial re-verification after fixing 19 findings, plus a 30-minute headless tray soak (148.00 MiB private memory, 0.2% of 1 core CPU, 491 ms notify P95). Real project adapters (P2), C++ analysis (P3), and manual desktop/power-loss checks remain next.
 
 ## 一条判断的生命周期 · Lifecycle of a claim
 

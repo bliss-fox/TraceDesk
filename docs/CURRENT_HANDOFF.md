@@ -1,74 +1,89 @@
-# TraceDesk 当前交接｜独立客户端与持续复核
+# TraceDesk 当前交接｜P1 离线打包桌面客户端（候选 #2 验收完成，待负责人裁决）
 
-2026-12-19 · 第 4 版 · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [愿景](PROJECT_VISION.md) · [产品形态](product-form.md) · [系统设计](design.md) · [调研与实施](client-study.md) · [复核契约 v0.2](review-contract.md) · [换机](PROJECT_MEMORY.md#move)
+2026-12-19 · 第 4 版（P1 候选 #2） · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [愿景](PROJECT_VISION.md) · [产品形态](product-form.md) · [系统设计](design.md) · [调研与实施](client-study.md) · [复核契约 v0.2](review-contract.md) · [换机](PROJECT_MEMORY.md#move)
 
 ## 决定与当前状态
 
-负责人明确独立客户端方向，要求脱离 Agent 持续感知变化、理解工程语义并重审历史判断。保留提案审阅与独立追查两个时刻。第 3 版 Skill 首发方案已归档。建议 Windows 用户级托盘、Electron 主进程、TypeScript 工作进程与 SQLite 单写入者。技术选型待打包实测。原工具可继续负责开发和复验。
+本轮完成 P1 离线 Windows 单用户托盘客户端（固定 Electron `45.8.2`、TypeScript `7.1.2`、`@electron/packager` `20.3.1`、`@electron/fuses`），并按双角色流程完成一轮**独立对抗复验 → 退回修复 19 项问题 → 候选 #2 复测与完整 30 分钟空闲长测**。
 
-**P0 可复跑。** [九步回放](../examples/client/index.html)留存一次合成实验。程序在临时目录真实读取、监听、对账和持久化，重开后保留争议，完成后清理临时副本。网页只播放结果。没有安装托盘程序或系统服务。真实工作树、专业适配器、权限系统、C++ 索引、实际放行和性能测试尚未实现。演练使用明确给定的事件定义与一条人工关系。没有读取私人项目、调用模型做判断或代签。
+- **候选 #1（已退回）**：独立复验子代理在离线产物 `TraceDesk.exe`（SHA-256 `61437D09…`）中实测复现 4 项阻断（Git `filter.*.clean`/`process` 读扫描命令执行、`WorkerHost.restartManual()` 与崩溃退避竞态遗留孤儿写入者、损坏 `tracedesk.sqlite` 冷启动卡死且缺恢复 UI/IPC、降级时渲染器混淆“当前未知”与历史依据）、6 项高危、6 项中危、3 项低危问题，给出退回结论。
+- **候选 #2（当前待负责人裁决）**：19 项问题已全部修复并重打包加注安全熔丝：
+  - `client/out/TraceDesk-win32-x64/TraceDesk.exe` SHA-256：`64E386159F149EFC5778B3EC75CF16DE0C92084566A00FB25092FEB1FC3A3A16`
+  - `client/out/TraceDesk-win32-x64/resources/app.asar` SHA-256：`6FBEADD30F9059852676320C14ACF8B042799EE6DBBF88A5D50B67340739F9CA`
+  - 解压目录体积：`357.85 MiB`
+  - 独立对抗套件复测、Electron IPC/UI 审计、打包端到端（含新增 `P1-05`）及 30 分钟无窗口长测全部通过，待负责人做 P1 验收裁决（接受进入 P2 / 补做人工托盘点按与断电演练 / 退回）。
 
 ## 依据与核对
 
-- **仓库身份。** 进入本轮时 `main`、`origin/main`、远端 `main` 均为 `9819587f68f3774cc50cfee156c790fe58953026`。此前未提交工作存在，旧交接 25 份对象全部匹配。本轮延续当前工作区，未修改外部仓库。
-- **公开材料。** Genesis 从先前核对的 `c198164` 变为 `89fff27`。产品与测试 `ae13384`，受测提交 `2cbd2aa`，项目记录 M2.6 独立通过、进入 M3，四项待现场核验。ReplayDelta `ca8d5f6` 仍有四组探针，统一引擎在设计中。[原件、范围和官方技术资料](client-study.md)均为公开资料复核，未运行其项目测试。第 3 版文档引用仅对应原版本。
-- **本地实验。** Codex 以 Node.js 24.20.0、SQLite 3.53.4 运行下方命令。原取消 9 项、时序 6 项、双入口 5 项、客户端 11 项。另一位 Agent 独立复跑 D1–D8 并用内存变体发现异输入违规、分次出现的争议和旧规则缺件问题。写入者修复并增加 D9–D11。未完成独立产品验收。
-- **回放检查。** Codex 使用 Ego 打开离线回放，查看桌面与 390 像素窄屏，切换 9 步，核验从第 06 步回看 r5 的链接。原[提案摘要](../examples/workbench/index.html)和[取消复核页](../examples/review/index.html)继续作为独立推演，不代表正式托盘界面。
-- **未验边界。** 停机无留痕的中间变化无法由端点恢复。实验关闭并重开监视器和数据库连接，未测断电、系统服务、实际撤权、任意工程解析和长期占用。没有真实团队净收益数据。
+- **仓库身份。** 基线 `HEAD`、`origin/main` 与远端 `refs/heads/main` 均为 `ee1b0b055b483b4d44412fc419bfcc64a69a3b60`；当前分支 `t3/hi-1`，改动留在本地工作区尚未提交或推送，未修改外部仓库。
+- **P0 与单测回归。** 本机 Node.js `24.20.0`：`examples/` 四组 31 项全通；`npm --prefix client run typecheck` 两份 TS 配置全通；`npm --prefix client test` 7 项（`C1–C4`、`S1–S3`）全通。
+- **P1 离线打包端到端检查。** `npm --prefix client run test:packaged` 实跑候选 #2 `TraceDesk.exe`，`P1-01` 至 `P1-05` 共 5 组全通：覆盖 Electron `45.8.2` / Node `24.24.0` / SQLite `3.54.1`（`delete`）在 `utilityProcess` 独立运行、渲染器沙箱与 IPC 校验、单实例锁、P0 九步与销毁窗口后感知 `r5`、显式退出零残留、外部 `SIGKILL` 强杀恢复、目录离线恢复、目录联接/硬链接/未列 `manifests/*.json` 拒绝、Git `filter.*.clean`/`process` 零执行、分支切换与迟到反证拦截、原位篡改备份重触发 `backup_required`、损坏库冷启动降级并从验证备份恢复，以及 `@electron/fuses` 禁用 `ELECTRON_RUN_AS_NODE`。
+- **独立对抗复验复测（候选 #2）。** 复跑独立复验脚本（17 项 `ADV-01`–`ADV-16` 与 `electron_ipc_ui_audit.cjs`）：确认 3 进程并发抢锁、6 次强杀熔断降级 UI 标红“当前未知（降级）”、`restartManual()` 零孤儿工作进程、21/21 非法 IPC 载荷与非受信任窗口拦截、XSS 转义安全、0 条内联样式 CSP 违规、后台刷新不清空未保存表单、新快照自动跟随与过期草稿重存保留告警、`retainSanitized` 剥离 `frame_json.runs` 并 `VACUUM` 擦除残余路径、损坏 `.git/index` 报 `unknown`、合并冲突入快照且死监听错误自动清理重挂。
+- **真实 Windows GUI 与高 DPI 视觉抽查。** 直接按普通用户方式启动 `TraceDesk.exe --data-dir <temp>`（不带测试桥），以 Per-Monitor DPI V2 `PrintWindow` 截取空白与含冲突/缺件/Git 分支的完整窗口（`1830x1230`），确认图标、布局、三项时间戳与“回看反证 #2 ↗”显示正常；发送 `WM_CLOSE` 关闭窗口后进程驻留托盘且主窗口句柄归零。
+- **完整 30 分钟无窗口长测（候选 #2）。** 本机 Windows `10.0.26200`（Intel Core Ultra 9 285K，24 逻辑核，63.4 GiB RAM）运行 `node client/scripts/bench-p1.mjs --idle-seconds 1800 --sample-interval 60`（2 个本地 Git 工作树共 10,000 普通文件 + 100 份显式小清单，含 60s 定期对账）：
+  - 冷启动 **182 ms**，首次单树核对 **315 ms / 297 ms**，双树暖核对 **409 ms**；
+  - 正常通知可见 **P50 480 ms / P95 491 ms / Max 491 ms**（预算 `< 2000 ms`）；20 次连存合并为 **1 次核对**（495 ms 排空）；禁用通知后 500 ms 轮询在 **725 ms** 恢复；
+  - **1815.6 秒（31 次采样）无窗口托盘空闲**：进程数恒为 **5**，私有内存起始 **153.48 MiB** / 均值 **146.87 MiB** / 峰值 **153.48 MiB** / 末值 **148.00 MiB**（预算 `< 200 MiB`，工作集末值 336.55 MiB），句柄数由 2325 稳定在 **2285** 无增长，平均 CPU **0.2%** 单核（预算 `< 1%`）；
+  - 30 分钟结束后写入变更，监听在 **472 ms** 内触发更新并显式退出零残留。
+- **未验边界（需负责人知晓并决定是否列为例外）。**
+  - 尚未人工在 Windows 任务栏实际右键点击托盘菜单、点击原生文件夹选择/恢复备份弹窗，或测系统休眠唤醒；
+  - 未做物理断电与网络盘/同步目录测试；
+  - 候选 #2 的复测由本轮开发写入者使用独立复验者编写的未改脚本执行，尚未再开第二位全新独立复验者复跑候选 #2；
+  - 测试桥 `test-control.js` 仍随 P1 测试包打入 `app.asar`（仅在同时显式传入 `--test-pipe` 与 `--data-dir` 时连接本地命名管道，无监听端口，且已接入统一载荷校验；正式对外发布前可增加 `--production` 剔除）；
+  - 真实 Genesis / ReplayDelta 项目适配（P2）、C++ 语义索引（P3）与跨项目价值对照试验（P4）尚未开始。
 
 ```powershell
-node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
+npm --prefix client run typecheck
+npm --prefix client test
+npm --prefix client run test:packaged
+node client/scripts/bench-p1.mjs --idle-seconds 1800 --sample-interval 60
 git diff --check
 git status -sb --untracked-files=all
 ```
 
 ## 下一项操作与停点
 
-按[实施计划](client-study.md)先做 P1 的打包运行时验证。固定 Electron 版本，在离线安装产物中验证隔离进程、SQLite 事务与重开。选定合成工作区，销毁窗口后加入反证，重开从待复核页追到原件。另测强杀工作进程、撤权、换分支、清单回退和待保存决定遭遇新证据。未能区分当前未知与历史依据、读到越权材料或错误沿用时，停止扩大接入并修复。真实材料、写入、执行与外发分别按当轮授权。跨项目效益按[试验表](../templates/comparison.md)独立对照。
+1. **负责人对 P1 候选 #2 作出裁决**：可人工启动 `client\out\TraceDesk-win32-x64\TraceDesk.exe` 抽检托盘菜单、文件夹弹窗、P0 合成工作区、备份与恢复后决定接受、补验或退回，并确认是否提交本轮改动。
+2. **接受后进入 P2**：按[实施计划](client-study.md)新增 Genesis 公开阶段/签署引用适配器与 ReplayDelta 输入次序报告适配器，先只读配对公开提交，不补造缺件或代签。
+3. **停点**：凡在人工试跑或 P2 接入中出现混淆“当前未知”与历史依据、越权读取、Git 外部命令执行或单写入者泄漏，立即停下修复，不扩大接入。
 
-## 本轮文件身份
+## 本轮新增与修改文件身份
 
-下表为当前工作区内容，不能从上述基线单独恢复。用 `git hash-object -- <相对路径>` 复核。文件变化时先核差异和原结论的适用范围。
+下表为当前工作区相对基线 `ee1b0b0` 的改动与新增文件，用 `git hash-object -- <相对路径>` 复核（构建与打包输出 `client/dist/`、`client/out/` 及 `node_modules/` 由 `.gitignore` 排除，不入库）。
 
 | 材料 | Git blob |
 | --- | --- |
-| [双语蓝图](../README.md) | `b458e77841ce1ddb9a36d3d4fb8150e47c1690c4` |
-| [愿景](PROJECT_VISION.md) | `a8c977905f4542f24084455a9641c5472c5c97a8` |
-| [价值研究](value-study.md) | `ed6c710b58d942622d76d09b7ab9390d0eee2c32` |
-| [系统设计](design.md) | `adeb043ac047dd7416a5073d56acb13d66d3d9bc` |
-| [复核契约](review-contract.md) | `67129411cfc656b85066566de219ad30b68b794f` |
-| [长期记忆](PROJECT_MEMORY.md) | `50470448eb965ecac1b45c43a9aee31667a0c0e9` |
-| [任务模板](../templates/handoff.md) | `5c75b5950ebc0ef15811814c1f93cbdbe02b6ea5` |
-| [试验记录表](../templates/comparison.md) | `9509ee838e9c91bc65f973b5e887360bd324dcc6` |
-| [时序推演](../examples/timing.md) | `9375298d016df22479e8eb61023511a29d390042` |
-| [时序检查](../examples/timing.test.cjs) | `027600e139d3de89b3cc8999fa16b68788f235c0` |
-| [合入推演](../examples/integration.md) | `783b849d7300b978b810d2a1850674c1c8bb9660` |
-| [取消案例](../examples/cancel.md) | `ab7fe6db658430711483214dd9513f37dda1307e` |
-| [离线页面](../examples/review/index.html) | `dce40d570ff262cc42ad963cef1d6e3e19ed41a1` |
-| [取消示例判断](../examples/review/scenario.js) | `a85eaabb4066eba7517c78a29a2c911eb01c8b49` |
-| [页面逻辑](../examples/review/screen.js) | `a089db50d6fe30e4f2a1179ec98d099d3b8f70a4` |
-| [样式](../examples/review/review.css) | `fdc75538f9d53da018570bf161a59f33035983e4` |
-| [取消示例检查](../examples/review/scenario.test.cjs) | `b86d0541859d29dc41428be2ca5f2ae5fecb9ec9` |
-| [形态研究](product-form.md) | `86f0823ef2219762decded0062130bfca1f37fcb` |
-| [双入口样例](../examples/workbench/index.html) | `e8872f013df7c06853066d30273218be317331c1` |
-| [时序数据与检查逻辑](../examples/workbench/timing.js) | `34f7b9f39ae437bde401f1a13258124811ff8690` |
-| [摘要与影响路径](../examples/workbench/report.js) | `35343655e2b52beb6e6f2fa213773b1867fd7c82` |
-| [命令行预览](../examples/workbench/brief.cjs) | `a4987db2b91c7c7e6fe0f9b35a1595b6986d39eb` |
-| [交付与复核视图](../examples/workbench/desk.js) | `1899b94bb62f6c9a8662e61ce7bdcb3eb074dd29` |
-| [双入口样式](../examples/workbench/desk.css) | `a74acead98d08fd3253c9cad783c46060ec6d8ae` |
-| [双入口检查](../examples/workbench/report.test.cjs) | `04406513fb17a37dd021d698f3e3e4ca74df8e35` |
-| [独立客户端调研与实施](client-study.md) | `f7a57c59256108f1ac1b9240a1ba7aa6757d960a` |
-| [第 3 版入口存档](entry-study.md) | `0655ceeaeb9a161d59a3d952e624baab70476366` |
-| [无代理演练](../examples/client/demo.mts) | `8589f6a4c99efa67871363c5a7effdb4429fcaf4` |
-| [隔离样例](../examples/client/fixture.mts) | `e2ef108b90a66d670e4d166ffbd498c92cec9fde` |
-| [监听、对账与存储](../examples/client/monitor.mts) | `67b072b65913b0f2ba528f11437571bc010add40` |
-| [单侧时序及争议判断](../examples/client/domain.mts) | `a0532dfc56ca234f128d0c7951798d3d6bc2d92f` |
-| [客户端实验](../examples/client/client.test.mts) | `ea0d67c370ece0a6a2460378b6658d62c3db0cd5` |
-| [九步回放](../examples/client/index.html) | `8b1767fadafb2a6c604020c81c2c2237629c55a2` |
-| [一次实验记录](../examples/client/sample.js) | `ecf84301e1b83cf9483ed1b5e82560f91cfed35e` |
-| [回放逻辑](../examples/client/screen.js) | `5360f7490ca80f404e2f47c521713bfbcb69ed72` |
-| [回放样式](../examples/client/client.css) | `86a978e763a6a3f031c6cfa2047e6fe5d0b60222` |
+| [忽略规则](../.gitignore) | `5ee4ad09aaf67501358b424b938c9ef7d92f035f` |
+| [双语蓝图](../README.md) | `6d925484935d1b18b89cdc26381657c6ee90a4c8` |
+| [长期记忆](PROJECT_MEMORY.md) | `c4f11c188164a1a104deb2bf86f290d75af474b8` |
+| [客户端清单](../client/package.json) | `4e2746d8e0b6ab24fc4a2892630955c5a2a07887` |
+| [依赖锁文件](../client/package-lock.json) | `adb917eb9759b9a0d6178a8ba442fd14527835d1` |
+| [主/工作进程 TS 配置](../client/tsconfig.json) | `05868e189bf9d4204e8108be3ca0af59edd81b67` |
+| [渲染器 TS 配置](../client/tsconfig.renderer.json) | `069c632ed41df16965743318ad61836a45af4d0b` |
+| [构建脚本](../client/scripts/build.mjs) | `359a1e63f2d7e620c90eb7d27b45e609a43ff849` |
+| [离线打包与熔丝脚本](../client/scripts/package.mjs) | `371bed5322f26d1b2851f7269ae583bc3359bb12` |
+| [P1 基准与 30 分钟长测脚本](../client/scripts/bench-p1.mjs) | `eb93157f55ab00899af86517c8b5d4543975579f` |
+| [核心类型](../client/src/core/types.ts) | `d9770810abe636e1f7dc92f728244b6f11b7b8bf` |
+| [确定性复核与差异](../client/src/core/domain.ts) | `f3e121d652fab1e35e8e14b3aec57f77eedb8e82` |
+| [只读边界与加固 Git 工作树](../client/src/core/scope.ts) | `b42e371bd0bb424d5bf01f4b46837fb9e3a02196` |
+| [隔离合成样例](../client/src/core/fixture.ts) | `d57bc32a2070c353eb8c29746ae45e8a555c9876` |
+| [SQLite 持久化、冷恢复与备份门禁](../client/src/core/store.ts) | `b131134c88b09b4a3bbd2dd7e1e6344352605044` |
+| [监听、防抖与定时对账](../client/src/core/reconciler.ts) | `6c0e69ac5b10487bf29b3f74ad29cbe903565c7b` |
+| [工作进程 RPC 协议](../client/src/worker/protocol.ts) | `b85fa0dda6b4df4489ca7a9e4858f2fca44f79b0` |
+| [独立单写入者工作进程](../client/src/worker/index.ts) | `35e90370d64a63d86df3cb10fd300b6db3ea9882` |
+| [托盘图标生成](../client/src/main/tray-icon.ts) | `2ae609cd0c5b21dbd03adda3b681476092101258` |
+| [工作进程串行监督与降级恢复](../client/src/main/worker-host.ts) | `bdf880380a57537194df4c963ad12e68f14ff76d` |
+| [受限 IPC 注册与备份恢复校验](../client/src/main/ipc.ts) | `69ffed3b5638e0e53d6c8c1df3aa7ebf5cb32ec3` |
+| [离线打包命名管道测试桥](../client/src/main/test-control.ts) | `0107e17a76a24222277f72cf8c57891563cc4b99` |
+| [Electron 托盘主进程](../client/src/main/index.ts) | `bfded84273ab11d703412ce81011fe3525de627b` |
+| [沙箱预加载脚本](../client/src/preload/index.ts) | `053313e321399267e687347954079cac63d04e74` |
+| [桌面视图 HTML](../client/src/renderer/index.html) | `d7a693b4e38bc31c31c2ee4b798afcf78f51a93a` |
+| [桌面样式 CSS](../client/src/renderer/app.css) | `b65bc148f64e6b44d82f8740025209e9c563df3b` |
+| [桌面交互逻辑](../client/src/renderer/app.ts) | `09737a3f68ccd2d6afd00552f71c72aed824352d` |
+| [核心与安全单测](../client/test/core.test.mjs) | `f6af58930229ab773497d261999a333698470e05` |
+| [持久化、撤权与门禁单测](../client/test/storage.test.mjs) | `5dde34887a5205a4a8c7c74162a431df6fc6135` |
+| [离线打包端到端与安全回归测试](../client/test/packaged.test.mjs) | `c7f1c18f49762a61404da6850f9af95d147f45d1` |
 
 <a id="update"></a>
 

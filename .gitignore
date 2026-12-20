@@ -1,0 +1,8 @@
+node_modules/
+client/dist/
+client/out/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.log

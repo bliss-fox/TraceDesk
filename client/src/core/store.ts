@@ -1,0 +1,1533 @@
+import { randomUUID } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describePendingReview, diffSnapshots, evaluate, merge } from './domain.js';
+import { sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
+import {
+  EVALUATOR_VERSION,
+  SCHEMA_VERSION,
+  SCOPE_VERSION,
+  type BackupListItem,
+  type BackupManifest,
+  type BackupStatus,
+  type CheckVia,
+  type CollectionCheck,
+  type CommitDecisionResult,
+  type DecisionDraft,
+  type DecisionKind,
+  type DecisionRecord,
+  type ReconcileResult,
+  type ReviewSnapshot,
+  type Run,
+  type WorkspaceRecord,
+  type WorkspaceSummary,
+  type WorktreeIdentity,
+} from './types.js';
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function escapeSqlString(val: string): string {
+  return val.replace(/'/g, "''");
+}
+
+function parseJson<T>(raw: unknown): T {
+  return JSON.parse(String(raw)) as T;
+}
+
+function parseNullableJson<T>(raw: unknown): T | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  return JSON.parse(String(raw)) as T;
+}
+
+export class TraceDeskStore {
+  readonly dbPath: string;
+  private db: DatabaseSync;
+  private closed = false;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = this.openDatabase(dbPath);
+    this.initSchema();
+  }
+
+  private openDatabase(path: string): DatabaseSync {
+    const db = new DatabaseSync(path);
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('PRAGMA busy_timeout = 3000');
+    db.exec('PRAGMA secure_delete = ON');
+    // Keep default rollback journal (DELETE) per design.md §5.
+    db.exec('PRAGMA journal_mode = DELETE');
+    return db;
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        real_root_path TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL DEFAULT 1,
+        scope_version TEXT NOT NULL,
+        paused INTEGER NOT NULL DEFAULT 0,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        retain_sanitized INTEGER NOT NULL DEFAULT 0,
+        notifications_enabled INTEGER NOT NULL DEFAULT 1,
+        poll_interval_ms INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_signal_at TEXT,
+        last_success_check_at TEXT,
+        last_review_at TEXT,
+        last_check_state TEXT NOT NULL DEFAULT 'idle',
+        last_check_reason TEXT,
+        last_worktree_json TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS source_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        target_sha256 TEXT NOT NULL,
+        manifest_sha256 TEXT NOT NULL,
+        matcher_sha256 TEXT NOT NULL,
+        worktree_json TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL,
+        UNIQUE(workspace_id, auth_generation, fingerprint),
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS run_variants (
+        workspace_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        body_sha256 TEXT NOT NULL,
+        body_json TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        import_count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(workspace_id, run_id, body_sha256),
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        target TEXT NOT NULL,
+        via TEXT NOT NULL,
+        evaluator_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        worktree_json TEXT NOT NULL,
+        frame_json TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        source_digests_json TEXT NOT NULL,
+        sanitized_only INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_reviews_ws_id ON reviews(workspace_id, id);
+
+      CREATE TABLE IF NOT EXISTS collection_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        via TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        checked_at TEXT NOT NULL,
+        last_review_id INTEGER,
+        worktree_json TEXT,
+        source_fingerprint TEXT,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_checks_ws_id ON collection_checks(workspace_id, id);
+
+      CREATE TABLE IF NOT EXISTS decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        review_id INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        worktree_head TEXT,
+        worktree_branch TEXT,
+        decision_version INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        scope_note TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        expires_at TEXT,
+        opposed_refs_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'committed',
+        superseded_by INTEGER,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_decisions_ws_id ON decisions(workspace_id, id);
+
+      CREATE TABLE IF NOT EXISTS decision_drafts (
+        workspace_id TEXT PRIMARY KEY,
+        review_id INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        worktree_head TEXT,
+        worktree_branch TEXT,
+        worktree_status_digest TEXT,
+        decision_version INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        scope_note TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        expires_at TEXT,
+        updated_at TEXT NOT NULL,
+        stale_reason TEXT,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      -- Rebuildable pointer table per design.md §5.
+      CREATE TABLE IF NOT EXISTS current_head (
+        workspace_id TEXT PRIMARY KEY,
+        last_review_id INTEGER,
+        last_check_id INTEGER,
+        last_decision_id INTEGER,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+    `);
+
+    const upsertMeta = this.db.prepare(
+      'INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)',
+    );
+    upsertMeta.run('schema_version', String(SCHEMA_VERSION));
+    upsertMeta.run('evaluator_version', EVALUATOR_VERSION);
+  }
+
+  getSqliteInfo(): { sqliteVersion: string; journalMode: string } {
+    const vRow = this.db.prepare('SELECT sqlite_version() AS v').get() as { v: string };
+    const jRow = this.db.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+    return { sqliteVersion: vRow.v, journalMode: jRow.journal_mode };
+  }
+
+  private withImmediateTx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error if transaction already closed
+      }
+      throw err;
+    }
+  }
+
+  private mapWorkspace(row: Record<string, unknown>): WorkspaceRecord {
+    return {
+      workspaceId: String(row.workspace_id),
+      label: String(row.label),
+      rootPath: String(row.root_path),
+      realRootPath: String(row.real_root_path),
+      authGeneration: Number(row.auth_generation),
+      scopeVersion: String(row.scope_version),
+      paused: Number(row.paused) === 1,
+      revoked: Number(row.revoked) === 1,
+      retainSanitized: Number(row.retain_sanitized) === 1,
+      notificationsEnabled: row.notifications_enabled === undefined ? true : Number(row.notifications_enabled) === 1,
+      pollIntervalMs:
+        row.poll_interval_ms !== null && row.poll_interval_ms !== undefined
+          ? Number(row.poll_interval_ms)
+          : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      lastSignalAt: row.last_signal_at ? String(row.last_signal_at) : null,
+      lastSuccessCheckAt: row.last_success_check_at ? String(row.last_success_check_at) : null,
+      lastReviewAt: row.last_review_at ? String(row.last_review_at) : null,
+      lastCheckState: String(row.last_check_state) as WorkspaceRecord['lastCheckState'],
+      lastCheckReason: row.last_check_reason ? String(row.last_check_reason) : null,
+      lastWorktree: parseNullableJson<WorktreeIdentity>(row.last_worktree_json),
+    };
+  }
+
+  private mapReview(row: Record<string, unknown>): ReviewSnapshot {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      authGeneration: Number(row.auth_generation),
+      fingerprint: String(row.fingerprint),
+      target: String(row.target),
+      via: String(row.via) as CheckVia,
+      evaluatorVersion: String(row.evaluator_version),
+      createdAt: String(row.created_at),
+      worktree: parseJson<WorktreeIdentity>(row.worktree_json),
+      frame: parseJson(row.frame_json),
+      result: parseJson(row.result_json),
+      sourceDigests: parseJson(row.source_digests_json),
+      sanitizedOnly: Number(row.sanitized_only) === 1,
+    };
+  }
+
+  private mapCheck(row: Record<string, unknown>): CollectionCheck {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      authGeneration: Number(row.auth_generation),
+      via: String(row.via) as CheckVia,
+      state: String(row.state) as CollectionCheck['state'],
+      reason: row.reason ? String(row.reason) : null,
+      checkedAt: String(row.checked_at),
+      lastReviewId: row.last_review_id !== null && row.last_review_id !== undefined
+        ? Number(row.last_review_id)
+        : null,
+      worktree: parseNullableJson<WorktreeIdentity>(row.worktree_json),
+      sourceFingerprint: row.source_fingerprint ? String(row.source_fingerprint) : null,
+    };
+  }
+
+  private mapDecision(row: Record<string, unknown>): DecisionRecord {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      reviewId: Number(row.review_id),
+      fingerprint: String(row.fingerprint),
+      authGeneration: Number(row.auth_generation),
+      worktreeHead: row.worktree_head ? String(row.worktree_head) : null,
+      worktreeBranch: row.worktree_branch ? String(row.worktree_branch) : null,
+      decisionVersion: Number(row.decision_version),
+      kind: String(row.kind) as DecisionKind,
+      owner: String(row.owner),
+      scopeNote: String(row.scope_note),
+      rationale: String(row.rationale),
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      opposedRefs: parseJson<string[]>(row.opposed_refs_json),
+      createdAt: String(row.created_at),
+      status: String(row.status) as DecisionRecord['status'],
+      supersededBy:
+        row.superseded_by !== null && row.superseded_by !== undefined
+          ? Number(row.superseded_by)
+          : null,
+    };
+  }
+
+  private mapDraft(row: Record<string, unknown>): DecisionDraft {
+    return {
+      workspaceId: String(row.workspace_id),
+      reviewId: Number(row.review_id),
+      fingerprint: String(row.fingerprint),
+      authGeneration: Number(row.auth_generation),
+      worktreeHead: row.worktree_head ? String(row.worktree_head) : null,
+      worktreeBranch: row.worktree_branch ? String(row.worktree_branch) : null,
+      worktreeStatusDigest: row.worktree_status_digest ? String(row.worktree_status_digest) : null,
+      decisionVersion: Number(row.decision_version),
+      kind: String(row.kind) as DecisionKind,
+      owner: String(row.owner),
+      scopeNote: String(row.scope_note),
+      rationale: String(row.rationale),
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      updatedAt: String(row.updated_at),
+      staleReason: row.stale_reason ? String(row.stale_reason) : null,
+    };
+  }
+
+  authorizeWorkspace(
+    inputRootPath: string,
+    label?: string,
+    options?: { notificationsEnabled?: boolean; pollIntervalMs?: number },
+  ): WorkspaceRecord {
+    const { rootPath, realRootPath } = validateAuthorizedRoot(inputRootPath);
+    const derivedLabel =
+      label?.trim() ||
+      rootPath
+        .replace(/[\\/]+$/, '')
+        .split(/[\\/]/)
+        .at(-1) ||
+      'workspace';
+
+    return this.withImmediateTx(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM workspaces WHERE real_root_path = ? AND revoked = 0')
+        .get(realRootPath) as Record<string, unknown> | undefined;
+      if (existing) {
+        return this.mapWorkspace(existing);
+      }
+
+      const now = nowIso();
+      const workspaceId = 'ws-' + randomUUID().slice(0, 8);
+      const notif = options?.notificationsEnabled === false ? 0 : 1;
+      const pollMs = typeof options?.pollIntervalMs === 'number' ? options.pollIntervalMs : null;
+      this.db
+        .prepare(
+          `INSERT INTO workspaces(
+            workspace_id, label, root_path, real_root_path, auth_generation,
+            scope_version, paused, revoked, retain_sanitized, notifications_enabled, poll_interval_ms,
+            created_at, updated_at, last_check_state
+          ) VALUES (?, ?, ?, ?, 1, ?, 0, 0, 0, ?, ?, ?, ?, 'idle')`,
+        )
+        .run(workspaceId, derivedLabel, rootPath, realRootPath, SCOPE_VERSION, notif, pollMs, now, now);
+
+      this.db
+        .prepare(
+          `INSERT INTO current_head(workspace_id, last_review_id, last_check_id, last_decision_id, updated_at)
+           VALUES (?, NULL, NULL, NULL, ?)`,
+        )
+        .run(workspaceId, now);
+
+      const created = this.db
+        .prepare('SELECT * FROM workspaces WHERE workspace_id = ?')
+        .get(workspaceId) as Record<string, unknown>;
+      return this.mapWorkspace(created);
+    });
+  }
+
+  updateWatchPolicy(
+    workspaceId: string,
+    policy: { notificationsEnabled?: boolean; pollIntervalMs?: number },
+  ): WorkspaceRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      const nextNotif =
+        policy.notificationsEnabled !== undefined ? (policy.notificationsEnabled ? 1 : 0) : ws.notificationsEnabled ? 1 : 0;
+      const nextPoll =
+        policy.pollIntervalMs !== undefined ? policy.pollIntervalMs : ws.pollIntervalMs;
+      this.db
+        .prepare(
+          'UPDATE workspaces SET notifications_enabled = ?, poll_interval_ms = ?, updated_at = ? WHERE workspace_id = ?',
+        )
+        .run(nextNotif, nextPoll, nowIso(), workspaceId);
+      return this.getWorkspace(workspaceId)!;
+    });
+  }
+
+  getWorkspace(workspaceId: string): WorkspaceRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM workspaces WHERE workspace_id = ?')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkspace(row) : null;
+  }
+
+  listWorkspaces(): WorkspaceRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM workspaces ORDER BY created_at ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorkspace(r));
+  }
+
+  setPaused(workspaceId: string, paused: boolean): WorkspaceRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET paused = ?, updated_at = ?,
+               last_check_state = CASE WHEN ? = 1 THEN 'paused' ELSE last_check_state END
+           WHERE workspace_id = ?`,
+        )
+        .run(paused ? 1 : 0, now, paused ? 1 : 0, workspaceId);
+      return this.getWorkspace(workspaceId)!;
+    });
+  }
+
+  revokeWorkspace(workspaceId: string, retainSanitized = false): WorkspaceRecord {
+    const record = this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      const now = nowIso();
+      const nextGen = ws.authGeneration + 1;
+
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET auth_generation = ?, paused = 1, revoked = 1, retain_sanitized = ?,
+               root_path = '[revoked]', real_root_path = ?,
+               updated_at = ?, last_check_state = 'revoked', last_check_reason = 'revoked_by_user',
+               last_worktree_json = NULL
+           WHERE workspace_id = ?`,
+        )
+        .run(nextGen, retainSanitized ? 1 : 0, `[revoked:${workspaceId}]`, now, workspaceId);
+
+      // Always purge local evidence caches, raw run copies, source revisions and drafts.
+      this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(workspaceId);
+      this.db.prepare('DELETE FROM run_variants WHERE workspace_id = ?').run(workspaceId);
+      this.db.prepare('DELETE FROM source_revisions WHERE workspace_id = ?').run(workspaceId);
+
+      if (!retainSanitized) {
+        this.db.prepare('DELETE FROM reviews WHERE workspace_id = ?').run(workspaceId);
+        this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(workspaceId);
+        this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(workspaceId);
+        this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(workspaceId);
+      } else {
+        // Scrub local paths AND raw runs payloads from retained review snapshots; keep only sanitized dispute references.
+        const reviewRows = this.db
+          .prepare('SELECT id, worktree_json, frame_json FROM reviews WHERE workspace_id = ?')
+          .all(workspaceId) as { id: number; worktree_json: string; frame_json: string }[];
+        const upd = this.db.prepare(
+          'UPDATE reviews SET worktree_json = ?, frame_json = ?, sanitized_only = 1 WHERE id = ?',
+        );
+        for (const row of reviewRows) {
+          const wt = parseJson<WorktreeIdentity>(row.worktree_json);
+          wt.worktreeRoot = null;
+          wt.gitDir = null;
+          wt.error = null;
+          const frame = parseJson<{ target: string; key: string }>(row.frame_json);
+          const sanitizedFrame = { target: frame.target, key: frame.key, runs: [] };
+          upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
+        }
+        this.db
+          .prepare(
+            `UPDATE collection_checks
+             SET worktree_json = NULL,
+                 reason = CASE WHEN reason IS NOT NULL THEN 'sanitized_after_revocation' ELSE NULL END
+             WHERE workspace_id = ?`,
+          )
+          .run(workspaceId);
+      }
+
+      return this.getWorkspace(workspaceId)!;
+    });
+
+    // Physically compact and zero freed SQLite pages so revoked local paths cannot linger on disk.
+    try {
+      this.db.exec('VACUUM');
+    } catch {
+      // ignore if VACUUM transiently fails; secure_delete already zeroed deleted rows
+    }
+    return record;
+  }
+
+  recordSignal(workspaceId: string, expectedAuthGeneration: number): boolean {
+    return this.withImmediateTx(() => {
+      const now = nowIso();
+      const info = this.db
+        .prepare(
+          `UPDATE workspaces
+           SET last_signal_at = ?, updated_at = ?
+           WHERE workspace_id = ? AND auth_generation = ? AND revoked = 0 AND paused = 0`,
+        )
+        .run(now, now, workspaceId, expectedAuthGeneration);
+      return Number(info.changes) > 0;
+    });
+  }
+
+  applyReconcileRead(
+    workspaceId: string,
+    expectedAuthGeneration: number,
+    via: CheckVia,
+    outcome: { ok: true; batch: ScopedReadBatch } | { ok: false; reason: string },
+  ): ReconcileResult {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws || ws.revoked || ws.paused || ws.authGeneration !== expectedAuthGeneration) {
+        return {
+          workspaceId,
+          authGeneration: expectedAuthGeneration,
+          via,
+          state: 'unknown',
+          reason: 'stale_or_revoked_generation',
+          added: false,
+          discardedStaleGeneration: true,
+          check: null,
+          lastReview: null,
+        };
+      }
+
+      const now = nowIso();
+      const reviews = this.listReviews(workspaceId);
+      let lastReview = reviews.at(-1) ?? null;
+
+      if (!outcome.ok) {
+        const checkInsert = this.db
+          .prepare(
+            `INSERT INTO collection_checks(
+              workspace_id, auth_generation, via, state, reason, checked_at, last_review_id, worktree_json, source_fingerprint
+            ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, NULL, NULL)`,
+          )
+          .run(workspaceId, expectedAuthGeneration, via, outcome.reason, now, lastReview?.id ?? null);
+        const checkId = Number(checkInsert.lastInsertRowid);
+
+        this.db
+          .prepare(
+            `UPDATE workspaces
+             SET last_check_state = 'unknown', last_check_reason = ?, updated_at = ?
+             WHERE workspace_id = ?`,
+          )
+          .run(outcome.reason, now, workspaceId);
+
+        this.upsertCurrentHead(workspaceId, lastReview?.id ?? null, checkId, this.getLatestDecision(workspaceId)?.id ?? null, now);
+
+        const check = this.getCheckById(checkId);
+        return {
+          workspaceId,
+          authGeneration: expectedAuthGeneration,
+          via,
+          state: 'unknown',
+          reason: outcome.reason,
+          added: false,
+          discardedStaleGeneration: false,
+          check,
+          lastReview,
+        };
+      }
+
+      const { batch } = outcome;
+      let added = false;
+      if (batch.fingerprint !== lastReview?.fingerprint) {
+        const priorConflict = reviews.some(
+          (r) => r.frame.target === batch.frame.target && r.result.historicalConflict,
+        );
+        const knownRuns = this.listRunVariants(workspaceId);
+        const result = evaluate(batch.frame, knownRuns, priorConflict);
+
+        const upsertRun = this.db.prepare(
+          `INSERT INTO run_variants(workspace_id, run_id, body_sha256, body_json, first_seen_at, last_seen_at, import_count)
+           VALUES (?, ?, ?, ?, ?, ?, 1)
+           ON CONFLICT(workspace_id, run_id, body_sha256) DO UPDATE SET
+             last_seen_at = excluded.last_seen_at,
+             import_count = import_count + 1`,
+        );
+        for (const r of merge([], batch.frame.runs)) {
+          const bodyJson = JSON.stringify(r);
+          upsertRun.run(workspaceId, r.id, sha256(bodyJson), bodyJson, now, now);
+        }
+
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO source_revisions(
+              workspace_id, auth_generation, fingerprint, target_sha256, manifest_sha256, matcher_sha256, worktree_json, first_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            workspaceId,
+            expectedAuthGeneration,
+            batch.fingerprint,
+            batch.sourceDigests.targetSha256,
+            batch.sourceDigests.manifestSha256,
+            batch.sourceDigests.matcherSha256,
+            JSON.stringify(batch.worktree),
+            now,
+          );
+
+        const revInsert = this.db
+          .prepare(
+            `INSERT INTO reviews(
+              workspace_id, auth_generation, fingerprint, target, via, evaluator_version,
+              created_at, worktree_json, frame_json, result_json, source_digests_json, sanitized_only
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          )
+          .run(
+            workspaceId,
+            expectedAuthGeneration,
+            batch.fingerprint,
+            batch.frame.target,
+            via,
+            EVALUATOR_VERSION,
+            now,
+            JSON.stringify(batch.worktree),
+            JSON.stringify(batch.frame),
+            JSON.stringify(result),
+            JSON.stringify(batch.sourceDigests),
+          );
+        const newReviewId = Number(revInsert.lastInsertRowid);
+        lastReview = this.getReviewById(workspaceId, newReviewId);
+        added = true;
+
+        // Mark any existing decision draft as stale (while preserving it!).
+        this.db
+          .prepare(
+            `UPDATE decision_drafts
+             SET stale_reason = 'new_review_detected', updated_at = ?
+             WHERE workspace_id = ? AND (review_id != ? OR fingerprint != ?)`,
+          )
+          .run(now, workspaceId, newReviewId, batch.fingerprint);
+      }
+
+      const checkInsert = this.db
+        .prepare(
+          `INSERT INTO collection_checks(
+            workspace_id, auth_generation, via, state, reason, checked_at, last_review_id, worktree_json, source_fingerprint
+          ) VALUES (?, ?, ?, 'readable', NULL, ?, ?, ?, ?)`,
+        )
+        .run(
+          workspaceId,
+          expectedAuthGeneration,
+          via,
+          now,
+          lastReview?.id ?? null,
+          JSON.stringify(batch.worktree),
+          batch.fingerprint,
+        );
+      const checkId = Number(checkInsert.lastInsertRowid);
+
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET last_success_check_at = ?,
+               last_review_at = CASE WHEN ? = 1 THEN ? ELSE last_review_at END,
+               last_check_state = 'readable',
+               last_check_reason = NULL,
+               last_worktree_json = ?,
+               updated_at = ?
+           WHERE workspace_id = ?`,
+        )
+        .run(now, added ? 1 : 0, now, JSON.stringify(batch.worktree), now, workspaceId);
+
+      this.upsertCurrentHead(
+        workspaceId,
+        lastReview?.id ?? null,
+        checkId,
+        this.getLatestDecision(workspaceId)?.id ?? null,
+        now,
+      );
+
+      return {
+        workspaceId,
+        authGeneration: expectedAuthGeneration,
+        via,
+        state: 'readable',
+        reason: null,
+        added,
+        discardedStaleGeneration: false,
+        check: this.getCheckById(checkId),
+        lastReview,
+      };
+    });
+  }
+
+  private upsertCurrentHead(
+    workspaceId: string,
+    lastReviewId: number | null,
+    lastCheckId: number | null,
+    lastDecisionId: number | null,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO current_head(workspace_id, last_review_id, last_check_id, last_decision_id, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           last_review_id = excluded.last_review_id,
+           last_check_id = excluded.last_check_id,
+           last_decision_id = excluded.last_decision_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(workspaceId, lastReviewId, lastCheckId, lastDecisionId, updatedAt);
+  }
+
+  /**
+   * Rebuilds the `current_head` pointer table purely from persisted append-only history,
+   * verifying design.md §5 (caches/pointers are discardable; history & decisions are durable).
+   */
+  rebuildCurrentHead(): void {
+    this.withImmediateTx(() => {
+      this.db.exec('DELETE FROM current_head');
+      const now = nowIso();
+      const workspaces = this.listWorkspaces();
+      for (const ws of workspaces) {
+        if (ws.revoked && !ws.retainSanitized) continue;
+        const lastReview = this.listReviews(ws.workspaceId).at(-1) ?? null;
+        const lastCheck = this.listChecks(ws.workspaceId, 1)[0] ?? null;
+        const lastDecision = this.getLatestDecision(ws.workspaceId);
+        this.upsertCurrentHead(
+          ws.workspaceId,
+          lastReview?.id ?? null,
+          lastCheck?.id ?? null,
+          lastDecision?.id ?? null,
+          now,
+        );
+      }
+    });
+  }
+
+  getCurrentHead(workspaceId: string): {
+    lastReviewId: number | null;
+    lastCheckId: number | null;
+    lastDecisionId: number | null;
+  } | null {
+    const row = this.db
+      .prepare('SELECT last_review_id, last_check_id, last_decision_id FROM current_head WHERE workspace_id = ?')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      lastReviewId: row.last_review_id !== null ? Number(row.last_review_id) : null,
+      lastCheckId: row.last_check_id !== null ? Number(row.last_check_id) : null,
+      lastDecisionId: row.last_decision_id !== null ? Number(row.last_decision_id) : null,
+    };
+  }
+
+  listRunVariants(workspaceId: string): Run[] {
+    const rows = this.db
+      .prepare('SELECT body_json FROM run_variants WHERE workspace_id = ? ORDER BY first_seen_at ASC')
+      .all(workspaceId) as { body_json: string }[];
+    return rows.map((r) => parseJson<Run>(r.body_json));
+  }
+
+  listReviews(workspaceId: string): ReviewSnapshot[] {
+    const rows = this.db
+      .prepare('SELECT * FROM reviews WHERE workspace_id = ? ORDER BY id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapReview(r));
+  }
+
+  getReviewById(workspaceId: string, reviewId: number): ReviewSnapshot | null {
+    const row = this.db
+      .prepare('SELECT * FROM reviews WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, reviewId) as Record<string, unknown> | undefined;
+    return row ? this.mapReview(row) : null;
+  }
+
+  private getCheckById(checkId: number): CollectionCheck | null {
+    const row = this.db
+      .prepare('SELECT * FROM collection_checks WHERE id = ?')
+      .get(checkId) as Record<string, unknown> | undefined;
+    return row ? this.mapCheck(row) : null;
+  }
+
+  listChecks(workspaceId: string, limit = 100): CollectionCheck[] {
+    const rows = this.db
+      .prepare('SELECT * FROM collection_checks WHERE workspace_id = ? ORDER BY id DESC LIMIT ?')
+      .all(workspaceId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapCheck(r));
+  }
+
+  listDecisions(workspaceId: string): DecisionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM decisions WHERE workspace_id = ? ORDER BY id DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapDecision(r));
+  }
+
+  getLatestDecision(workspaceId: string): DecisionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM decisions WHERE workspace_id = ? ORDER BY id DESC LIMIT 1')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapDecision(row) : null;
+  }
+
+  getDecisionDraft(workspaceId: string): DecisionDraft | null {
+    const row = this.db
+      .prepare('SELECT * FROM decision_drafts WHERE workspace_id = ?')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapDraft(row) : null;
+  }
+
+  saveDecisionDraft(input: {
+    workspaceId: string;
+    reviewId: number;
+    fingerprint: string;
+    authGeneration: number;
+    worktreeHead: string | null;
+    worktreeBranch: string | null;
+    worktreeStatusDigest: string | null;
+    decisionVersion: number;
+    kind: DecisionKind;
+    owner: string;
+    scopeNote: string;
+    rationale: string;
+    expiresAt: string | null;
+  }): DecisionDraft {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(input.workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      const now = nowIso();
+      const latestReview = this.listReviews(input.workspaceId).at(-1) ?? null;
+      const latestDecision = this.getLatestDecision(input.workspaceId);
+      const currentDecVer = latestDecision?.decisionVersion ?? 0;
+      let staleReason: string | null = null;
+      if (ws.authGeneration !== input.authGeneration) {
+        staleReason = 'stale_generation';
+      } else if (
+        !latestReview ||
+        latestReview.id !== input.reviewId ||
+        latestReview.fingerprint !== input.fingerprint
+      ) {
+        staleReason = 'new_review_detected';
+      } else if (
+        (ws.lastWorktree?.head ?? null) !== input.worktreeHead ||
+        (ws.lastWorktree?.branch ?? null) !== input.worktreeBranch ||
+        (ws.lastWorktree?.statusDigest ?? null) !== input.worktreeStatusDigest
+      ) {
+        staleReason = 'worktree_changed';
+      } else if (currentDecVer !== input.decisionVersion) {
+        staleReason = 'decision_version_conflict';
+      }
+      this.db
+        .prepare(
+          `INSERT INTO decision_drafts(
+            workspace_id, review_id, fingerprint, auth_generation,
+            worktree_head, worktree_branch, worktree_status_digest,
+            decision_version, kind, owner, scope_note, rationale, expires_at, updated_at, stale_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workspace_id) DO UPDATE SET
+            review_id = excluded.review_id,
+            fingerprint = excluded.fingerprint,
+            auth_generation = excluded.auth_generation,
+            worktree_head = excluded.worktree_head,
+            worktree_branch = excluded.worktree_branch,
+            worktree_status_digest = excluded.worktree_status_digest,
+            decision_version = excluded.decision_version,
+            kind = excluded.kind,
+            owner = excluded.owner,
+            scope_note = excluded.scope_note,
+            rationale = excluded.rationale,
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at,
+            stale_reason = excluded.stale_reason`,
+        )
+        .run(
+          input.workspaceId,
+          input.reviewId,
+          input.fingerprint,
+          input.authGeneration,
+          input.worktreeHead,
+          input.worktreeBranch,
+          input.worktreeStatusDigest,
+          input.decisionVersion,
+          input.kind,
+          input.owner.trim(),
+          input.scopeNote.trim(),
+          input.rationale.trim(),
+          input.expiresAt ? input.expiresAt.trim() : null,
+          now,
+          staleReason,
+        );
+      return this.getDecisionDraft(input.workspaceId)!;
+    });
+  }
+
+  getBackupStatus(): BackupStatus {
+    const get = (key: string) => {
+      const r = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as
+        | { value: string }
+        | undefined;
+      return r?.value ?? null;
+    };
+    const lastVerifiedAt = get('last_verified_backup_at');
+    const lastBackupPath = get('last_verified_backup_path');
+    const lastManifestPath = get('last_verified_backup_manifest');
+    const lastBackupSha256 = get('last_verified_backup_sha256');
+    if (!lastVerifiedAt || !lastBackupPath || !lastManifestPath || !lastBackupSha256) {
+      return {
+        verified: false,
+        lastVerifiedAt,
+        lastBackupPath,
+        lastManifestPath,
+        lastBackupSha256,
+        verificationError: 'no_backup_recorded',
+      };
+    }
+    if (!existsSync(lastBackupPath) || !existsSync(lastManifestPath)) {
+      return {
+        verified: false,
+        lastVerifiedAt,
+        lastBackupPath,
+        lastManifestPath,
+        lastBackupSha256,
+        verificationError: 'backup_or_manifest_missing',
+      };
+    }
+    try {
+      const actualSha = sha256(readFileSync(lastBackupPath));
+      if (actualSha !== lastBackupSha256) {
+        return {
+          verified: false,
+          lastVerifiedAt,
+          lastBackupPath,
+          lastManifestPath,
+          lastBackupSha256,
+          verificationError: 'backup_sha256_mismatch',
+        };
+      }
+      const manifest = JSON.parse(readFileSync(lastManifestPath, 'utf8')) as BackupManifest;
+      if (manifest.dbSha256 !== lastBackupSha256 || manifest.schemaVersion !== SCHEMA_VERSION) {
+        return {
+          verified: false,
+          lastVerifiedAt,
+          lastBackupPath,
+          lastManifestPath,
+          lastBackupSha256,
+          verificationError: 'backup_manifest_mismatch',
+        };
+      }
+      return {
+        verified: true,
+        lastVerifiedAt,
+        lastBackupPath,
+        lastManifestPath,
+        lastBackupSha256,
+        verificationError: null,
+      };
+    } catch (err) {
+      return {
+        verified: false,
+        lastVerifiedAt,
+        lastBackupPath,
+        lastManifestPath,
+        lastBackupSha256,
+        verificationError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  static listBackups(backupDir: string): BackupListItem[] {
+    if (!existsSync(backupDir)) return [];
+    const items: BackupListItem[] = [];
+    for (const name of readdirSync(backupDir)) {
+      if (!name.endsWith('.manifest.json')) continue;
+      const manifestPath = join(backupDir, name);
+      const base = name.slice(0, -'.manifest.json'.length);
+      const backupPath = join(backupDir, `${base}.sqlite`);
+      const check = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
+      if (check.ok) {
+        items.push({
+          backupPath,
+          manifestPath,
+          manifest: check.manifest,
+          valid: true,
+          reason: null,
+        });
+      } else {
+        try {
+          const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as BackupManifest;
+          items.push({
+            backupPath,
+            manifestPath,
+            manifest: rawManifest,
+            valid: false,
+            reason: check.reason,
+          });
+        } catch {
+          // skip unreadable manifest
+        }
+      }
+    }
+    return items.sort((a, b) => (b.manifest.createdAt || '').localeCompare(a.manifest.createdAt || ''));
+  }
+
+  static restoreColdFromVerifiedBackup(
+    dbPath: string,
+    backupPath: string,
+    manifestPath: string,
+  ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
+    const verified = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
+    if (!verified.ok) return verified;
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const preRestoreCopy = `${dbPath}.corrupted.${Date.now()}`;
+    try {
+      if (existsSync(dbPath)) {
+        copyFileSync(dbPath, preRestoreCopy);
+      }
+      for (const suffix of ['-journal', '-wal', '-shm']) {
+        const sidecar = dbPath + suffix;
+        if (existsSync(sidecar)) rmSync(sidecar, { force: true });
+      }
+      copyFileSync(backupPath, dbPath);
+      const restoredStore = new TraceDeskStore(dbPath);
+      restoredStore.rebuildCurrentHead();
+      restoredStore.close();
+      return { ok: true, manifest: verified.manifest };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  createAndVerifyBackup(
+    backupDir: string,
+    appVersion: string,
+    electronVersion: string | null = null,
+  ): { backupPath: string; manifestPath: string; manifest: BackupManifest } {
+    mkdirSync(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const baseName = `tracedesk-backup-${stamp}-${randomUUID().slice(0, 6)}`;
+    const partPath = join(backupDir, `${baseName}.sqlite.part`);
+    const backupPath = join(backupDir, `${baseName}.sqlite`);
+    const manifestPath = join(backupDir, `${baseName}.manifest.json`);
+
+    // VACUUM INTO creates a transactionally consistent snapshot of the SQLite DB.
+    if (existsSync(partPath)) rmSync(partPath, { force: true });
+    this.db.exec(`VACUUM INTO '${escapeSqlString(partPath)}'`);
+
+    // Independently open the snapshot and verify integrity + schema + dispute readability.
+    const checkDb = new DatabaseSync(partPath, { readOnly: true });
+    let manifest: BackupManifest;
+    try {
+      const integrityRow = checkDb.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      if (integrityRow.integrity_check !== 'ok') {
+        throw new Error(`backup integrity_check failed: ${integrityRow.integrity_check}`);
+      }
+      const schemaRow = checkDb
+        .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+        .get() as { value: string } | undefined;
+      if (Number(schemaRow?.value) !== SCHEMA_VERSION) {
+        throw new Error(`unexpected backup schema_version: ${schemaRow?.value}`);
+      }
+
+      const wsCount = Number(
+        (checkDb.prepare('SELECT COUNT(*) AS c FROM workspaces').get() as { c: number }).c,
+      );
+      const revCount = Number(
+        (checkDb.prepare('SELECT COUNT(*) AS c FROM reviews').get() as { c: number }).c,
+      );
+      const decCount = Number(
+        (checkDb.prepare('SELECT COUNT(*) AS c FROM decisions').get() as { c: number }).c,
+      );
+      const disputeRows = checkDb.prepare('SELECT result_json FROM reviews').all() as {
+        result_json: string;
+      }[];
+      let historicalDisputeCount = 0;
+      for (const r of disputeRows) {
+        const parsed = parseJson<{ historicalConflict: boolean; missing: string[] }>(r.result_json);
+        if (parsed.historicalConflict || parsed.missing.length > 0) historicalDisputeCount++;
+      }
+
+      const sqliteInfo = this.getSqliteInfo();
+      const verifiedAt = nowIso();
+      checkDb.close();
+
+      renameSync(partPath, backupPath);
+      const dbSha256 = sha256(readFileSync(backupPath));
+
+      manifest = {
+        schemaVersion: SCHEMA_VERSION,
+        evaluatorVersion: EVALUATOR_VERSION,
+        appVersion,
+        electronVersion,
+        nodeVersion: process.versions.node,
+        sqliteVersion: sqliteInfo.sqliteVersion,
+        journalMode: sqliteInfo.journalMode,
+        createdAt: verifiedAt,
+        verifiedAt,
+        backupFile: `${baseName}.sqlite`,
+        dbSha256,
+        workspaceCount: wsCount,
+        reviewCount: revCount,
+        decisionCount: decCount,
+        historicalDisputeCount,
+        integrityCheck: integrityRow.integrity_check,
+      };
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    } catch (err) {
+      try {
+        checkDb.close();
+      } catch {
+        // ignore
+      }
+      rmSync(partPath, { force: true });
+      throw err;
+    }
+
+    this.withImmediateTx(() => {
+      const upsert = this.db.prepare(
+        'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      );
+      upsert.run('last_verified_backup_at', manifest.verifiedAt);
+      upsert.run('last_verified_backup_path', backupPath);
+      upsert.run('last_verified_backup_manifest', manifestPath);
+      upsert.run('last_verified_backup_sha256', manifest.dbSha256);
+    });
+
+    return { backupPath, manifestPath, manifest };
+  }
+
+  static verifyBackupArtifact(
+    backupPath: string,
+    manifestPath: string,
+  ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
+    try {
+      if (!existsSync(backupPath) || !existsSync(manifestPath)) {
+        return { ok: false, reason: 'backup_or_manifest_missing' };
+      }
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as BackupManifest;
+      if (manifest.schemaVersion !== SCHEMA_VERSION) {
+        return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
+      }
+      const actualSha = sha256(readFileSync(backupPath));
+      if (actualSha !== manifest.dbSha256) {
+        return { ok: false, reason: 'backup_sha256_mismatch' };
+      }
+      const db = new DatabaseSync(backupPath, { readOnly: true });
+      try {
+        const integrity = db.prepare('PRAGMA integrity_check').get() as {
+          integrity_check: string;
+        };
+        if (integrity.integrity_check !== 'ok') {
+          return { ok: false, reason: `integrity_failed:${integrity.integrity_check}` };
+        }
+        const revCount = Number(
+          (db.prepare('SELECT COUNT(*) AS c FROM reviews').get() as { c: number }).c,
+        );
+        if (revCount !== manifest.reviewCount) {
+          return { ok: false, reason: 'review_count_mismatch' };
+        }
+      } finally {
+        db.close();
+      }
+      return { ok: true, manifest };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  restoreFromVerifiedBackup(
+    backupPath: string,
+    manifestPath: string,
+  ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
+    const verified = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
+    if (!verified.ok) return verified;
+
+    const preRestoreCopy = `${this.dbPath}.pre-restore.${Date.now()}`;
+    this.db.close();
+    try {
+      if (existsSync(this.dbPath)) {
+        copyFileSync(this.dbPath, preRestoreCopy);
+      }
+      // Remove any stale SQLite sidecar files before swapping in the verified snapshot.
+      for (const suffix of ['-journal', '-wal', '-shm']) {
+        const sidecar = this.dbPath + suffix;
+        if (existsSync(sidecar)) rmSync(sidecar, { force: true });
+      }
+      copyFileSync(backupPath, this.dbPath);
+      this.db = this.openDatabase(this.dbPath);
+      this.initSchema();
+      this.rebuildCurrentHead();
+      rmSync(preRestoreCopy, { force: true });
+      return { ok: true, manifest: verified.manifest };
+    } catch (err) {
+      // Attempt rollback to pre-restore copy if restore failed mid-swap.
+      if (existsSync(preRestoreCopy)) {
+        copyFileSync(preRestoreCopy, this.dbPath);
+        rmSync(preRestoreCopy, { force: true });
+      }
+      this.db = this.openDatabase(this.dbPath);
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  commitDecision(
+    draftInput: {
+      workspaceId: string;
+      reviewId: number;
+      fingerprint: string;
+      authGeneration: number;
+      worktreeHead: string | null;
+      worktreeBranch: string | null;
+      worktreeStatusDigest: string | null;
+      decisionVersion: number;
+      kind: DecisionKind;
+      owner: string;
+      scopeNote: string;
+      rationale: string;
+      expiresAt: string | null;
+    },
+    precheckReconcile: () => ReconcileResult,
+  ): CommitDecisionResult {
+    if (!draftInput.owner.trim() || !draftInput.rationale.trim()) {
+      return {
+        ok: false,
+        code: 'invalid_draft',
+        message: '责任人与决定理由不能为空。',
+        preservedDraft: null,
+        latestReview: null,
+        diff: null,
+      };
+    }
+
+    const wsInitial = this.getWorkspace(draftInput.workspaceId);
+    if (!wsInitial) {
+      return {
+        ok: false,
+        code: 'workspace_not_found',
+        message: '未找到对应工作区。',
+        preservedDraft: null,
+        latestReview: null,
+        diff: null,
+      };
+    }
+    if (wsInitial.revoked) {
+      return {
+        ok: false,
+        code: 'workspace_revoked',
+        message: '工作区已撤权，拒绝提交决定。',
+        preservedDraft: null,
+        latestReview: null,
+        diff: null,
+      };
+    }
+
+    // Preserve user draft BEFORE any gate check so nothing typed is ever lost.
+    const savedDraft = this.saveDecisionDraft(draftInput);
+
+    // Gate 1: Require at least one verified consistent backup before formal decision writes.
+    const backup = this.getBackupStatus();
+    if (!backup.verified) {
+      return {
+        ok: false,
+        code: 'backup_required',
+        message: '按 P1 要求，必须先完成一次一致性备份并校验恢复，才允许正式写入人工决定。草稿已保留。',
+        preservedDraft: savedDraft,
+        latestReview: this.listReviews(draftInput.workspaceId).at(-1) ?? null,
+        diff: null,
+      };
+    }
+
+    // Gate 2: Re-check authorized sources synchronously BEFORE committing.
+    const recheck = precheckReconcile();
+
+    return this.withImmediateTx<CommitDecisionResult>(() => {
+      const ws = this.getWorkspace(draftInput.workspaceId);
+      if (!ws) {
+        return {
+          ok: false,
+          code: 'workspace_not_found',
+          message: '工作区不存在。',
+          preservedDraft: null,
+          latestReview: null,
+          diff: null,
+        };
+      }
+      if (ws.revoked) {
+        return {
+          ok: false,
+          code: 'workspace_revoked',
+          message: '提交前工作区已被撤权，禁止使用旧草稿签署。',
+          preservedDraft: null,
+          latestReview: null,
+          diff: null,
+        };
+      }
+      if (ws.paused) {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'workspace_paused',
+          '工作区当前已暂停核对，恢复并完成一次可读核对后再提交。',
+          draftInput.reviewId,
+        );
+      }
+      if (ws.authGeneration !== draftInput.authGeneration) {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'stale_generation',
+          `授权代次已变化（草稿 #${draftInput.authGeneration} → 当前 #${ws.authGeneration}），禁止用旧代次签署。`,
+          draftInput.reviewId,
+        );
+      }
+      if (recheck.state !== 'readable' || ws.lastCheckState !== 'readable') {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'source_unreadable',
+          `提交前复查失败（${recheck.reason ?? ws.lastCheckReason ?? '来源不可读'}），禁止沿用旧草稿签署，草稿已保留。`,
+          draftInput.reviewId,
+        );
+      }
+
+      const reviews = this.listReviews(draftInput.workspaceId);
+      const latestReview = reviews.at(-1) ?? null;
+      const wt = ws.lastWorktree;
+      const wtChanged =
+        (wt?.head ?? null) !== draftInput.worktreeHead ||
+        (wt?.branch ?? null) !== draftInput.worktreeBranch ||
+        (wt?.statusDigest ?? null) !== draftInput.worktreeStatusDigest;
+
+      if (
+        !latestReview ||
+        latestReview.id !== draftInput.reviewId ||
+        latestReview.fingerprint !== draftInput.fingerprint
+      ) {
+        const draftRev = this.getReviewById(draftInput.workspaceId, draftInput.reviewId);
+        const onlyWorktreeChanged = Boolean(
+          wtChanged &&
+            draftRev &&
+            latestReview &&
+            draftRev.sourceDigests.targetSha256 === latestReview.sourceDigests.targetSha256 &&
+            draftRev.sourceDigests.manifestSha256 === latestReview.sourceDigests.manifestSha256 &&
+            draftRev.sourceDigests.matcherSha256 === latestReview.sourceDigests.matcherSha256 &&
+            draftRev.sourceDigests.extraManifestDigest === latestReview.sourceDigests.extraManifestDigest,
+        );
+        if (onlyWorktreeChanged) {
+          return this.rejectWithPreservedDraft(
+            draftInput.workspaceId,
+            'worktree_changed',
+            `提交前工作树状态发生变化（草稿 ${draftInput.worktreeBranch ?? '-'}@${draftInput.worktreeHead?.slice(0, 7) ?? '-'} → 当前 ${wt?.branch ?? '-'}@${wt?.head?.slice(0, 7) ?? '-'}），已拦截签署并保留草稿。`,
+            draftInput.reviewId,
+          );
+        }
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'new_review_detected',
+          `提交前检测到新证据或材料变化（草稿基准复核 #${draftInput.reviewId} → 最新复核 #${latestReview?.id ?? '无'}），已拦截签署并保留草稿。`,
+          draftInput.reviewId,
+        );
+      }
+
+      if (wtChanged) {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'worktree_changed',
+          `提交前工作树状态发生变化（草稿 ${draftInput.worktreeBranch ?? '-'}@${draftInput.worktreeHead?.slice(0, 7) ?? '-'} → 当前 ${wt?.branch ?? '-'}@${wt?.head?.slice(0, 7) ?? '-'}），已拦截签署并保留草稿。`,
+          draftInput.reviewId,
+        );
+      }
+
+      const latestDecision = this.getLatestDecision(draftInput.workspaceId);
+      const currentDecisionVersion = latestDecision?.decisionVersion ?? 0;
+      if (currentDecisionVersion !== draftInput.decisionVersion) {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'decision_version_conflict',
+          `决定版本已更新（草稿基准 v${draftInput.decisionVersion} → 当前 v${currentDecisionVersion}），请刷新后重审。`,
+          draftInput.reviewId,
+        );
+      }
+
+      const nextDecisionVersion = currentDecisionVersion + 1;
+      const now = nowIso();
+      const opposedRefs = [
+        ...latestReview.result.fails.map((id) => `fail:${id}`),
+        ...latestReview.result.missing.map((id) => `missing:${id}`),
+        ...latestReview.result.collisions.map((id) => `collision:${id}`),
+        ...latestReview.result.historicalFailures.map((id) => `historical_fail:${id}`),
+      ];
+
+      const ins = this.db
+        .prepare(
+          `INSERT INTO decisions(
+            workspace_id, review_id, fingerprint, auth_generation,
+            worktree_head, worktree_branch, decision_version,
+            kind, owner, scope_note, rationale, expires_at, opposed_refs_json, created_at, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed')`,
+        )
+        .run(
+          draftInput.workspaceId,
+          latestReview.id,
+          latestReview.fingerprint,
+          ws.authGeneration,
+          wt?.head ?? null,
+          wt?.branch ?? null,
+          nextDecisionVersion,
+          draftInput.kind,
+          draftInput.owner.trim(),
+          draftInput.scopeNote.trim(),
+          draftInput.rationale.trim(),
+          draftInput.expiresAt ? draftInput.expiresAt.trim() : null,
+          JSON.stringify(opposedRefs),
+          now,
+        );
+      const newDecisionId = Number(ins.lastInsertRowid);
+
+      if (latestDecision) {
+        this.db
+          .prepare("UPDATE decisions SET status = 'superseded', superseded_by = ? WHERE id = ?")
+          .run(newDecisionId, latestDecision.id);
+      }
+
+      this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(draftInput.workspaceId);
+
+      const latestCheck = this.listChecks(draftInput.workspaceId, 1)[0] ?? null;
+      this.upsertCurrentHead(
+        draftInput.workspaceId,
+        latestReview.id,
+        latestCheck?.id ?? null,
+        newDecisionId,
+        now,
+      );
+
+      const committed = this.db
+        .prepare('SELECT * FROM decisions WHERE id = ?')
+        .get(newDecisionId) as Record<string, unknown>;
+      return { ok: true, decision: this.mapDecision(committed) };
+    });
+  }
+
+  private rejectWithPreservedDraft(
+    workspaceId: string,
+    code: Extract<CommitDecisionResult, { ok: false }>['code'],
+    message: string,
+    draftReviewId: number,
+  ): Extract<CommitDecisionResult, { ok: false }> {
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE decision_drafts SET stale_reason = ?, updated_at = ? WHERE workspace_id = ?')
+      .run(code, now, workspaceId);
+    const preservedDraft = this.getDecisionDraft(workspaceId);
+    const reviews = this.listReviews(workspaceId);
+    const latestReview = reviews.at(-1) ?? null;
+    const draftReview = this.getReviewById(workspaceId, draftReviewId);
+    const diff = latestReview ? diffSnapshots(draftReview, latestReview) : null;
+    return {
+      ok: false,
+      code,
+      message,
+      preservedDraft,
+      latestReview,
+      diff,
+    };
+  }
+
+  buildWorkspaceSummaries(): WorkspaceSummary[] {
+    const workspaces = this.listWorkspaces();
+    return workspaces.map((ws) => {
+      const reviews = this.listReviews(ws.workspaceId);
+      const latestReview = reviews.at(-1) ?? null;
+      const latestCheck = this.listChecks(ws.workspaceId, 1)[0] ?? null;
+      const checkCount = Number(
+        (
+          this.db
+            .prepare('SELECT COUNT(*) AS c FROM collection_checks WHERE workspace_id = ?')
+            .get(ws.workspaceId) as { c: number }
+        ).c,
+      );
+      const decisions = this.listDecisions(ws.workspaceId);
+      const latestDecision = decisions[0] ?? null;
+      const draft = this.getDecisionDraft(ws.workspaceId);
+      const pending = describePendingReview(ws, latestReview, latestDecision);
+      return {
+        workspace: ws,
+        latestReview,
+        latestCheck,
+        reviewCount: reviews.length,
+        checkCount,
+        decisionCount: decisions.length,
+        needsReview: pending.needsReview,
+        pendingReason: pending.pendingReason,
+        draft,
+        latestDecision,
+        decisionNeedsReevaluation: pending.decisionNeedsReevaluation,
+      };
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}

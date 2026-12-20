@@ -1,0 +1,149 @@
+import type {
+  BackupListItem,
+  BackupManifest,
+  BackupStatus,
+  CollectionCheck,
+  CommitDecisionResult,
+  DecisionDraft,
+  DecisionKind,
+  DecisionRecord,
+  EvidenceFileView,
+  ReconcileResult,
+  ReviewSnapshot,
+  SnapshotDiff,
+  WorkspaceRecord,
+  WorkspaceSummary,
+} from '../core/types.js';
+
+export type WorkerInitParams = {
+  dbPath: string;
+  backupDir: string;
+  appVersion: string;
+  electronVersion: string | null;
+  debounceMs?: number;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
+};
+
+export type WorkerReadyPayload = {
+  pid: number;
+  nodeVersion: string;
+  sqliteVersion: string;
+  journalMode: string;
+  backup: BackupStatus;
+  workspaces: WorkspaceSummary[];
+};
+
+export type WorkerMethodMap = {
+  init: { params: WorkerInitParams; result: WorkerReadyPayload };
+  getState: { params: undefined; result: { backup: BackupStatus; workspaces: WorkspaceSummary[] } };
+  authorizeWorkspace: {
+    params: { rootPath: string; label?: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
+    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+  };
+  reconcileNow: { params: { workspaceId: string }; result: ReconcileResult };
+  reconfigureWorkspace: {
+    params: { workspaceId: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
+    result: { ok: true };
+  };
+  setPaused: { params: { workspaceId: string; paused: boolean }; result: WorkspaceRecord };
+  revokeWorkspace: {
+    params: { workspaceId: string; retainSanitized: boolean };
+    result: WorkspaceRecord;
+  };
+  listReviews: { params: { workspaceId: string }; result: ReviewSnapshot[] };
+  getReview: { params: { workspaceId: string; reviewId: number }; result: ReviewSnapshot | null };
+  diffReviews: {
+    params: { workspaceId: string; beforeId: number | null; afterId: number };
+    result: SnapshotDiff | null;
+  };
+  listChecks: { params: { workspaceId: string; limit?: number }; result: CollectionCheck[] };
+  listDecisions: { params: { workspaceId: string }; result: DecisionRecord[] };
+  getEvidenceFile: {
+    params: { workspaceId: string; relativePath: string };
+    result: EvidenceFileView;
+  };
+  saveDecisionDraft: {
+    params: {
+      workspaceId: string;
+      reviewId: number;
+      fingerprint: string;
+      authGeneration: number;
+      worktreeHead: string | null;
+      worktreeBranch: string | null;
+      worktreeStatusDigest: string | null;
+      decisionVersion: number;
+      kind: DecisionKind;
+      owner: string;
+      scopeNote: string;
+      rationale: string;
+      expiresAt: string | null;
+    };
+    result: DecisionDraft;
+  };
+  commitDecision: {
+    params: {
+      workspaceId: string;
+      reviewId: number;
+      fingerprint: string;
+      authGeneration: number;
+      worktreeHead: string | null;
+      worktreeBranch: string | null;
+      worktreeStatusDigest: string | null;
+      decisionVersion: number;
+      kind: DecisionKind;
+      owner: string;
+      scopeNote: string;
+      rationale: string;
+      expiresAt: string | null;
+    };
+    result: CommitDecisionResult;
+  };
+  exportHandoffRequest: {
+    params: { workspaceId: string; reviewId: number };
+    result: { markdown: string };
+  };
+  createBackup: {
+    params: { backupDir?: string };
+    result: { backupPath: string; manifestPath: string; manifest: BackupManifest; status: BackupStatus };
+  };
+  listBackups: {
+    params: { backupDir?: string };
+    result: BackupListItem[];
+  };
+  verifyBackup: {
+    params: { backupPath: string; manifestPath: string };
+    result: { ok: true; manifest: BackupManifest } | { ok: false; reason: string };
+  };
+  restoreBackup: {
+    params: { backupPath: string; manifestPath: string };
+    result:
+      | { ok: true; manifest: BackupManifest; ready: WorkerReadyPayload }
+      | { ok: false; reason: string };
+  };
+  rebuildHead: { params: undefined; result: { ok: true } };
+  shutdown: { params: undefined; result: { ok: true } };
+};
+
+export type WorkerMethod = keyof WorkerMethodMap;
+
+export type WorkerRequest<M extends WorkerMethod = WorkerMethod> = {
+  id: string;
+  method: M;
+  params: WorkerMethodMap[M]['params'];
+};
+
+export type WorkerResponse =
+  | { id: string; ok: true; result: unknown }
+  | { id: string; ok: false; error: string };
+
+export type WorkerEvent =
+  | {
+      event: 'state_changed';
+      payload: {
+        reason: string;
+        workspaceId?: string;
+        backup: BackupStatus;
+        workspaces: WorkspaceSummary[];
+      };
+    };
