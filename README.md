@@ -11,9 +11,9 @@ I’m designing a local-first engineering workbench. Months later, with a differ
 > **Ultimately, I want to make tools that help other people become creators too.**<br>
 > [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
 
-**先做独立工程复核客户端。** 第一件事是找回一条消失的反证。P0 可在合成目录里复跑，P1 离线 Windows 桌面包已完成打包与对抗复验（候选 #3 待负责人裁决）。个人练习与知识迁移属于长期探索。
+**先做独立工程复核客户端。** 第一件事是找回一条消失的反证。P0 合成原型与 P1 离线 Windows 桌面客户端均已验收归档（候选 #3 rev 2，限定 Windows 本地单用户与合成工程环境）。P2 将先开展独立产品规划与真实工程需求分析；个人练习与知识迁移属于长期探索。
 
-**First, an independent desktop client for engineering review.** The P0 prototype tracks a missing counterexample in a synthetic workspace. The P1 offline Windows desktop client is packaged and under final acceptance (Candidate #3 awaiting owner decision). Personal practice and learning across domains are longer-term goals.
+**First, an independent desktop client for engineering review.** Both the P0 synthetic prototype and the P1 offline Windows desktop client (Candidate #3 rev 2, scoped to a local single-user Windows synthetic environment) are accepted and archived. P2 will begin with independent product planning and real-project requirements analysis; personal practice and learning across domains remain longer-term goals.
 
 **[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
 
@@ -61,15 +61,15 @@ npm --prefix client run package
 npm --prefix client run test:packaged
 ```
 
-**当前实现范围（P0 已留档，P1 候选 #3 待最终裁决）**　P0 提供固定输入的无界面原型与离线回放；[P1 独立桌面客户端](client/package.json)已实现固定 Electron `45.8.2` + `@electron/fuses`、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者、内建 `node:sqlite` `3.54.1`、持久化撤权台账与备份恢复断权保护，正式发布构建（`client/out/release/TraceDesk-win32-x64/`）已剥离 `test-control.js`。真实项目适配器（P2）、C++ 语义分析（P3）、个人认知练习与跨项目对照试验仍处于设计阶段。
+**当前实现范围（P0、P1 已验收归档）**　P0 提供固定输入的无界面原型与离线回放；[P1 独立桌面客户端](client/package.json)（候选 #3 rev 2，代码提交 `8eb7e6b`）已由负责人按 Windows 本地单用户、合成工程环境范围接受归档，实现固定 Electron `45.8.2` + `@electron/fuses`、Windows 托盘宿主、沙箱窗口、`utilityProcess` 单写入者、内建 `node:sqlite` `3.54.1`、持久化撤权台账与备份恢复断权保护，本地正式构建（`client/out/release/TraceDesk-win32-x64/`）已剥离 `test-control.js`（暂不发布二进制 Release；已知限制见[当前交接](docs/CURRENT_HANDOFF.md)）。真实项目适配器（P2，下一步先做独立产品规划与真实工程需求分析）、C++ 语义分析（P3）、个人认知练习与跨项目对照试验尚未启动功能开发。
 
-**Status (P0 archived, P1 Candidate #3 awaiting owner decision)**　P0 offers the headless prototype and offline replay. The [P1 Windows desktop client](client/package.json) implements pinned Electron `45.8.2` with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` `3.54.1`, a durable revocation ledger, disarmed backup restore (`reauth_required`), and a production release build (`client/out/release/TraceDesk-win32-x64/`) with `test-control.js` stripped. Real project adapters (P2), C++ analysis (P3), personal practice, and cross-project comparison remain planned.
+**Status (P0 & P1 accepted and archived)**　P0 offers the headless prototype and offline replay. The [P1 Windows desktop client](client/package.json) (Candidate #3 rev 2, code commit `8eb7e6b`) has been accepted and archived by the owner for a local single-user Windows synthetic environment, delivering pinned Electron `45.8.2` with security fuses, tray host, sandboxed window, `utilityProcess` single-writer, built-in `node:sqlite` `3.54.1`, a durable revocation ledger, disarmed backup restore (`reauth_required`), and a local production build (`client/out/release/TraceDesk-win32-x64/`) with `test-control.js` stripped (no binary release published yet; known limits are documented in [Status](docs/CURRENT_HANDOFF.md)). Real project adapters (P2, next starting with independent product planning and real-project requirements analysis), C++ analysis (P3), personal practice, and cross-project comparison have not started implementation.
 
 ## 目标架构 · How a decision is reviewed
 
-拟由 Windows 托盘管理工作区授权，独立工作进程核对材料，SQLite 保存复核历史。人可把最小补验请求带回原来的 Codex 窗口。关闭所有 Agent 后，客户端仍应能发现新反证。
+由 Windows 托盘管理工作区授权，独立工作进程核对材料，SQLite 保存复核历史（已在 P1 合成环境中落地）。人可把最小补验请求带回原来的 Codex 窗口。关闭所有 Agent 后，客户端仍能发现新反证。
 
-In the proposed Windows tray app, users choose which sources to share. A worker reconciles changes and SQLite retains review history. Engineers can take a focused request back to Codex. The client should still notice new counterevidence when every agent is offline.
+In the Windows tray app (delivered for synthetic workspaces in P1), users choose which sources to share. A worker reconciles changes and SQLite retains review history. Engineers can take a focused request back to Codex. The client still notices new counterevidence when every agent is offline.
 
 ```mermaid
 flowchart LR
