@@ -838,8 +838,18 @@ export function registerIpcHandlers(options: {
     if (pick.canceled || !pick.filePaths[0]) {
       return { canceled: true as const };
     }
-    const pickedReal = realpathSync(pick.filePaths[0]);
-    const baseReal = realpathSync(baseDir);
+    const proc = process as NodeJS.Process & { noAsar?: boolean };
+    const prevNoAsar = proc.noAsar;
+    proc.noAsar = true;
+    let pickedReal: string;
+    let baseReal: string;
+    try {
+      pickedReal = realpathSync(pick.filePaths[0]);
+      baseReal = realpathSync(baseDir);
+    } finally {
+      if (prevNoAsar === undefined) delete proc.noAsar;
+      else proc.noAsar = prevNoAsar;
+    }
     if (!isPathStrictlyInside(baseReal, pickedReal)) {
       throw new Error('picked_file_outside_authorized_worktree');
     }

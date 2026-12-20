@@ -63,6 +63,26 @@ export function hashAuthorizedDeliveryFile(
   relPath: string,
   maxBytes = MAX_DELIVERY_BINARY_BYTES,
 ): SafeBinaryHashResult {
+  // Inside packaged Electron utilityProcess, Electron's fs patch intercepts `*.asar` paths as virtual
+  // directories unless `process.noAsar = true`. Since this routine is purely synchronous and never
+  // loads JS modules, temporarily disabling ASAR interception lets us hash real `app.asar` packages!
+  const proc = process as NodeJS.Process & { noAsar?: boolean };
+  const prevNoAsar = proc.noAsar;
+  proc.noAsar = true;
+  try {
+    return hashAuthorizedDeliveryFileRaw(rootPath, expectedRealRootPath, relPath, maxBytes);
+  } finally {
+    if (prevNoAsar === undefined) delete proc.noAsar;
+    else proc.noAsar = prevNoAsar;
+  }
+}
+
+function hashAuthorizedDeliveryFileRaw(
+  rootPath: string,
+  expectedRealRootPath: string,
+  relPath: string,
+  maxBytes = MAX_DELIVERY_BINARY_BYTES,
+): SafeBinaryHashResult {
   try {
     verifyRootIntegrity(rootPath, expectedRealRootPath);
   } catch (err) {

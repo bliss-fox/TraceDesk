@@ -206,6 +206,10 @@ test('P2BPKG-01 · 离线打包端到端：主树找实施树测试包、正式/
   assert.equal(snap.overview.primarySummary.recommendedVerifyPackage.worktreeKey, implKey);
   assert.equal(snap.overview.deliveryByPackageType.testBuild.length, 2);
   assert.equal(snap.overview.deliveryByPackageType.release.length, 2);
+  for (const d of [...snap.overview.deliveryByPackageType.testBuild, ...snap.overview.deliveryByPackageType.release]) {
+    assert.equal(d.reviewStatus, 'verified', `Expected ${d.artifact.relativePath} to be verified inside packaged Electron`);
+    assert.deepEqual(d.matchedWorktreeKeys, [implKey]);
+  }
   assert.equal(snap.overview.handoffLocator.previewText.includes(fx.tmp.base), false);
 
   // 4. Reverse lookup test app.asar on implRoot
