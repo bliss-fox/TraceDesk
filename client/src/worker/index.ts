@@ -121,6 +121,18 @@ function dispatch<M extends WorkerMethod>(
       } as WorkerMethodMap[M]['result'];
     }
 
+    case 'reauthorizeWorkspace': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['reauthorizeWorkspace']['params'];
+      const workspace = s.reauthorizeWorkspace(p.workspaceId, p.rootPath);
+      const initialCheck = r.startWorkspace(workspace.workspaceId);
+      emitStateChanged('reauthorize_workspace', workspace.workspaceId);
+      return {
+        workspace: s.getWorkspace(workspace.workspaceId)!,
+        initialCheck,
+      } as WorkerMethodMap[M]['result'];
+    }
+
     case 'reconcileNow': {
       const { reconciler: r } = requireInit();
       const p = params as WorkerMethodMap['reconcileNow']['params'];
@@ -244,6 +256,18 @@ function dispatch<M extends WorkerMethod>(
           contentPreview: null,
           truncated: false,
           reason: 'workspace_revoked',
+        } as WorkerMethodMap[M]['result'];
+      }
+      if (ws.reauthRequired) {
+        return {
+          workspaceId: p.workspaceId,
+          relativePath: p.relativePath,
+          readable: false,
+          sha256: null,
+          sizeBytes: null,
+          contentPreview: null,
+          truncated: false,
+          reason: 'reauth_required',
         } as WorkerMethodMap[M]['result'];
       }
       return readAuthorizedEvidencePreview(

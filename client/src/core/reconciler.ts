@@ -47,7 +47,7 @@ export class WorkspaceReconciler {
   startAllActive(): ReconcileResult[] {
     const results: ReconcileResult[] = [];
     for (const ws of this.store.listWorkspaces()) {
-      if (!ws.revoked && !ws.paused) {
+      if (!ws.revoked && !ws.paused && !ws.reauthRequired) {
         results.push(this.startWorkspace(ws.workspaceId));
       }
     }
@@ -62,13 +62,19 @@ export class WorkspaceReconciler {
     this.stopWorkspace(workspaceId);
 
     const ws = this.store.getWorkspace(workspaceId);
-    if (!ws || ws.revoked || ws.paused) {
+    if (!ws || ws.revoked || ws.paused || ws.reauthRequired) {
       return {
         workspaceId,
         authGeneration: ws?.authGeneration ?? 0,
         via: 'start',
         state: 'unknown',
-        reason: ws?.revoked ? 'workspace_revoked' : ws?.paused ? 'workspace_paused' : 'workspace_not_found',
+        reason: ws?.revoked
+          ? 'workspace_revoked'
+          : ws?.reauthRequired
+            ? 'reauth_required'
+            : ws?.paused
+              ? 'workspace_paused'
+              : 'workspace_not_found',
         added: false,
         discardedStaleGeneration: true,
         check: null,
@@ -111,7 +117,7 @@ export class WorkspaceReconciler {
     overrides: { pollIntervalMs?: number; notificationsEnabled?: boolean },
   ): void {
     const ws = this.store.getWorkspace(workspaceId);
-    if (!ws || ws.revoked || ws.paused) return;
+    if (!ws || ws.revoked || ws.paused || ws.reauthRequired) return;
     this.stopWorkspace(workspaceId);
     const slot: ActiveWatcherSlot = {
       workspaceId: ws.workspaceId,
@@ -249,13 +255,19 @@ export class WorkspaceReconciler {
     }
 
     const gen = expectedGeneration ?? ws.authGeneration;
-    if (ws.revoked || ws.paused || ws.authGeneration !== gen) {
+    if (ws.revoked || ws.paused || ws.reauthRequired || ws.authGeneration !== gen) {
       return {
         workspaceId,
         authGeneration: gen,
         via,
         state: 'unknown',
-        reason: ws.revoked ? 'workspace_revoked' : ws.paused ? 'workspace_paused' : 'stale_generation',
+        reason: ws.revoked
+          ? 'workspace_revoked'
+          : ws.reauthRequired
+            ? 'reauth_required'
+            : ws.paused
+              ? 'workspace_paused'
+              : 'stale_generation',
         added: false,
         discardedStaleGeneration: true,
         check: null,

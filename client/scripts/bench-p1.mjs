@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createSyntheticFixture, sampleRun } from '../dist/core/fixture.js';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const packagedExe = join(clientDir, 'out', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const packagedExe = join(clientDir, 'out', 'test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
 
 function getNumArg(name, fallback) {
   const idx = process.argv.indexOf(name);

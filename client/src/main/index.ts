@@ -13,9 +13,23 @@ import {
 import type { SyntheticFixture } from '../core/fixture.js';
 import type { AppStatePayload } from '../core/types.js';
 import { registerIpcHandlers } from './ipc.js';
-import { attachTestControl, type TestControlBridge } from './test-control.js';
+import type { TestControlBridge, TestControlContext } from './test-control.js';
 import { buildTrayIconPng, type TrayVisualTone } from './tray-icon.js';
 import { WorkerHost } from './worker-host.js';
+
+function loadOptionalTestControl():
+  | ((pipePath: string, ctx: TestControlContext) => Promise<TestControlBridge>)
+  | null {
+  try {
+    // Stripped completely from production release app.asar by scripts/package.mjs.
+    const mod = require('./test-control.js') as {
+      attachTestControl?: (pipePath: string, ctx: TestControlContext) => Promise<TestControlBridge>;
+    };
+    return typeof mod.attachTestControl === 'function' ? mod.attachTestControl : null;
+  } catch {
+    return null;
+  }
+}
 
 function getArgValue(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -128,21 +142,28 @@ function updateTrayPresentation(state: AppStatePayload): void {
     },
     {
       label: '立即核对全部活动工作区',
-      enabled: state.runtime.workerState === 'ready' && active.some((w) => !w.workspace.paused),
+      enabled:
+        state.runtime.workerState === 'ready' &&
+        active.some((w) => !w.workspace.paused && !w.workspace.reauthRequired),
       click: () => {
         for (const w of active) {
-          if (!w.workspace.paused) {
+          if (!w.workspace.paused && !w.workspace.reauthRequired) {
             void workerHost?.call('reconcileNow', { workspaceId: w.workspace.workspaceId }).catch(() => {});
           }
         }
       },
     },
     {
-      label: active.some((w) => !w.workspace.paused) ? '暂停全部活动工作区' : '恢复全部工作区',
-      enabled: state.runtime.workerState === 'ready' && active.length > 0,
+      label: active.some((w) => !w.workspace.paused && !w.workspace.reauthRequired)
+        ? '暂停全部活动工作区'
+        : '恢复已授权工作区',
+      enabled:
+        state.runtime.workerState === 'ready' &&
+        active.some((w) => !w.workspace.reauthRequired),
       click: () => {
-        const shouldPause = active.some((w) => !w.workspace.paused);
-        for (const w of active) {
+        const eligible = active.filter((w) => !w.workspace.reauthRequired);
+        const shouldPause = eligible.some((w) => !w.workspace.paused);
+        for (const w of eligible) {
           void workerHost?.call('setPaused', { workspaceId: w.workspace.workspaceId, paused: shouldPause }).catch(() => {});
         }
       },
@@ -355,18 +376,21 @@ app.whenReady().then(async () => {
   });
 
   if (testControlRequested && testPipePath) {
-    try {
-      testBridge = await attachTestControl(testPipePath, {
-        worker: workerHost,
-        openWindow: openMainWindow,
-        destroyWindow: destroyMainWindow,
-        getWindow: () => mainWindow,
-        getTrayTooltip: () => currentTrayTooltip,
-        getDuplicateBlockedCount: () => duplicateBlockedCount,
-        explicitQuit,
-      });
-    } catch (err) {
-      console.error('Failed to attach test pipe:', err instanceof Error ? err.message : String(err));
+    const attach = loadOptionalTestControl();
+    if (attach) {
+      try {
+        testBridge = await attach(testPipePath, {
+          worker: workerHost,
+          openWindow: openMainWindow,
+          destroyWindow: destroyMainWindow,
+          getWindow: () => mainWindow,
+          getTrayTooltip: () => currentTrayTooltip,
+          getDuplicateBlockedCount: () => duplicateBlockedCount,
+          explicitQuit,
+        });
+      } catch (err) {
+        console.error('Failed to attach test pipe:', err instanceof Error ? err.message : String(err));
+      }
     }
   }
 

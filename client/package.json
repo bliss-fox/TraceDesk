@@ -9,9 +9,10 @@
     "build": "node scripts/build.mjs",
     "start": "npm run build && electron .",
     "package": "npm run build && node scripts/package.mjs",
+    "package:test": "npm run build && node scripts/package.mjs --with-test-bridge",
     "test": "npm run build && node --test test/core.test.mjs test/storage.test.mjs",
-    "test:packaged": "npm run package && node --test test/packaged.test.mjs",
-    "bench:p1": "npm run package && node scripts/bench-p1.mjs"
+    "test:packaged": "npm run package && npm run package:test && node --test test/packaged.test.mjs",
+    "bench:p1": "npm run package:test && node scripts/bench-p1.mjs"
   },
   "devDependencies": {
     "@electron/fuses": "2.1.3",

@@ -198,21 +198,114 @@ test('S3 · 决定写入前强制备份验证、提交前重查拦截迟到反�
   assert.ok(committed.decision.opposedRefs.includes('missing:r5'));
   assert.equal(store.getDecisionDraft(ws.workspaceId), null);
 
-  // Create backup containing missing-evidence dispute + committed decision, then corrupt & restore!
+  // Create backup containing missing-evidence dispute + committed decision.
   const bk2 = store.createAndVerifyBackup(backupDir, '0.1.0-p1');
   assert.ok(bk2.manifest.historicalDisputeCount >= 1);
   assert.equal(bk2.manifest.decisionCount, 1);
 
-  // Revoke workspace destructively, then restore from verified backup -> historical dispute & decision return!
-  store.revokeWorkspace(ws.workspaceId, false);
-  assert.equal(store.listReviews(ws.workspaceId).length, 0);
-  assert.equal(store.listDecisions(ws.workspaceId).length, 0);
-
+  // Normal non-revoked recovery: simulate data loss by restoring bk2 over a modified DB.
+  // Historical missing-evidence dispute & decision MUST recover, while directory access stays DISARMED until explicit reauth!
+  const genBeforeRestore = store.getWorkspace(ws.workspaceId).authGeneration;
   const restored = store.restoreFromVerifiedBackup(bk2.backupPath, bk2.manifestPath);
   assert.equal(restored.ok, true);
+
+  const wsRestored = store.getWorkspace(ws.workspaceId);
+  assert.equal(wsRestored.revoked, false);
+  assert.equal(wsRestored.reauthRequired, true);
+  assert.equal(wsRestored.paused, true);
+  assert.ok(wsRestored.authGeneration > genBeforeRestore);
+
+  // Historical records are readable offline
   const restoredReviews = store.listReviews(ws.workspaceId);
   assert.ok(restoredReviews.length >= 3);
   assert.deepEqual(restoredReviews.at(-1).result.missing, ['r5']);
   assert.equal(restoredReviews.at(-1).result.historicalConflict, true);
   assert.equal(store.listDecisions(ws.workspaceId).length, 1);
+
+  // Zero watchers auto-attached, live reconcile blocked, unpause refused until explicit reauthorize!
+  reconciler.startAllActive();
+  assert.equal(reconciler.getActiveWatcherCount(ws.workspaceId), 0);
+  const blockedScan = reconciler.reconcileNow(ws.workspaceId, 'manual');
+  assert.equal(blockedScan.discardedStaleGeneration, true);
+  assert.equal(blockedScan.reason, 'reauth_required');
+  assert.throws(() => store.setPaused(ws.workspaceId, false), /reauth_required/);
+
+  // Explicit user re-authorization re-enables directory access cleanly
+  const reauthed = store.reauthorizeWorkspace(ws.workspaceId, fx.root);
+  assert.equal(reauthed.reauthRequired, false);
+  assert.equal(reauthed.paused, false);
+  const liveAfterReauth = reconciler.reconcileNow(ws.workspaceId, 'manual');
+  assert.equal(liveAfterReauth.state, 'readable');
+  assert.equal(liveAfterReauth.discardedStaleGeneration, false);
+});
+
+test('S4 · 异常对照：恢复旧备份永不复活已撤权工作区（完全清除、脱敏保留与冷恢复）', (t) => {
+  const { dbPath, store, fx, reconciler, backupDir } = makeEnv(t);
+
+  // Case A: retainSanitized = false -> backup B1 -> revoke -> restore B1
+  const wsA = store.authorizeWorkspace(fx.root, 'revoked-full');
+  reconciler.reconcileNow(wsA.workspaceId, 'start');
+  fx.publishRuns(r4, r5);
+  reconciler.reconcileNow(wsA.workspaceId, 'manual');
+  const bkFull = store.createAndVerifyBackup(backupDir, '0.1.0-p1');
+  assert.equal(store.getBackupStatus().verified, true);
+
+  const revokedA = store.revokeWorkspace(wsA.workspaceId, false);
+  assert.equal(revokedA.revoked, true);
+  // Pre-revocation backup must no longer satisfy backup_required!
+  assert.equal(store.getBackupStatus().verified, false);
+
+  const restoreA = store.restoreFromVerifiedBackup(bkFull.backupPath, bkFull.manifestPath);
+  assert.equal(restoreA.ok, true);
+  const wsAAfter = store.getWorkspace(wsA.workspaceId);
+  assert.equal(wsAAfter.revoked, true);
+  assert.equal(wsAAfter.rootPath, '[revoked]');
+  assert.ok(wsAAfter.authGeneration > revokedA.authGeneration);
+  assert.equal(store.listReviews(wsA.workspaceId).length, 0);
+  assert.equal(store.listRunVariants(wsA.workspaceId).length, 0);
+  assert.equal(store.listDecisions(wsA.workspaceId).length, 0);
+  reconciler.startAllActive();
+  assert.equal(reconciler.getActiveWatcherCount(wsA.workspaceId), 0);
+  assert.equal(reconciler.reconcileNow(wsA.workspaceId, 'manual').discardedStaleGeneration, true);
+  assert.throws(() => store.reauthorizeWorkspace(wsA.workspaceId, fx.root), /workspace_revoked/);
+
+  // Case B: retainSanitized = true -> backup B2 -> revoke(true) -> restore B2
+  const fxB = createSyntheticFixture('tracedesk-fx-s4b-');
+  t.after(() => fxB.dispose());
+  const wsB = store.authorizeWorkspace(fxB.root, 'revoked-sanitized');
+  reconciler.reconcileNow(wsB.workspaceId, 'start');
+  fxB.publishRuns(r4, r5);
+  reconciler.reconcileNow(wsB.workspaceId, 'manual');
+  const bkSan = store.createAndVerifyBackup(backupDir, '0.1.0-p1');
+
+  const revokedB = store.revokeWorkspace(wsB.workspaceId, true);
+  assert.equal(revokedB.revoked, true);
+  assert.equal(revokedB.retainSanitized, true);
+
+  const restoreB = store.restoreFromVerifiedBackup(bkSan.backupPath, bkSan.manifestPath);
+  assert.equal(restoreB.ok, true);
+  const wsBAfter = store.getWorkspace(wsB.workspaceId);
+  assert.equal(wsBAfter.revoked, true);
+  assert.equal(wsBAfter.retainSanitized, true);
+  assert.equal(wsBAfter.rootPath, '[revoked]');
+  assert.ok(wsBAfter.authGeneration > revokedB.authGeneration);
+  assert.equal(store.listRunVariants(wsB.workspaceId).length, 0);
+  const retainedRevs = store.listReviews(wsB.workspaceId);
+  assert.ok(retainedRevs.length >= 1);
+  assert.equal(retainedRevs.every((r) => r.sanitizedOnly && r.frame.runs.length === 0), true);
+  assert.throws(() => store.reauthorizeWorkspace(wsB.workspaceId, fxB.root), /workspace_revoked/);
+
+  // Case C: Cold restore after corrupting DB on disk still respects durable revocations.json!
+  store.close();
+  writeFileSync(dbPath, 'CORRUPTED_DB_BYTES');
+  const cold = TraceDeskStore.restoreColdFromVerifiedBackup(dbPath, bkSan.backupPath, bkSan.manifestPath);
+  assert.equal(cold.ok, true);
+  const reopened = new TraceDeskStore(dbPath);
+  try {
+    assert.equal(reopened.getWorkspace(wsB.workspaceId).revoked, true);
+    assert.equal(reopened.getWorkspace(wsB.workspaceId).rootPath, '[revoked]');
+    assert.equal(reopened.listRunVariants(wsB.workspaceId).length, 0);
+  } finally {
+    reopened.close();
+  }
 });

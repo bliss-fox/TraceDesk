@@ -9,6 +9,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -24,7 +25,9 @@ import { createSyntheticFixture, sampleRun } from '../dist/core/fixture.js';
 import { sha256 } from '../dist/core/scope.js';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const packagedExe = join(clientDir, 'out', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const packagedExe = join(clientDir, 'out', 'test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const productionExe = join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const productionAsar = join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
 
 const r4 = sampleRun('r4', 17);
 const r5 = sampleRun('r5', 16);
@@ -590,20 +593,49 @@ test('P1-04 · 打包产物中验证 Git 换分支、备份门禁、决定前遇
   assert.equal(exported.markdown.includes(fx.root), false);
   assert.match(exported.markdown, /release-check/);
 
-  // Create verified backup with conflict + decision, revoke workspace, restore from backup!
+  // Create verified backup with conflict + decision, simulate DB corruption, cold restore!
+  // Restored non-revoked workspace MUST preserve historical conflict & decision WITHOUT auto-granting directory access.
   const bkFull = await app.call('createBackup');
-  await app.call('revokeWorkspace', { workspaceId: wsId, retainSanitized: false });
-  assert.equal((await app.call('listDecisions', { workspaceId: wsId })).length, 0);
+  await app.quitAndWait();
+  writeFileSync(join(dataDir, 'tracedesk.sqlite'), 'CORRUPTED_PRIMARY_DB_FOR_P1_04');
 
-  const restored = await app.call('restoreBackup', {
+  const app2 = new PackagedAppHarness(dataDir);
+  t.after(() => app2.forceCleanup());
+  const degraded = await app2.launch();
+  assert.equal(degraded.runtime.workerState, 'degraded');
+
+  const restored = await app2.call('restoreBackup', {
     backupPath: bkFull.backupPath,
     manifestPath: bkFull.manifestPath,
   });
   assert.equal(restored.ok, true);
-  assert.equal((await app.call('listDecisions', { workspaceId: wsId })).length, 1);
-  assert.equal((await app.call('listReviews', { workspaceId: wsId })).at(-1).result.timing, 'conflict');
+  assert.equal((await app2.call('listDecisions', { workspaceId: wsId })).length, 1);
+  assert.equal((await app2.call('listReviews', { workspaceId: wsId })).at(-1).result.timing, 'conflict');
 
-  await app.quitAndWait();
+  // Verify directory access is DISARMED (reauthRequired = true, live file reads & unpause refused)
+  const stRestored = await app2.call('getState');
+  const wsRestored = stRestored.workspaces.find((w) => w.workspace.workspaceId === wsId);
+  assert.equal(wsRestored.workspace.reauthRequired, true);
+  assert.equal(wsRestored.workspace.paused, true);
+  const blockedEv = await app2.call('getEvidenceFile', {
+    workspaceId: wsId,
+    relativePath: 'Genesis/runs.json',
+  });
+  assert.equal(blockedEv.readable, false);
+  assert.equal(blockedEv.reason, 'reauth_required');
+  await assert.rejects(() => app2.call('setPaused', { workspaceId: wsId, paused: false }), /reauth_required/);
+
+  // Explicit user re-authorization re-enables live reads & reconciliation
+  const reauthed = await app2.call('reauthorizeWorkspace', { workspaceId: wsId, rootPath: fx.root });
+  assert.equal(reauthed.workspace.reauthRequired, false);
+  assert.equal(reauthed.initialCheck.state, 'readable');
+  const evAfterReauth = await app2.call('getEvidenceFile', {
+    workspaceId: wsId,
+    relativePath: 'Genesis/runs.json',
+  });
+  assert.equal(evAfterReauth.readable, true);
+
+  await app2.quitAndWait();
 });
 
 test('P1-05 · 安全与灾难恢复回归：Git filter 防执行、硬链接与未列清单拒绝、篡改备份拦截、损坏库冷恢复及安全熔丝', async (t) => {
@@ -715,7 +747,210 @@ test('P1-05 · 安全与灾难恢复回归：Git filter 防执行、硬链接与
 
   const recoveredState = await app.call('getState');
   assert.equal(recoveredState.runtime.workerState, 'ready');
-  assert.ok(recoveredState.workspaces.some((w) => w.workspace.workspaceId === wsId));
+  const recoveredWs = recoveredState.workspaces.find((w) => w.workspace.workspaceId === wsId);
+  assert.ok(recoveredWs);
+  assert.equal(recoveredWs.workspace.reauthRequired, true);
 
   await app.quitAndWait();
+});
+
+test('P1-06 · 打包产物撤权与旧备份恢复对照：恢复旧备份绝不复活已撤权工作区，且不自动重授目录监听', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'td-p1-06-'));
+  const fxRevFull = createSyntheticFixture('td-p1-06-revfull-');
+  const fxRevSan = createSyntheticFixture('td-p1-06-revsan-');
+  const fxActive = createSyntheticFixture('td-p1-06-active-');
+  const app = new PackagedAppHarness(dataDir);
+  t.after(() => {
+    app.forceCleanup();
+    fxRevFull.dispose();
+    fxRevSan.dispose();
+    fxActive.dispose();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  });
+
+  await app.launch();
+  const aFull = await app.call('authorizeWorkspace', {
+    rootPath: fxRevFull.root,
+    label: 'Revoked-Full',
+    notificationsEnabled: true,
+    pollIntervalMs: 60_000,
+  });
+  const aSan = await app.call('authorizeWorkspace', {
+    rootPath: fxRevSan.root,
+    label: 'Revoked-Sanitized',
+    notificationsEnabled: true,
+    pollIntervalMs: 60_000,
+  });
+  const aAct = await app.call('authorizeWorkspace', {
+    rootPath: fxActive.root,
+    label: 'Never-Revoked',
+    notificationsEnabled: true,
+    pollIntervalMs: 60_000,
+  });
+
+  // Seed conflict in sanitized workspace before backup
+  fxRevSan.publishRuns(r4, r5);
+  await app.call('reconcileNow', { workspaceId: aSan.workspace.workspaceId });
+
+  // Create pre-revocation backup B1 while ALL 3 workspaces are active
+  const bkPreRevoke = await app.call('createBackup');
+  assert.equal(bkPreRevoke.status.verified, true);
+
+  // Revoke ws1 (full) and ws2 (retainSanitized = true); keep ws3 active
+  await app.call('revokeWorkspace', { workspaceId: aFull.workspace.workspaceId, retainSanitized: false });
+  await app.call('revokeWorkspace', { workspaceId: aSan.workspace.workspaceId, retainSanitized: true });
+
+  // Pre-revocation backup must be invalidated after revocation
+  const stAfterRevoke = await app.call('getState');
+  assert.equal(stAfterRevoke.runtime.backup.verified, false);
+
+  // Restore pre-revocation backup B1!
+  const restored = await app.call('restoreBackup', {
+    backupPath: bkPreRevoke.backupPath,
+    manifestPath: bkPreRevoke.manifestPath,
+  });
+  assert.equal(restored.ok, true);
+
+  const stAfterRestore = await app.call('getState');
+  const wFull = stAfterRestore.workspaces.find((w) => w.workspace.workspaceId === aFull.workspace.workspaceId);
+  const wSan = stAfterRestore.workspaces.find((w) => w.workspace.workspaceId === aSan.workspace.workspaceId);
+  const wAct = stAfterRestore.workspaces.find((w) => w.workspace.workspaceId === aAct.workspace.workspaceId);
+
+  // 1. Revoked (full) stays permanently revoked & purged
+  assert.equal(wFull.workspace.revoked, true);
+  assert.equal(wFull.workspace.rootPath, '[revoked]');
+  assert.ok(wFull.workspace.authGeneration >= 3);
+  assert.equal((await app.call('listReviews', { workspaceId: aFull.workspace.workspaceId })).length, 0);
+  const evFull = await app.call('getEvidenceFile', {
+    workspaceId: aFull.workspace.workspaceId,
+    relativePath: 'Genesis/runs.json',
+  });
+  assert.equal(evFull.readable, false);
+  assert.equal(evFull.reason, 'workspace_revoked');
+
+  // 2. Revoked (sanitized) stays permanently revoked, runs stripped, evidence read blocked
+  assert.equal(wSan.workspace.revoked, true);
+  assert.equal(wSan.workspace.retainSanitized, true);
+  assert.equal(wSan.workspace.rootPath, '[revoked]');
+  const sanRevs = await app.call('listReviews', { workspaceId: aSan.workspace.workspaceId });
+  assert.ok(sanRevs.length >= 1);
+  assert.equal(sanRevs.every((r) => r.sanitizedOnly && r.frame.runs.length === 0), true);
+  const evSan = await app.call('getEvidenceFile', {
+    workspaceId: aSan.workspace.workspaceId,
+    relativePath: 'Genesis/runs.json',
+  });
+  assert.equal(evSan.readable, false);
+  assert.equal(evSan.reason, 'workspace_revoked');
+
+  // 3. Never-revoked workspace enters disarmed reauth_required (0 watchers, live read blocked)
+  assert.equal(wAct.workspace.revoked, false);
+  assert.equal(wAct.workspace.reauthRequired, true);
+  assert.equal(wAct.workspace.paused, true);
+  const evAct = await app.call('getEvidenceFile', {
+    workspaceId: aAct.workspace.workspaceId,
+    relativePath: 'Genesis/runs.json',
+  });
+  assert.equal(evAct.readable, false);
+  assert.equal(evAct.reason, 'reauth_required');
+
+  // Mutate ALL THREE directories and wait -> ZERO auto-watch events or new snapshots must occur!
+  const checksFullBefore = (await app.call('listChecks', { workspaceId: aFull.workspace.workspaceId })).length;
+  const checksActBefore = (await app.call('listChecks', { workspaceId: aAct.workspace.workspaceId })).length;
+  fxRevFull.publishRuns(r4, r5);
+  fxRevSan.publishRuns(r4);
+  fxActive.publishRuns(r4, r5);
+  await new Promise((r) => setTimeout(r, 450));
+
+  assert.equal((await app.call('listChecks', { workspaceId: aFull.workspace.workspaceId })).length, checksFullBefore);
+  assert.equal((await app.call('listChecks', { workspaceId: aAct.workspace.workspaceId })).length, checksActBefore);
+
+  // Attempting to reauthorize revoked workspaces MUST fail; reauthorizing never-revoked workspace succeeds & detects mutation!
+  await assert.rejects(
+    () => app.call('reauthorizeWorkspace', { workspaceId: aFull.workspace.workspaceId, rootPath: fxRevFull.root }),
+    /workspace_revoked/,
+  );
+  await assert.rejects(
+    () => app.call('reauthorizeWorkspace', { workspaceId: aSan.workspace.workspaceId, rootPath: fxRevSan.root }),
+    /workspace_revoked/,
+  );
+
+  const reauthed = await app.call('reauthorizeWorkspace', {
+    workspaceId: aAct.workspace.workspaceId,
+    rootPath: fxActive.root,
+  });
+  assert.equal(reauthed.workspace.reauthRequired, false);
+  assert.equal(reauthed.initialCheck.state, 'readable');
+  assert.equal(reauthed.initialCheck.lastReview.result.timing, 'conflict');
+
+  await app.quitAndWait();
+});
+
+test('P1-07 · 正式发布产物剥离 test-control.js、启用安全熔丝且可正常冷启动落库', async (t) => {
+  assert.ok(existsSync(productionExe), `Production exe missing: ${productionExe}`);
+  assert.ok(existsSync(productionAsar), `Production asar missing: ${productionAsar}`);
+
+  // 1. Parse ASAR header and prove dist/main/test-control.js is ABSENT from production release!
+  const asarBuf = readFileSync(productionAsar);
+  const headerSize = asarBuf.readUInt32LE(12);
+  const headerJson = JSON.parse(asarBuf.subarray(16, 16 + headerSize).toString('utf8'));
+  const mainFiles = Object.keys(headerJson?.files?.dist?.files?.main?.files ?? {});
+  assert.equal(mainFiles.includes('test-control.js'), false, 'Production app.asar MUST NOT contain test-control.js');
+  assert.equal(mainFiles.includes('index.js'), true);
+
+  // 2. Verify Electron fuse blocks ELECTRON_RUN_AS_NODE on production TraceDesk.exe
+  const fuseProc = spawn(productionExe, ['-e', 'console.log("PROD_FUSE_OPEN")'], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let fuseOut = '';
+  fuseProc.stdout.on('data', (c) => {
+    fuseOut += c.toString('utf8');
+  });
+  await new Promise((r) => setTimeout(r, 800));
+  if (fuseProc.exitCode === null) fuseProc.kill('SIGKILL');
+  assert.equal(fuseOut.includes('PROD_FUSE_OPEN'), false);
+
+  // 3. Verify --test-pipe is ignored by production TraceDesk.exe AND SQLite initializes cleanly
+  const dataDir = mkdtempSync(join(tmpdir(), 'td-p1-07-prod-'));
+  const pipePath = `\\\\.\\pipe\\tracedesk-prod-neg-${randomUUID()}`;
+  let pipeConnected = false;
+  const srv = createServer((sock) => {
+    pipeConnected = true;
+    sock.destroy();
+  });
+  await new Promise((resolve) => srv.listen(pipePath, resolve));
+
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const prodProc = spawn(
+    productionExe,
+    ['--start-hidden', '--data-dir', dataDir, '--test-pipe', pipePath],
+    { env, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true },
+  );
+  t.after(async () => {
+    try {
+      srv.close();
+    } catch {
+      // ignore
+    }
+    if (prodProc.exitCode === null) {
+      const exited = new Promise((resolve) => prodProc.once('exit', resolve));
+      try {
+        execFileSync('taskkill', ['/PID', String(prodProc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+      } catch {
+        // ignore
+      }
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 });
+  });
+
+  await waitUntil(() => existsSync(join(dataDir, 'tracedesk.sqlite')), 10_000, 100);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(pipeConnected, false, 'Production TraceDesk.exe MUST ignore --test-pipe');
 });

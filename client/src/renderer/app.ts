@@ -169,6 +169,7 @@
       authGeneration: number;
       paused: boolean;
       revoked: boolean;
+      reauthRequired: boolean;
       retainSanitized: boolean;
       lastSignalAt: string | null;
       lastSuccessCheckAt: string | null;
@@ -225,6 +226,7 @@
   interface TraceDeskApi {
     getState(): Promise<AppStatePayload>;
     chooseWorkspace(): Promise<{ canceled: boolean; workspace?: { workspaceId: string } }>;
+    reauthorizeWorkspace(workspaceId: string): Promise<{ canceled: boolean; workspace?: { workspaceId: string } }>;
     createSyntheticWorkspace(): Promise<{ workspace: { workspaceId: string } }>;
     reconcileNow(workspaceId: string): Promise<unknown>;
     setPaused(workspaceId: string, paused: boolean): Promise<unknown>;
@@ -266,6 +268,7 @@
     unknown: '当前未知',
     paused: '已暂停',
     revoked: '已撤权',
+    reauth_required: '待重新授权（历史只读）',
     idle: '待核对',
   };
   const TIMING_LABELS: Record<string, string> = {
@@ -538,6 +541,9 @@
             // Never present historical basis as current while worker is down (fixes STOP-SHIP-4).
             pillClass = 'amber';
             pillLabel = '当前未知（降级）';
+          } else if (ws.reauthRequired) {
+            pillClass = 'amber';
+            pillLabel = '待重新授权';
           } else if (ws.paused) {
             pillClass = 'gray';
             pillLabel = '已暂停';
@@ -602,9 +608,13 @@
     `;
 
     const disabled = ws.revoked || workerDown;
-    (document.getElementById('btnReconcile') as HTMLButtonElement).disabled = disabled || ws.paused;
+    const btnReauth = document.getElementById('btnReauthorize') as HTMLButtonElement;
+    btnReauth.classList.toggle('hidden', !ws.reauthRequired || ws.revoked);
+    btnReauth.disabled = disabled;
+    (document.getElementById('btnReconcile') as HTMLButtonElement).disabled =
+      disabled || ws.paused || ws.reauthRequired;
     const btnPause = document.getElementById('btnTogglePause') as HTMLButtonElement;
-    btnPause.disabled = disabled;
+    btnPause.disabled = disabled || ws.reauthRequired;
     btnPause.textContent = ws.paused ? '恢复核对' : '暂停核对';
     (document.getElementById('btnBackupSide') as HTMLButtonElement).disabled = workerDown;
     (document.getElementById('btnRevokeFull') as HTMLButtonElement).disabled = disabled;
@@ -685,7 +695,9 @@
 
     const revokedNotice = ws.revoked
       ? `<div class="callout"><strong>工作区已撤权（仅保留脱敏争议引用）：</strong>原件与原始运行内容已清除，以下仅用于追溯历史争议与已签署决定。</div>`
-      : '';
+      : ws.reauthRequired
+        ? `<div class="callout"><strong>从备份恢复的历史资料（只读）：</strong>未自动恢复目录监听与文件读取；请先检查历史快照与决定，确认后在左侧点击「重新授权目录访问…」。</div>`
+        : '';
 
     const runsHtml = current.frame.runs
       .map((row) => {
@@ -795,9 +807,9 @@
             ${r.collisions.length ? `<div class="callout danger mt-md">同编号异文已隔离：<code>${esc(r.collisions.join(', '))}</code></div>` : ''}
             ${r.gaps.length ? `<p class="muted small mt-sm">观察缺口：<code>${esc(r.gaps.join(', '))}</code></p>` : ''}
             <div class="btn-row">
-              <button type="button" class="btn quiet" data-inspect="Genesis/runs.json" ${ws.revoked || workerDown ? 'disabled' : ''}>查原件 runs.json</button>
-              <button type="button" class="btn quiet" data-inspect="ReplayDelta/matcher.json" ${ws.revoked || workerDown ? 'disabled' : ''}>查原件 matcher.json</button>
-              <button type="button" class="btn quiet" data-inspect="Genesis/artifact.bin" ${ws.revoked || workerDown ? 'disabled' : ''}>查产物摘要 artifact.bin</button>
+              <button type="button" class="btn quiet" data-inspect="Genesis/runs.json" ${ws.revoked || ws.reauthRequired || workerDown ? 'disabled' : ''}>查原件 runs.json</button>
+              <button type="button" class="btn quiet" data-inspect="ReplayDelta/matcher.json" ${ws.revoked || ws.reauthRequired || workerDown ? 'disabled' : ''}>查原件 matcher.json</button>
+              <button type="button" class="btn quiet" data-inspect="Genesis/artifact.bin" ${ws.revoked || ws.reauthRequired || workerDown ? 'disabled' : ''}>查产物摘要 artifact.bin</button>
               <button type="button" class="btn quiet" id="btnPreviewHandoff" ${workerDown ? 'disabled' : ''}>预览脱敏补验请求</button>
             </div>
           </section>
@@ -1031,8 +1043,8 @@
           <span class="muted small mono">基准复核 #${boundReviewId || '无'} · 代次 #${boundGen} · 分支 ${esc(boundBranch ?? '非Git')}</span>
         </div>
         ${
-          !latest || ws.revoked || workerDown
-            ? '<p class="muted mt-sm">当前工作区无可读快照、已撤权或工作进程未就绪，无法起草/提交决定。</p>'
+          !latest || ws.revoked || ws.reauthRequired || workerDown
+            ? '<p class="muted mt-sm">当前工作区无可读快照、已撤权、待重新授权或工作进程未就绪，无法起草/提交决定。</p>'
             : `<form id="decisionForm" data-ws-id="${esc(ws.workspaceId)}" class="form-grid">
                 <div class="field">
                   <label for="decKind">决定类型</label>
@@ -1353,6 +1365,17 @@
       followLatestReview = true;
       showBanner('ok', '已创建隔离的 P0 合成工作区并建立基线快照。');
       await refreshAppState();
+    });
+  });
+
+  document.getElementById('btnReauthorize')!.addEventListener('click', () => {
+    if (!selectedWorkspaceId) return;
+    void runAction(async () => {
+      const res = await api.reauthorizeWorkspace(selectedWorkspaceId!);
+      if (!res.canceled) {
+        showBanner('ok', '已重新授予该工作区只读目录权限并完成核对。');
+        await refreshAppState();
+      }
     });
   });
 

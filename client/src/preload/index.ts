@@ -36,6 +36,11 @@ const api = Object.freeze({
   chooseWorkspace: (): Promise<
     { canceled: true } | { canceled: false; workspace: WorkspaceRecord; initialCheck: ReconcileResult }
   > => ipcRenderer.invoke('tracedesk:chooseWorkspace'),
+  reauthorizeWorkspace: (
+    workspaceId: string,
+  ): Promise<
+    { canceled: true } | { canceled: false; workspace: WorkspaceRecord; initialCheck: ReconcileResult }
+  > => ipcRenderer.invoke('tracedesk:reauthorizeWorkspace', workspaceId),
   createSyntheticWorkspace: (): Promise<{
     workspace: WorkspaceRecord;
     initialCheck: ReconcileResult;

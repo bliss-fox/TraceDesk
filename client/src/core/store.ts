@@ -9,7 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describePendingReview, diffSnapshots, evaluate, merge } from './domain.js';
 import { sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
@@ -51,6 +51,70 @@ function parseNullableJson<T>(raw: unknown): T | null {
   return JSON.parse(String(raw)) as T;
 }
 
+type RevocationLedgerEntry = {
+  workspaceId: string;
+  realRootPathSha256: string | null;
+  revokedAt: string;
+  retainSanitized: boolean;
+  minAuthGeneration: number;
+};
+
+type RevocationLedger = {
+  schemaVersion: 1;
+  entries: RevocationLedgerEntry[];
+};
+
+function hashNormalizedRootPath(realRootPath: string): string | null {
+  if (!realRootPath || realRootPath.startsWith('[revoked')) return null;
+  const cleaned = normalize(realRootPath).replace(/[\\/]+$/, '');
+  const canonical = process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+  return sha256(canonical);
+}
+
+function revocationLedgerPathFor(dbPath: string): string {
+  return join(dirname(dbPath), 'revocations.json');
+}
+
+function readRevocationLedger(dbPath: string): RevocationLedger {
+  const p = revocationLedgerPathFor(dbPath);
+  if (!existsSync(p)) return { schemaVersion: 1, entries: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<RevocationLedger>;
+    if (parsed?.schemaVersion === 1 && Array.isArray(parsed.entries)) {
+      return { schemaVersion: 1, entries: parsed.entries };
+    }
+  } catch {
+    // treat malformed file conservatively as empty; live DB merge still applies when available
+  }
+  return { schemaVersion: 1, entries: [] };
+}
+
+function writeRevocationLedger(dbPath: string, ledger: RevocationLedger): void {
+  const p = revocationLedgerPathFor(dbPath);
+  mkdirSync(dirname(p), { recursive: true });
+  const part = `${p}.${process.pid}.${Date.now()}.part`;
+  writeFileSync(part, JSON.stringify(ledger, null, 2), 'utf8');
+  renameSync(part, p);
+}
+
+function recordRevocationInLedger(dbPath: string, entry: RevocationLedgerEntry): void {
+  const ledger = readRevocationLedger(dbPath);
+  const idx = ledger.entries.findIndex((e) => e.workspaceId === entry.workspaceId);
+  if (idx >= 0) {
+    const prev = ledger.entries[idx];
+    ledger.entries[idx] = {
+      workspaceId: entry.workspaceId,
+      realRootPathSha256: entry.realRootPathSha256 ?? prev.realRootPathSha256,
+      revokedAt: entry.revokedAt > prev.revokedAt ? entry.revokedAt : prev.revokedAt,
+      retainSanitized: entry.retainSanitized && prev.retainSanitized,
+      minAuthGeneration: Math.max(prev.minAuthGeneration, entry.minAuthGeneration),
+    };
+  } else {
+    ledger.entries.push(entry);
+  }
+  writeRevocationLedger(dbPath, ledger);
+}
+
 export class TraceDeskStore {
   readonly dbPath: string;
   private db: DatabaseSync;
@@ -89,6 +153,7 @@ export class TraceDeskStore {
         scope_version TEXT NOT NULL,
         paused INTEGER NOT NULL DEFAULT 0,
         revoked INTEGER NOT NULL DEFAULT 0,
+        reauth_required INTEGER NOT NULL DEFAULT 0,
         retain_sanitized INTEGER NOT NULL DEFAULT 0,
         notifications_enabled INTEGER NOT NULL DEFAULT 1,
         poll_interval_ms INTEGER,
@@ -216,6 +281,12 @@ export class TraceDeskStore {
       );
     `);
 
+    // Idempotent column migration for backups created before reauth_required existed.
+    const cols = this.db.prepare('PRAGMA table_info(workspaces)').all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'reauth_required')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0');
+    }
+
     const upsertMeta = this.db.prepare(
       'INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)',
     );
@@ -255,6 +326,7 @@ export class TraceDeskStore {
       scopeVersion: String(row.scope_version),
       paused: Number(row.paused) === 1,
       revoked: Number(row.revoked) === 1,
+      reauthRequired: Number(row.reauth_required ?? 0) === 1,
       retainSanitized: Number(row.retain_sanitized) === 1,
       notificationsEnabled: row.notifications_enabled === undefined ? true : Number(row.notifications_enabled) === 1,
       pollIntervalMs:
@@ -442,6 +514,7 @@ export class TraceDeskStore {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
       if (ws.revoked) throw new Error('workspace_revoked');
+      if (!paused && ws.reauthRequired) throw new Error('reauth_required');
       const now = nowIso();
       this.db
         .prepare(
@@ -455,63 +528,124 @@ export class TraceDeskStore {
     });
   }
 
+  /**
+   * Explicitly re-grants directory access for a restored (non-revoked) workspace.
+   * Revoked workspaces can NEVER be resumed via this method.
+   */
+  reauthorizeWorkspace(workspaceId: string, inputRootPath: string): WorkspaceRecord {
+    const { rootPath, realRootPath } = validateAuthorizedRoot(inputRootPath);
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      const now = nowIso();
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET root_path = ?, real_root_path = ?, auth_generation = ?,
+               paused = 0, reauth_required = 0, updated_at = ?,
+               last_check_state = 'idle', last_check_reason = NULL
+           WHERE workspace_id = ?`,
+        )
+        .run(rootPath, realRootPath, nextGen, now, workspaceId);
+      return this.getWorkspace(workspaceId)!;
+    });
+  }
+
+  private scrubWorkspaceAsRevokedTx(
+    ws: WorkspaceRecord,
+    retainSanitized: boolean,
+    nextGen: number,
+    reason: string,
+    now: string,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE workspaces
+         SET auth_generation = ?, paused = 1, revoked = 1, reauth_required = 0, retain_sanitized = ?,
+             root_path = '[revoked]', real_root_path = ?,
+             updated_at = ?, last_check_state = 'revoked', last_check_reason = ?,
+             last_worktree_json = NULL
+         WHERE workspace_id = ?`,
+      )
+      .run(nextGen, retainSanitized ? 1 : 0, `[revoked:${ws.workspaceId}]`, now, reason, ws.workspaceId);
+
+    // Always purge local evidence caches, raw run copies, source revisions and drafts.
+    this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(ws.workspaceId);
+    this.db.prepare('DELETE FROM run_variants WHERE workspace_id = ?').run(ws.workspaceId);
+    this.db.prepare('DELETE FROM source_revisions WHERE workspace_id = ?').run(ws.workspaceId);
+
+    if (!retainSanitized) {
+      this.db.prepare('DELETE FROM reviews WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(ws.workspaceId);
+    } else {
+      const reviewRows = this.db
+        .prepare('SELECT id, worktree_json, frame_json FROM reviews WHERE workspace_id = ?')
+        .all(ws.workspaceId) as { id: number; worktree_json: string; frame_json: string }[];
+      const upd = this.db.prepare(
+        'UPDATE reviews SET worktree_json = ?, frame_json = ?, sanitized_only = 1 WHERE id = ?',
+      );
+      for (const row of reviewRows) {
+        const wt = parseJson<WorktreeIdentity>(row.worktree_json);
+        wt.worktreeRoot = null;
+        wt.gitDir = null;
+        wt.error = null;
+        const frame = parseJson<{ target: string; key: string }>(row.frame_json);
+        const sanitizedFrame = { target: frame.target, key: frame.key, runs: [] };
+        upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
+      }
+      this.db
+        .prepare(
+          `UPDATE collection_checks
+           SET worktree_json = NULL,
+               reason = CASE WHEN reason IS NOT NULL THEN 'sanitized_after_revocation' ELSE NULL END
+           WHERE workspace_id = ?`,
+        )
+        .run(ws.workspaceId);
+    }
+  }
+
+  private invalidateVerifiedBackupMetaTx(): void {
+    this.db
+      .prepare(
+        `DELETE FROM meta WHERE key IN (
+          'last_verified_backup_at',
+          'last_verified_backup_path',
+          'last_verified_backup_manifest',
+          'last_verified_backup_sha256'
+        )`,
+      )
+      .run();
+  }
+
   revokeWorkspace(workspaceId: string, retainSanitized = false): WorkspaceRecord {
+    let ledgerEntry: RevocationLedgerEntry | null = null;
     const record = this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
       const now = nowIso();
       const nextGen = ws.authGeneration + 1;
+      ledgerEntry = {
+        workspaceId: ws.workspaceId,
+        realRootPathSha256: hashNormalizedRootPath(ws.realRootPath),
+        revokedAt: now,
+        retainSanitized,
+        minAuthGeneration: nextGen,
+      };
 
-      this.db
-        .prepare(
-          `UPDATE workspaces
-           SET auth_generation = ?, paused = 1, revoked = 1, retain_sanitized = ?,
-               root_path = '[revoked]', real_root_path = ?,
-               updated_at = ?, last_check_state = 'revoked', last_check_reason = 'revoked_by_user',
-               last_worktree_json = NULL
-           WHERE workspace_id = ?`,
-        )
-        .run(nextGen, retainSanitized ? 1 : 0, `[revoked:${workspaceId}]`, now, workspaceId);
-
-      // Always purge local evidence caches, raw run copies, source revisions and drafts.
-      this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(workspaceId);
-      this.db.prepare('DELETE FROM run_variants WHERE workspace_id = ?').run(workspaceId);
-      this.db.prepare('DELETE FROM source_revisions WHERE workspace_id = ?').run(workspaceId);
-
-      if (!retainSanitized) {
-        this.db.prepare('DELETE FROM reviews WHERE workspace_id = ?').run(workspaceId);
-        this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(workspaceId);
-        this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(workspaceId);
-        this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(workspaceId);
-      } else {
-        // Scrub local paths AND raw runs payloads from retained review snapshots; keep only sanitized dispute references.
-        const reviewRows = this.db
-          .prepare('SELECT id, worktree_json, frame_json FROM reviews WHERE workspace_id = ?')
-          .all(workspaceId) as { id: number; worktree_json: string; frame_json: string }[];
-        const upd = this.db.prepare(
-          'UPDATE reviews SET worktree_json = ?, frame_json = ?, sanitized_only = 1 WHERE id = ?',
-        );
-        for (const row of reviewRows) {
-          const wt = parseJson<WorktreeIdentity>(row.worktree_json);
-          wt.worktreeRoot = null;
-          wt.gitDir = null;
-          wt.error = null;
-          const frame = parseJson<{ target: string; key: string }>(row.frame_json);
-          const sanitizedFrame = { target: frame.target, key: frame.key, runs: [] };
-          upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
-        }
-        this.db
-          .prepare(
-            `UPDATE collection_checks
-             SET worktree_json = NULL,
-                 reason = CASE WHEN reason IS NOT NULL THEN 'sanitized_after_revocation' ELSE NULL END
-             WHERE workspace_id = ?`,
-          )
-          .run(workspaceId);
-      }
+      this.scrubWorkspaceAsRevokedTx(ws, retainSanitized, nextGen, 'revoked_by_user', now);
+      // Pre-revocation backups still contain revoked paths/evidence and must NOT satisfy backup_required.
+      this.invalidateVerifiedBackupMetaTx();
 
       return this.getWorkspace(workspaceId)!;
     });
+
+    if (ledgerEntry) {
+      recordRevocationInLedger(this.dbPath, ledgerEntry);
+    }
 
     // Physically compact and zero freed SQLite pages so revoked local paths cannot linger on disk.
     try {
@@ -522,6 +656,86 @@ export class TraceDeskStore {
     return record;
   }
 
+  /**
+   * Post-restore authorization enforcement (Candidate #3 STOP-SHIP fix):
+   * 1. Any workspace revoked previously (tracked in durable revocations.json outside SQLite)
+   *    stays permanently revoked & scrubbed — restoring an older backup NEVER resurrects it.
+   * 2. Every non-revoked restored workspace is disarmed (`paused = 1, reauth_required = 1`,
+   *    bumped `auth_generation`) so historical records are inspectable offline WITHOUT
+   *    automatically re-granting directory watching or live filesystem access.
+   */
+  enforcePostRestoreAuthorizationPolicy(backupCreatedAt: string): {
+    revokedEnforcedCount: number;
+    disarmedWorkspaceCount: number;
+  } {
+    const ledger = readRevocationLedger(this.dbPath);
+    let revokedEnforcedCount = 0;
+    let disarmedWorkspaceCount = 0;
+
+    this.withImmediateTx(() => {
+      const now = nowIso();
+      const workspaces = this.listWorkspaces();
+      for (const ws of workspaces) {
+        const rootHash = hashNormalizedRootPath(ws.realRootPath);
+        const byId = ledger.entries.find((e) => e.workspaceId === ws.workspaceId);
+        const byPath = rootHash
+          ? ledger.entries.find(
+              (e) =>
+                e.realRootPathSha256 === rootHash &&
+                (e.revokedAt >= ws.createdAt || e.revokedAt >= backupCreatedAt),
+            )
+          : undefined;
+        const matched = byId ?? byPath;
+
+        if (ws.revoked || matched) {
+          const retainSanitized = matched
+            ? ws.revoked
+              ? ws.retainSanitized && matched.retainSanitized
+              : matched.retainSanitized
+            : ws.retainSanitized;
+          const nextGen =
+            Math.max(ws.authGeneration, matched?.minAuthGeneration ?? ws.authGeneration) + 1;
+          this.scrubWorkspaceAsRevokedTx(
+            ws,
+            retainSanitized,
+            nextGen,
+            'revoked_preserved_across_restore',
+            now,
+          );
+          revokedEnforcedCount += 1;
+        } else {
+          // Never-revoked workspace: preserve historical snapshots/decisions read-only,
+          // disarm directory access until explicit user re-authorization.
+          const nextGen = ws.authGeneration + 1;
+          this.db
+            .prepare(
+              `UPDATE workspaces
+               SET auth_generation = ?, paused = 1, reauth_required = 1,
+                   updated_at = ?, last_check_state = 'reauth_required',
+                   last_check_reason = 'restored_from_backup_reauth_required'
+               WHERE workspace_id = ?`,
+            )
+            .run(nextGen, now, ws.workspaceId);
+          disarmedWorkspaceCount += 1;
+        }
+      }
+
+      if (revokedEnforcedCount > 0) {
+        this.invalidateVerifiedBackupMetaTx();
+      }
+    });
+
+    if (revokedEnforcedCount > 0) {
+      try {
+        this.db.exec('VACUUM');
+      } catch {
+        // ignore
+      }
+    }
+    this.rebuildCurrentHead();
+    return { revokedEnforcedCount, disarmedWorkspaceCount };
+  }
+
   recordSignal(workspaceId: string, expectedAuthGeneration: number): boolean {
     return this.withImmediateTx(() => {
       const now = nowIso();
@@ -529,7 +743,7 @@ export class TraceDeskStore {
         .prepare(
           `UPDATE workspaces
            SET last_signal_at = ?, updated_at = ?
-           WHERE workspace_id = ? AND auth_generation = ? AND revoked = 0 AND paused = 0`,
+           WHERE workspace_id = ? AND auth_generation = ? AND revoked = 0 AND paused = 0 AND reauth_required = 0`,
         )
         .run(now, now, workspaceId, expectedAuthGeneration);
       return Number(info.changes) > 0;
@@ -544,13 +758,19 @@ export class TraceDeskStore {
   ): ReconcileResult {
     return this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
-      if (!ws || ws.revoked || ws.paused || ws.authGeneration !== expectedAuthGeneration) {
+      if (
+        !ws ||
+        ws.revoked ||
+        ws.paused ||
+        ws.reauthRequired ||
+        ws.authGeneration !== expectedAuthGeneration
+      ) {
         return {
           workspaceId,
           authGeneration: expectedAuthGeneration,
           via,
           state: 'unknown',
-          reason: 'stale_or_revoked_generation',
+          reason: ws?.reauthRequired ? 'reauth_required' : 'stale_or_revoked_generation',
           added: false,
           discardedStaleGeneration: true,
           check: null,
@@ -1050,7 +1270,7 @@ export class TraceDeskStore {
       }
       copyFileSync(backupPath, dbPath);
       const restoredStore = new TraceDeskStore(dbPath);
-      restoredStore.rebuildCurrentHead();
+      restoredStore.enforcePostRestoreAuthorizationPolicy(verified.manifest.createdAt);
       restoredStore.close();
       return { ok: true, manifest: verified.manifest };
     } catch (err) {
@@ -1204,6 +1424,19 @@ export class TraceDeskStore {
     const verified = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
     if (!verified.ok) return verified;
 
+    // Preserve any live revocations in the durable ledger BEFORE closing/swapping the DB.
+    for (const ws of this.listWorkspaces()) {
+      if (ws.revoked) {
+        recordRevocationInLedger(this.dbPath, {
+          workspaceId: ws.workspaceId,
+          realRootPathSha256: hashNormalizedRootPath(ws.realRootPath),
+          revokedAt: ws.updatedAt,
+          retainSanitized: ws.retainSanitized,
+          minAuthGeneration: ws.authGeneration,
+        });
+      }
+    }
+
     const preRestoreCopy = `${this.dbPath}.pre-restore.${Date.now()}`;
     this.db.close();
     try {
@@ -1218,7 +1451,7 @@ export class TraceDeskStore {
       copyFileSync(backupPath, this.dbPath);
       this.db = this.openDatabase(this.dbPath);
       this.initSchema();
-      this.rebuildCurrentHead();
+      this.enforcePostRestoreAuthorizationPolicy(verified.manifest.createdAt);
       rmSync(preRestoreCopy, { force: true });
       return { ok: true, manifest: verified.manifest };
     } catch (err) {
@@ -1323,6 +1556,14 @@ export class TraceDeskStore {
           latestReview: null,
           diff: null,
         };
+      }
+      if (ws.reauthRequired) {
+        return this.rejectWithPreservedDraft(
+          draftInput.workspaceId,
+          'reauth_required',
+          '该工作区系从备份恢复，需重新授权目录访问并完成可读核对后方可提交决定。',
+          draftInput.reviewId,
+        );
       }
       if (ws.paused) {
         return this.rejectWithPreservedDraft(

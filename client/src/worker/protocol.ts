@@ -41,6 +41,10 @@ export type WorkerMethodMap = {
     params: { rootPath: string; label?: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
     result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
   };
+  reauthorizeWorkspace: {
+    params: { workspaceId: string; rootPath: string };
+    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+  };
   reconcileNow: { params: { workspaceId: string }; result: ReconcileResult };
   reconfigureWorkspace: {
     params: { workspaceId: string; pollIntervalMs?: number; notificationsEnabled?: boolean };

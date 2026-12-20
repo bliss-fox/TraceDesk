@@ -6,7 +6,14 @@ import { packager } from '@electron/packager';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const distDir = join(clientDir, 'dist');
-const outDir = join(clientDir, 'out');
+const includeTestBridge = process.argv.includes('--with-test-bridge');
+const outArgIdx = process.argv.indexOf('--out-dir');
+const customOutDir = outArgIdx >= 0 && process.argv[outArgIdx + 1] ? process.argv[outArgIdx + 1] : null;
+const outDir = customOutDir
+  ? join(clientDir, customOutDir)
+  : includeTestBridge
+    ? join(clientDir, 'out', 'test-build')
+    : join(clientDir, 'out', 'release');
 const stageDir = join(outDir, '.stage');
 
 if (!existsSync(join(distDir, 'main', 'index.js'))) {
@@ -30,8 +37,19 @@ const runtimePkg = {
 writeFileSync(join(stageDir, 'package.json'), JSON.stringify(runtimePkg, null, 2));
 cpSync(distDir, join(stageDir, 'dist'), {
   recursive: true,
-  filter: (src) => !src.endsWith('.map'),
+  filter: (src) => {
+    if (src.endsWith('.map')) return false;
+    // Strip test-control bridge from production release artifacts!
+    if (!includeTestBridge && src.replace(/\\/g, '/').endsWith('/main/test-control.js')) {
+      return false;
+    }
+    return true;
+  },
 });
+
+if (!includeTestBridge && existsSync(join(stageDir, 'dist', 'main', 'test-control.js'))) {
+  throw new Error('Production staging MUST NOT contain dist/main/test-control.js');
+}
 
 const appPaths = await packager({
   dir: stageDir,
@@ -47,11 +65,13 @@ const appPaths = await packager({
   win32metadata: {
     CompanyName: 'TraceDesk',
     ProductName: 'TraceDesk',
-    FileDescription: 'TraceDesk Local Engineering Review Client (P1)',
+    FileDescription: includeTestBridge
+      ? 'TraceDesk Local Engineering Review Client (P1 Test Harness Build)'
+      : 'TraceDesk Local Engineering Review Client (P1)',
   },
 });
 
-// Harden packaged Windows executable with Electron security fuses (fixes MEDIUM-6).
+// Harden packaged Windows executable with Electron security fuses.
 const exePath = join(appPaths[0], 'TraceDesk.exe');
 await flipFuses(exePath, {
   version: FuseVersion.V1,
@@ -63,4 +83,9 @@ await flipFuses(exePath, {
 });
 
 rmSync(stageDir, { recursive: true, force: true });
-console.log('Packaged & fuse-hardened TraceDesk P1 offline executable at:', appPaths[0]);
+console.log(
+  includeTestBridge
+    ? 'Packaged P1 TEST-HARNESS build (with test-control bridge) at:'
+    : 'Packaged P1 PRODUCTION RELEASE build (test-control bridge stripped) at:',
+  appPaths[0],
+);

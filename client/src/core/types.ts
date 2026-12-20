@@ -104,6 +104,7 @@ export type WorkspaceRecord = {
   scopeVersion: string;
   paused: boolean;
   revoked: boolean;
+  reauthRequired: boolean;
   retainSanitized: boolean;
   notificationsEnabled: boolean;
   pollIntervalMs: number | null;
@@ -112,7 +113,7 @@ export type WorkspaceRecord = {
   lastSignalAt: string | null;
   lastSuccessCheckAt: string | null;
   lastReviewAt: string | null;
-  lastCheckState: CheckState | 'idle' | 'revoked' | 'paused';
+  lastCheckState: CheckState | 'idle' | 'revoked' | 'paused' | 'reauth_required';
   lastCheckReason: string | null;
   lastWorktree: WorktreeIdentity | null;
 };
@@ -252,6 +253,7 @@ export type CommitDecisionResult =
         | 'workspace_not_found'
         | 'workspace_revoked'
         | 'workspace_paused'
+        | 'reauth_required'
         | 'source_unreadable'
         | 'stale_generation'
         | 'new_review_detected'

@@ -176,6 +176,12 @@ async function handleCmd(
           typeof p.notificationsEnabled === 'boolean' ? p.notificationsEnabled : undefined,
       });
 
+    case 'reauthorizeWorkspace':
+      return ctx.worker.call('reauthorizeWorkspace', {
+        workspaceId: String(p.workspaceId),
+        rootPath: String(p.rootPath),
+      });
+
     case 'reconcileNow':
       return ctx.worker.call('reconcileNow', { workspaceId: String(p.workspaceId) });
 

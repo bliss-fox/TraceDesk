@@ -158,6 +158,23 @@ export function registerIpcHandlers(options: {
     return { canceled: false as const, ...res };
   });
 
+  handle('tracedesk:reauthorizeWorkspace', async (_ev, workspaceId) => {
+    const wsId = assertWorkspaceId(workspaceId);
+    const win = getWindow();
+    const pick = await dialog.showOpenDialog(win ?? undefined!, {
+      title: '重新确认并授予该备份恢复工作区的只读目录权限',
+      properties: ['openDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true as const };
+    }
+    const res = await worker.call('reauthorizeWorkspace', {
+      workspaceId: wsId,
+      rootPath: pick.filePaths[0],
+    });
+    return { canceled: false as const, ...res };
+  });
+
   handle('tracedesk:createSyntheticWorkspace', async () => {
     const fx = createSyntheticFixture('tracedesk-p1-ui-');
     ownedSyntheticFixtures.push(fx);

@@ -290,6 +290,13 @@ export function describePendingReview(
       decisionNeedsReevaluation: false,
     };
   }
+  if (workspace.reauthRequired) {
+    return {
+      needsReview: true,
+      pendingReason: '从备份恢复的历史资料（只读），需重新授权目录访问后方可继续核对',
+      decisionNeedsReevaluation: Boolean(latestDecision),
+    };
+  }
   if (workspace.lastCheckState === 'unknown') {
     return {
       needsReview: true,
