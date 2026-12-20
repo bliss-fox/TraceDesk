@@ -1391,7 +1391,10 @@ export class TraceDeskStore {
       const { batch } = outcome;
       let added = false;
 
-      if (batch.fingerprint !== lastSnap?.fingerprint) {
+      if (
+        batch.fingerprint !== lastSnap?.fingerprint ||
+        lastSnap?.evaluatorVersion !== PROJECT_EVALUATOR_VERSION
+      ) {
         const overview = evaluateProjectBatch(batch, ws.label, ws.sourceClass);
         const ins = this.db
           .prepare(
@@ -2689,7 +2692,8 @@ export class TraceDeskStore {
         } else if (
           latestProjectSnapshot?.overview.stage.status === 'awaiting_owner' ||
           latestProjectSnapshot?.overview.stage.status === 'awaiting_verification' ||
-          latestProjectSnapshot?.overview.stage.status === 'rejected'
+          latestProjectSnapshot?.overview.stage.status === 'rejected' ||
+          latestProjectSnapshot?.overview.stage.status === 'ambiguous'
         ) {
           needsReview = true;
           pendingReason = `${latestProjectSnapshot.overview.stage.title}（${latestProjectSnapshot.overview.stage.projectWording}）`;

@@ -1374,6 +1374,141 @@ function evaluateReplayDeltaProject(
   };
 }
 
+type TdStateKind = 'accepted_archived' | 'awaiting_owner' | 'awaiting_verification' | 'rejected' | 'in_progress';
+
+type TdHistoricalArchive = {
+  phase: string;
+  candidateNum: number | null;
+  rev: number | null;
+  archiveCommit: string | null;
+  codeCommit: string | null;
+  line: number;
+  summary: string;
+};
+
+type TdHistoricalRejection = {
+  phase: string | null;
+  candidateNum: number;
+  rev: number | null;
+  commit: string | null;
+  line: number;
+  summary: string;
+};
+
+const TD_CANDIDATE_RE = /候选\s*#(\d+)(?:\s*rev\s*(\d+))?/i;
+const TD_CODE_COMMIT_RE = /(?:冻结代码|代码提交|代码|本地提交)\s*`?([0-9a-f]{7,40})`?/i;
+
+function tdFormatSubject(phase: string | null, candidateNum: number | null, rev: number | null): string | null {
+  const cand = candidateNum !== null ? `候选 #${candidateNum}${rev !== null ? ` rev ${rev}` : ''}` : null;
+  if (phase && cand) return `${phase} ${cand}`;
+  return phase ?? cand;
+}
+
+function tdIsParentPhaseOf(parent: string, child: string): boolean {
+  return child.startsWith(`${parent}.`) || child.startsWith(`${parent}-`);
+}
+
+function tdExtractPrimaryPhase(raw: string): string | null {
+  const cleaned = stripMarkdownFormatting(raw)
+    // Cut trailing future-stage or prohibition clauses so "P1 已归档（待启动 P2）" extracts P1, not P2.
+    .replace(/(?:待启动|暂不启动|未启动|尚未启动|不启动|不开启|前置停点)[\s\S]*$/i, '')
+    .replace(/保留(?:全部)?\s*P0\/P1[\s\S]*$/i, '');
+  const matches = [...cleaned.matchAll(/\b(P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?)\b/g)].map((m) => m[1]);
+  if (matches.length === 0) return null;
+  // Prefer non-P0 phase if P0 is mentioned alongside a higher stage (e.g., "P0 原型与 P1").
+  const nonP0 = matches.find((m) => m !== 'P0');
+  return nonP0 ?? matches[0];
+}
+
+function tdExtractCandidate(raw: string): { candidateNum: number; rev: number | null } | null {
+  const cleaned = stripMarkdownFormatting(raw);
+  const m = cleaned.match(TD_CANDIDATE_RE);
+  if (!m) return null;
+  return {
+    candidateNum: Number(m[1]),
+    rev: m[2] ? Number(m[2]) : null,
+  };
+}
+
+function tdClassifyClauseStates(raw: string): Set<TdStateKind> {
+  const out = new Set<TdStateKind>();
+  const cleaned = stripMarkdownFormatting(raw);
+  const clauses = cleaned
+    .split(/[。；;\n]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const c of clauses) {
+    // Ignore clauses framed strictly in past/historical tense or citing archived prior baseline dates.
+    if (/^(?:此前|曾|历史|过往)|曾停在|此前待负责人|历史退回|已于\s*[0-9a-f]{7,40}\s*验收归档/.test(c)) {
+      continue;
+    }
+
+    const isAwaitingOwner =
+      /(?:待负责人(?:最终)?裁决|停在负责人裁决之前|停在[^。；;\n]{0,28}待负责人裁决|等待负责人[^。；;\n]{0,24}裁决|请(?:项目)?负责人[^。；;\n]{0,80}(?:决定|裁决)[^。；;\n]{0,48}(?:接受|补验|退回))/i.test(
+        c,
+      ) && !/已由负责人接受/.test(c);
+    if (isAwaitingOwner) {
+      out.add('awaiting_owner');
+    }
+
+    const isAcceptedArchived =
+      /(?:已验收归档|已限定接受归档|限定接受归档|已由负责人接受(?:归档)?|负责人已?接受(?!\s*[、或/]\s*(?:补验|退回))|阶段已归档(?:停止)?|完成\s*P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*阶段归档|完成归档)/.test(
+        c,
+      ) &&
+      !/(?:尚未归档|未归档|未接受|尚未接受|不得[^。；;\n]*?等同于[^。；;\n]*?已接受|待负责人裁决|停在负责人裁决之前|请(?:项目)?负责人[^。；;\n]*?(?:决定|裁决))/.test(
+        c,
+      );
+    if (isAcceptedArchived) {
+      out.add('accepted_archived');
+    }
+
+    const isAwaitingVerification =
+      /(?:待独立复验|待独立验收|待复验)/.test(c) &&
+      !/(?:已通过独立复验|独立复验通过|独立复验结论\s*ACCEPT|曾待复验)/i.test(c);
+    if (isAwaitingVerification) {
+      out.add('awaiting_verification');
+    }
+
+    const isRejected =
+      /(?:当前候选[^。；;\n]{0,16}已退回|独立复验退回|结论\s*REJECT|已退回)/i.test(c) &&
+      !/(?:历史退回|曾退回|接受[、或/]补验[、或/]退回|接受[、或/]退回)/.test(c);
+    if (isRejected) {
+      out.add('rejected');
+    }
+
+    const isInProgress =
+      /(?:当前开发中|正在开发|开发中|进行中|实施中|修复中)/.test(c) &&
+      !/(?:未启动|暂不启动|不启动|已完成|已归档|待负责人裁决|独立复验通过)/.test(c);
+    if (isInProgress) {
+      out.add('in_progress');
+    }
+  }
+  return out;
+}
+
+function tdPickSingleState(states: Set<TdStateKind>): { state: TdStateKind | null; conflict: boolean } {
+  const hasAcc = states.has('accepted_archived');
+  const hasOwner = states.has('awaiting_owner');
+  const hasVer = states.has('awaiting_verification');
+  const hasRej = states.has('rejected');
+  const hasProg = states.has('in_progress');
+
+  // Accepted/archived is mutually exclusive with awaiting_owner / awaiting_verification / rejected / in_progress.
+  if (hasAcc && (hasOwner || hasVer || hasRej || hasProg)) {
+    return { state: null, conflict: true };
+  }
+  if (hasOwner && (hasVer || hasRej)) {
+    return { state: null, conflict: true };
+  }
+  if (hasAcc) return { state: 'accepted_archived', conflict: false };
+  if (hasOwner) return { state: 'awaiting_owner', conflict: false };
+  if (hasVer) return { state: 'awaiting_verification', conflict: false };
+  if (hasRej) return { state: 'rejected', conflict: false };
+  if (hasProg) return { state: 'in_progress', conflict: false };
+  return { state: null, conflict: false };
+}
+
 function evaluateTraceDeskProject(
   batch: ProjectReadBatch,
   projectName: string,
@@ -1427,193 +1562,973 @@ function evaluateTraceDeskProject(
     };
   }
 
-  const h1 = handoffDoc.sections.find((s) => s.level === 1);
+  // 1. Classify H1 and H2 sections structurally (strictly excluding non-authoritative zones, code blocks & blockquotes).
+  const h1 = handoffDoc.sections.find((s) => s.level === 1) ?? null;
+  const h1Line = h1?.lineStart ?? 1;
   const h1Text = stripMarkdownFormatting(h1?.title ?? '');
-  const ownerDecisionSec = findSection(handoffDoc, { headingPattern: /负责人裁决与\s*P1\s*归档结论/i, excludeNonAuthoritative: true });
-  const nextSec = findSection(handoffDoc, { headingPattern: /下一项操作与停点/i, excludeNonAuthoritative: true });
+  const h1Tail = h1Text.replace(/^TraceDesk\s*当前交接\s*[｜|—:\-]\s*/i, '').trim();
+  const h1MetaText = h1
+    ? h1.paragraphs.map((p) => stripMarkdownFormatting(p.text)).join(' ')
+    : '';
+  const h1MetaLine = h1?.paragraphs[0]?.lineStart ?? h1Line;
 
-  const allAuthText = handoffDoc.sections
-    .filter((s) => !s.isNonAuthoritativeZone)
-    .map((s) =>
-      [s.title, ...s.paragraphs.map((p) => p.text), ...s.bullets.map((b) => b.text)].join('\n'),
-    )
-    .join('\n');
+  const h2AuthSections = handoffDoc.sections.filter((s) => s.level === 2 && !s.isNonAuthoritativeZone);
+  const historicalArchiveSections: MarkdownSection[] = [];
+  const visionSections: MarkdownSection[] = [];
+  const artifactSections: MarkdownSection[] = [];
+  const fileIdentitySections: MarkdownSection[] = [];
+  const evidenceSections: MarkdownSection[] = [];
+  let nextSec: MarkdownSection | null = null;
+  const activeStatusSections: MarkdownSection[] = [];
 
-  const isArchivedAccepted = Boolean(
-    ownerDecisionSec && /负责人\*\*接受\*\*|负责人接受|已验收归档/.test(
-      [ownerDecisionSec.title, ...ownerDecisionSec.paragraphs.map((p) => p.text), ...ownerDecisionSec.bullets.map((b) => b.text)].join(' '),
-    ),
-  );
-  const isAwaitingOwner =
-    !isArchivedAccepted && /待负责人裁决|停在负责人裁决之前/.test(allAuthText);
+  for (const s of h2AuthSections) {
+    const t = stripMarkdownFormatting(s.title);
+    if (/已归档历史基线|历史基线|过往阶段/.test(t)) {
+      historicalArchiveSections.push(s);
+    } else if (/愿景与长期定位|长期定位/.test(t)) {
+      visionSections.push(s);
+    } else if (/打包产物身份/.test(t)) {
+      artifactSections.push(s);
+    } else if (/文件身份/.test(t)) {
+      fileIdentitySections.push(s);
+    } else if (/依据与核对/.test(t)) {
+      evidenceSections.push(s);
+    } else if (/下一项操作与停点|下一步与停点|下一项.*停点/.test(t)) {
+      nextSec = s;
+    } else {
+      activeStatusSections.push(s);
+    }
+  }
 
-  // Extract tested code commit (`8eb7e6b`) separately from reading commit & Candidate #2 (`b4cc808`).
-  const c3CodeMatch = allAuthText.match(/候选\s*#3[^。\n]*?代码提交\s*`([0-9a-f]{7,40})`/i);
-  if (c3CodeMatch) {
-    versionContext.identities.push({
-      role: 'tested_commit',
-      label: 'P1 候选 #3 rev 2 受测代码提交',
-      value: c3CodeMatch[1],
-      origin: 'project_record',
-      note: '独立复验给出 ACCEPT 结论所对应的冻结代码提交。',
-      citation: makeCitation(handoffFile, handoffDoc, 'docs/CURRENT_HANDOFF.md', 1, Math.min(20, handoffDoc.lines.length), 'project_record'),
+  // 2. Parse H1 title and H1 metadata line (separating past archived clauses from active round metadata).
+  const h1Phase = tdExtractPrimaryPhase(h1Tail);
+  const h1Cand = tdExtractCandidate(h1Tail);
+  const h1States = tdClassifyClauseStates(h1Tail);
+  const h1StatePicked = tdPickSingleState(h1States);
+
+  const historicalArchives: TdHistoricalArchive[] = [];
+  const addHistoricalArchive = (item: TdHistoricalArchive) => {
+    const existing = historicalArchives.find((h) => h.phase === item.phase);
+    if (!existing) {
+      historicalArchives.push(item);
+    } else {
+      if (!existing.archiveCommit && item.archiveCommit) existing.archiveCommit = item.archiveCommit;
+      if (!existing.codeCommit && item.codeCommit) existing.codeCommit = item.codeCommit;
+      if (existing.candidateNum === null && item.candidateNum !== null) {
+        existing.candidateNum = item.candidateNum;
+        existing.rev = item.rev;
+      }
+    }
+  };
+
+  let metaPhase: string | null = null;
+  let metaCand: { candidateNum: number; rev: number | null } | null = null;
+  let metaCodeCommit: { hash: string; line: number } | null = null;
+  let metaVerifyVerdict: string | null = null;
+
+  if (h1MetaText) {
+    // Split metadata parentheses / bullet separators cleanly.
+    const metaSegments = h1MetaText
+      .split(/[·（()）]+/)
+      .map((seg) => seg.trim())
+      .filter(Boolean);
+    for (const seg of metaSegments) {
+      const pastArchMatch = seg.match(
+        /\b(P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?)\s*已于\s*`?([0-9a-f]{7,40})`?\s*验收归档/i,
+      );
+      if (pastArchMatch) {
+        addHistoricalArchive({
+          phase: pastArchMatch[1],
+          candidateNum: null,
+          rev: null,
+          archiveCommit: pastArchMatch[2],
+          codeCommit: null,
+          line: h1MetaLine,
+          summary: seg,
+        });
+        continue;
+      }
+      if (/已合入远端|接手约定|产品蓝图|愿景|系统设计|复核契约|换机|第\s*\d+\s*版|^\d{4}-\d{2}-\d{2}$/.test(seg)) {
+        continue;
+      }
+      const p = tdExtractPrimaryPhase(seg);
+      const c = tdExtractCandidate(seg);
+      if (p && !metaPhase) metaPhase = p;
+      if (c && (!metaCand || (metaCand.rev === null && c.rev !== null))) {
+        metaCand = c;
+      }
+      const cm = seg.match(TD_CODE_COMMIT_RE);
+      if (cm && !metaCodeCommit) {
+        metaCodeCommit = { hash: cm[1], line: h1MetaLine };
+      }
+      const vm = seg.match(/独立复验(?:结论(?:为)?)?\s*(ACCEPT|REJECT)/i);
+      if (vm && !metaVerifyVerdict) metaVerifyVerdict = vm[1].toUpperCase();
+    }
+  }
+
+  // 3. Parse dedicated historical archive sections (e.g., "## 已归档历史基线（P1 候选 #3 rev 2 · 35ba83a）").
+  for (const sec of historicalArchiveSections) {
+    const titleClean = stripMarkdownFormatting(sec.title);
+    const bodyClean = [
+      titleClean,
+      ...sec.paragraphs.map((p) => stripMarkdownFormatting(p.text)),
+      ...sec.bullets.map((b) => stripMarkdownFormatting(b.text)),
+    ].join(' ');
+    const phase = tdExtractPrimaryPhase(titleClean) ?? tdExtractPrimaryPhase(bodyClean);
+    if (!phase) continue;
+    const cand = tdExtractCandidate(titleClean) ?? tdExtractCandidate(bodyClean);
+    const titleCommitMatch = titleClean.match(/\b([0-9a-f]{7,40})\b/i);
+    const mainCommitMatch = bodyClean.match(/main[^0-9a-f]{0,12}([0-9a-f]{7,40})/i);
+    const codeMatch = bodyClean.match(TD_CODE_COMMIT_RE);
+    addHistoricalArchive({
+      phase,
+      candidateNum: cand?.candidateNum ?? null,
+      rev: cand?.rev ?? null,
+      archiveCommit: titleCommitMatch?.[1] ?? mainCommitMatch?.[1] ?? null,
+      codeCommit: codeMatch?.[1] ?? null,
+      line: sec.lineStart,
+      summary: titleClean,
     });
   }
 
-  // Always check & preserve the Candidate #2 30-min soak attribution boundary!
-  if (/30\s*分钟|1815\.6/.test(allAuthText)) {
-    const soakLine = handoffDoc.lines.findIndex((l) => /30\s*分钟|1815\.6/.test(l)) + 1;
-    gaps.push({
-      id: 'tracedesk:c2-soak-boundary',
-      kind: 'scope_limitation',
-      severity: 'info',
-      title: '历史性能数据边界：30 分钟长测仅属于候选 #2 (b4cc808)',
-      reason: '候选 #3 rev 2 未重跑 30 分钟空闲长测，候选 #2 的内存与 CPU 性能数据仅作历史参考，绝不归入候选 #3。',
+  // 4. Parse active status sections & next-steps section, separating historical rejections from active subject/state.
+  const bodySignals: {
+    states: Set<TdStateKind>;
+    stateLine: number | null;
+    phase: string | null;
+    phaseLine: number | null;
+    cand: { candidateNum: number; rev: number | null; line: number } | null;
+    codeCommit: { hash: string; line: number } | null;
+    verifyVerdict: string | null;
+    subjectConflicts: string[];
+    conflictLine: number | null;
+  } = {
+    states: new Set<TdStateKind>(),
+    stateLine: null,
+    phase: null,
+    phaseLine: null,
+    cand: null,
+    codeCommit: null,
+    verifyVerdict: null,
+    subjectConflicts: [],
+    conflictLine: null,
+  };
+  let activeDecisionSec: MarkdownSection | null = null;
+  let activeScopeBulletText: string | null = null;
+  let activeStopBullet: { text: string; line: number } | null = null;
+  const historicalRejections: TdHistoricalRejection[] = [];
+
+  const isKnownLimitationBullet = (clean: string): boolean =>
+    /^(?:候选\s*#\d+\s*未重跑\s*30\s*分钟|原生桌面交互|系统休眠|物理断电|超长路径|本地灾难恢复|未接入真实项目)/.test(clean);
+
+  const isHistoricalRejectionBullet = (clean: string, sectionHasNewerActiveCand: boolean): boolean => {
+    const head = clean.slice(0, 100);
+    if (/^历史退回/.test(head)) return true;
+    const isRejectedCandLead =
+      /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+(?:\s*rev\s*\d+)?[^。\n]{0,80}(?:已退回|独立复验退回|定向补验退回|结论\s*REJECT)/i.test(
+        head,
+      );
+    if (!isRejectedCandLead) return false;
+    if (sectionHasNewerActiveCand) return true;
+    // If H1 (or H1 meta) explicitly names a DIFFERENT candidate number or higher rev, this rejected bullet is historical.
+    const rc = tdExtractCandidate(head);
+    const refCand = h1Cand ?? metaCand;
+    if (rc && refCand) {
+      if (rc.candidateNum !== refCand.candidateNum) return true;
+      if (rc.rev !== null && refCand.rev !== null && rc.rev < refCand.rev) return true;
+      // Same candidate & rev as H1 with NO newer non-rejected bullet in this section -> treat as active REJECTED signal!
+      return false;
+    }
+    return false;
+  };
+
+  const isBackgroundBullet = (clean: string): boolean =>
+    /^(?:交付目标|验收范围|打包与发布策略|保留的已知限制|已知限制|候选演进(?:（[^）]*）)?)[：:]/.test(clean) ||
+    isKnownLimitationBullet(clean);
+
+  const recordActiveLineSignals = (
+    clean: string,
+    line: number,
+    sectionPhaseHint: string | null,
+    priority: 'high' | 'normal',
+    checkInternalConflict = false,
+  ) => {
+    const states = tdClassifyClauseStates(clean);
+    for (const st of states) {
+      bodySignals.states.add(st);
+      if (bodySignals.stateLine === null) bodySignals.stateLine = line;
+    }
+
+    const linePhase = tdExtractPrimaryPhase(clean);
+    const lineCand = tdExtractCandidate(clean);
+    const hasSubjectContext =
+      priority === 'high' ||
+      states.size > 0 ||
+      /(?:^裁决[：:]|^停点[：:]|^当前状态[：:]|决定对|独立复验|负责人)/.test(clean);
+
+    if (hasSubjectContext) {
+      if (linePhase) {
+        if (!bodySignals.phase) {
+          bodySignals.phase = linePhase;
+          bodySignals.phaseLine = line;
+        } else if (checkInternalConflict && linePhase !== bodySignals.phase) {
+          bodySignals.subjectConflicts.push(
+            `生效正文前后阶段不一致（${bodySignals.phase} vs ${linePhase}）。`,
+          );
+          if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
+        }
+      }
+      if (lineCand) {
+        if (
+          !bodySignals.cand ||
+          (bodySignals.cand.candidateNum === lineCand.candidateNum && bodySignals.cand.rev === null && lineCand.rev !== null)
+        ) {
+          bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
+        } else if (checkInternalConflict && lineCand.candidateNum !== bodySignals.cand.candidateNum) {
+          bodySignals.subjectConflicts.push(
+            `生效正文前后候选编号不一致（候选 #${bodySignals.cand.candidateNum} vs 候选 #${lineCand.candidateNum}）。`,
+          );
+          if (bodySignals.conflictLine === null) bodySignals.conflictLine = line;
+        }
+      }
+      const cm = clean.match(TD_CODE_COMMIT_RE);
+      if (cm && !bodySignals.codeCommit) {
+        bodySignals.codeCommit = { hash: cm[1], line };
+      }
+      const vm = clean.match(/独立复验(?:结论(?:为)?)?\s*(ACCEPT|REJECT)/i);
+      if (vm && !bodySignals.verifyVerdict) {
+        bodySignals.verifyVerdict = vm[1].toUpperCase();
+      }
+    }
+
+    // If a bullet starts with active candidate marker (e.g., "候选 #2（本地提交 f746bc5...）") and wasn't rejected, capture it!
+    if (/^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(clean) && lineCand) {
+      const effectivePhase = linePhase ?? sectionPhaseHint;
+      if (effectivePhase && !bodySignals.phase) {
+        bodySignals.phase = effectivePhase;
+        bodySignals.phaseLine = line;
+      }
+      if (!bodySignals.cand) {
+        bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
+      } else if (bodySignals.cand.candidateNum === lineCand.candidateNum && bodySignals.cand.rev === null && lineCand.rev !== null) {
+        bodySignals.cand = { candidateNum: lineCand.candidateNum, rev: lineCand.rev, line };
+      }
+      const cm = clean.match(TD_CODE_COMMIT_RE);
+      if (cm && !bodySignals.codeCommit) {
+        bodySignals.codeCommit = { hash: cm[1], line };
+      }
+      const vm = clean.match(/独立复验(?:结论(?:为)?)?\s*(ACCEPT|REJECT)/i);
+      if (vm && !bodySignals.verifyVerdict) {
+        bodySignals.verifyVerdict = vm[1].toUpperCase();
+      }
+    }
+  };
+
+  for (const sec of activeStatusSections) {
+    const titleClean = stripMarkdownFormatting(sec.title);
+    const secPhase = tdExtractPrimaryPhase(titleClean);
+    const secStates = tdClassifyClauseStates(titleClean);
+    const isDecisionHeading = /负责人裁决|归档结论|验收归档|当前状态|演进与当前状态/.test(titleClean);
+    if (isDecisionHeading && !activeDecisionSec) {
+      activeDecisionSec = sec;
+    }
+    if (secPhase && !bodySignals.phase && isDecisionHeading) {
+      bodySignals.phase = secPhase;
+      bodySignals.phaseLine = sec.lineStart;
+    }
+    for (const st of secStates) {
+      bodySignals.states.add(st);
+      if (bodySignals.stateLine === null) bodySignals.stateLine = sec.lineStart;
+    }
+
+    // Pre-scan whether this section contains a non-rejected candidate bullet so prior rejected bullets are unambiguously historical.
+    const sectionHasNonRejectedCand = sec.bullets.some((b) => {
+      const head = stripMarkdownFormatting(b.text).slice(0, 100);
+      return (
+        /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*)?候选\s*#\d+/i.test(head) &&
+        !/(?:已退回|独立复验退回|定向补验退回|结论\s*REJECT)/i.test(head) &&
+        !isKnownLimitationBullet(head)
+      );
+    });
+
+    for (const p of sec.paragraphs) {
+      const clean = stripMarkdownFormatting(p.text);
+      recordActiveLineSignals(clean, p.lineStart, secPhase, 'normal');
+    }
+
+    for (const b of sec.bullets) {
+      const clean = stripMarkdownFormatting(b.text);
+      if (/^验收范围[：:]/.test(clean) && !activeScopeBulletText) {
+        activeScopeBulletText = clean;
+        continue;
+      }
+      if (/^停点[：:]/.test(clean)) {
+        if (!activeStopBullet) activeStopBullet = { text: clean, line: b.line };
+        recordActiveLineSignals(clean, b.line, secPhase, 'normal', true);
+        continue;
+      }
+      if (isHistoricalRejectionBullet(clean, sectionHasNonRejectedCand)) {
+        const rc = tdExtractCandidate(clean);
+        if (rc) {
+          const rCommit = clean.match(TD_CODE_COMMIT_RE)?.[1] ?? null;
+          historicalRejections.push({
+            phase: tdExtractPrimaryPhase(clean) ?? secPhase,
+            candidateNum: rc.candidateNum,
+            rev: rc.rev,
+            commit: rCommit,
+            line: b.line,
+            summary: clean.slice(0, 140),
+          });
+        }
+        continue;
+      }
+      if (isBackgroundBullet(clean)) {
+        continue;
+      }
+      const isPrimaryRuling = /^(?:裁决|当前状态|当前结论)[：:]/.test(clean);
+      recordActiveLineSignals(clean, b.line, secPhase, isPrimaryRuling ? 'high' : 'normal', isPrimaryRuling);
+    }
+  }
+
+  // Also parse `## 下一项操作与停点` for stop points, responsible role, and active ruling target!
+  let nextFirstRulingBullet: { text: string; line: number } | null = null;
+  if (nextSec) {
+    for (const b of nextSec.bullets) {
+      const clean = stripMarkdownFormatting(b.text);
+      stopPoints.push({
+        id: `tracedesk:stop:${b.line}`,
+        text: clean,
+        scope: 'docs/CURRENT_HANDOFF.md',
+        origin: 'project_record',
+        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${b.line}`, b.line, b.line, 'project_record')],
+      });
+      // Ignore pure future-stage prohibition / planning bullets when extracting current active subject.
+      const isFutureOnlyBullet = /^(?:P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?\s*(?:前置停点|将先开展|暂不启动)|未经(?:明确)?授权|不合入|不推送)/.test(
+        clean,
+      );
+      if (!isFutureOnlyBullet) {
+        if (!nextFirstRulingBullet) nextFirstRulingBullet = { text: clean, line: b.line };
+        recordActiveLineSignals(clean, b.line, null, 'normal', true);
+      }
+    }
+    for (const p of nextSec.paragraphs) {
+      const clean = stripMarkdownFormatting(p.text);
+      recordActiveLineSignals(clean, p.lineStart, null, 'normal', true);
+    }
+  } else if (activeStopBullet) {
+    stopPoints.push({
+      id: `tracedesk:stop:${activeStopBullet.line}`,
+      text: activeStopBullet.text,
+      scope: 'docs/CURRENT_HANDOFF.md',
       origin: 'project_record',
       citations: [
-        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${soakLine || 1}`, soakLine || 1, soakLine || 1, 'project_record'),
+        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${activeStopBullet.line}`, activeStopBullet.line, activeStopBullet.line, 'project_record'),
       ],
     });
   }
 
-  if (isArchivedAccepted && ownerDecisionSec) {
-    // 35ba83a state: P1 accepted with limited scope & archived; P2 NOT started coding!
-    const scopeBullet = ownerDecisionSec.bullets.find((b) => /验收范围/.test(b.text));
-    const stopBullet = ownerDecisionSec.bullets.find((b) => /停点/.test(b.text));
+  // Check artifact section heading as fallback for rev / frozen code commit if matching current candidate.
+  let artifactCand: { candidateNum: number; rev: number | null } | null = null;
+  let artifactCodeCommit: { hash: string; line: number } | null = null;
+  for (const sec of artifactSections) {
+    const titleClean = stripMarkdownFormatting(sec.title);
+    const ac = tdExtractCandidate(titleClean);
+    const am = titleClean.match(TD_CODE_COMMIT_RE);
+    if (ac && !artifactCand) artifactCand = ac;
+    if (am && !artifactCodeCommit) artifactCodeCommit = { hash: am[1], line: sec.lineStart };
+  }
 
-    if (nextSec) {
-      for (const b of nextSec.bullets) {
-        stopPoints.push({
-          id: `tracedesk:stop:${b.line}`,
-          text: stripMarkdownFormatting(b.text),
-          scope: 'docs/CURRENT_HANDOFF.md',
-          origin: 'project_record',
-          citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${b.line}`, b.line, b.line, 'project_record')],
-        });
-      }
-    } else if (stopBullet) {
-      stopPoints.push({
-        id: `tracedesk:stop:${stopBullet.line}`,
-        text: stripMarkdownFormatting(stopBullet.text),
-        scope: 'docs/CURRENT_HANDOFF.md',
+  // 5. Cross-check H1 vs Active Body (and internal active body) for conflicts!
+  const bodyStatePicked = tdPickSingleState(bodySignals.states);
+  const conflicts: string[] = [...bodySignals.subjectConflicts];
+
+  if (h1StatePicked.conflict) {
+    conflicts.push(`标题「${h1Text}」自身同时包含互相矛盾的状态表述。`);
+  }
+  if (bodyStatePicked.conflict) {
+    conflicts.push('交接生效正文同时声明已验收归档与待裁决/进行中等矛盾状态。');
+  }
+  if (
+    h1StatePicked.state &&
+    bodyStatePicked.state &&
+    h1StatePicked.state !== bodyStatePicked.state
+  ) {
+    conflicts.push(
+      `交接标题状态（${h1StatePicked.state}）与生效正文状态（${bodyStatePicked.state}）矛盾。`,
+    );
+  }
+  if (h1Phase && bodySignals.phase && h1Phase !== bodySignals.phase) {
+    conflicts.push(`交接标题阶段（${h1Phase}）与生效正文阶段（${bodySignals.phase}）不一致。`);
+  }
+  if (h1Cand && bodySignals.cand && h1Cand.candidateNum !== bodySignals.cand.candidateNum) {
+    conflicts.push(
+      `交接标题候选编号（候选 #${h1Cand.candidateNum}）与生效正文候选编号（候选 #${bodySignals.cand.candidateNum}）不一致。`,
+    );
+  }
+
+  if (conflicts.length > 0) {
+    const conflictLine =
+      bodySignals.conflictLine ?? bodySignals.phaseLine ?? bodySignals.stateLine ?? activeDecisionSec?.lineStart ?? nextSec?.lineStart ?? 1;
+    const conflictCitations = [
+      makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · H1 (L${h1Line})`, h1Line, h1Line, 'project_record'),
+      makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · 正文冲突位置 (L${conflictLine})`, conflictLine, conflictLine, 'project_record'),
+    ];
+    gaps.push({
+      id: 'tracedesk:h1-body-conflict',
+      kind: 'cross_source_conflict',
+      severity: 'blocker',
+      title: '交接标题与生效正文冲突，已停止自动生成裁决对象',
+      reason: conflicts.join(' '),
+      origin: 'rule_derivation',
+      citations: conflictCitations,
+    });
+    confirmationPrompts.push({
+      fieldKey: 'tracedesk:h1-body-conflict',
+      kind: 'ambiguous_source',
+      title: '需人工核对交接标题与正文冲突',
+      detail: `${conflicts.join(' ')} 请核对 docs/CURRENT_HANDOFF.md 原文后再确认当前阶段与候选对象。`,
+      boundPaths: ['docs/CURRENT_HANDOFF.md'],
+      suggestedChoices: [
+        { choice: 'undecided', label: '暂不决定（先核对原文）' },
+        { choice: 'defer', label: '暂缓处理' },
+      ],
+    });
+    return {
+      profile: 'tracedesk',
+      sourceClass,
+      projectName,
+      checkedAt,
+      versionContext,
+      stage: {
+        stageId: null,
+        title: 'TraceDesk 交接标题与正文冲突，依据待核',
+        projectWording: h1Text || '标题与正文冲突',
+        status: 'ambiguous',
+        origin: 'rule_derivation',
+        summary: `${conflicts.join(' ')} 已停止自动生成裁决对象与推进建议，请展开依据人工核对原文。`,
+        stages: [],
+        citations: conflictCitations,
+      },
+      currentTasks: [],
+      noActiveTaskReason: '交接标题与生效正文存在冲突，已停止自动推断活跃任务或裁决对象。',
+      nextOwnerRole: {
+        value: null,
+        display: '依据冲突，需人工核对原文',
+        origin: 'rule_derivation',
+        citations: conflictCitations,
+      },
+      nextSteps: [
+        {
+          id: 'tracedesk:resolve-h1-body-conflict',
+          kind: 'blocked_prerequisite',
+          title: '先修正或核实交接标题与正文冲突',
+          minimumAction: `核对 docs/CURRENT_HANDOFF.md 第 ${h1Line} 行标题与第 ${conflictLine} 行生效正文，消除阶段/候选号或状态矛盾后再作裁决。`,
+          responsibleRole: '项目负责人',
+          preconditions: conflicts,
+          origin: 'rule_derivation',
+          status: 'ambiguous',
+          citations: conflictCitations,
+        },
+      ],
+      stopPoints,
+      gaps,
+      localObservations,
+      confirmationPrompts,
+      hasBlockingConflict: true,
+      promotionBlockedReason: `交接标题与生效正文冲突：${conflicts.join(' ')}`,
+    };
+  }
+
+  // 6. Merge coherent current subject & state from H1, H1 metadata, active body, and matching artifact heading.
+  const currentState: TdStateKind | null = h1StatePicked.state ?? bodyStatePicked.state;
+  const currentPhase = h1Phase ?? bodySignals.phase ?? metaPhase;
+  const candidateNum = h1Cand?.candidateNum ?? bodySignals.cand?.candidateNum ?? metaCand?.candidateNum ?? null;
+  let candidateRev = h1Cand?.rev ?? bodySignals.cand?.rev ?? metaCand?.rev ?? null;
+  if (
+    candidateRev === null &&
+    artifactCand &&
+    (candidateNum === null || artifactCand.candidateNum === candidateNum) &&
+    artifactCand.rev !== null
+  ) {
+    candidateRev = artifactCand.rev;
+  }
+  let currentCodeCommit = bodySignals.codeCommit ?? metaCodeCommit ?? null;
+  if (
+    !currentCodeCommit &&
+    artifactCodeCommit &&
+    (!artifactCand || candidateNum === null || artifactCand.candidateNum === candidateNum)
+  ) {
+    currentCodeCommit = artifactCodeCommit;
+  }
+  const verifyVerdict = bodySignals.verifyVerdict ?? metaVerifyVerdict;
+  const subjectLabel = tdFormatSubject(currentPhase, candidateNum, candidateRev);
+
+  // Guard against missing key identity: never fabricate "P1 候选 #3" when phase or ruling target is absent!
+  const missingIdentityForRuling =
+    currentState !== null &&
+    (!currentPhase ||
+      ((currentState === 'awaiting_owner' || currentState === 'accepted_archived') &&
+        candidateNum === null &&
+        !currentCodeCommit));
+
+  if (missingIdentityForRuling) {
+    const idGapCitations = [
+      makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · H1 (L${h1Line})`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record'),
+    ];
+    gaps.push({
+      id: 'tracedesk:missing-key-identity',
+      kind: 'missing_material',
+      severity: 'warn',
+      title: '缺少关键阶段或候选身份，依据待核',
+      reason: `文档包含状态标记（${currentState}），但未在标题或生效正文中明确当前阶段编号与候选标识，无法安全生成裁决对象，绝不套用旧阶段默认值。`,
+      origin: 'rule_derivation',
+      citations: idGapCitations,
+    });
+    confirmationPrompts.push({
+      fieldKey: 'tracedesk:missing-identity',
+      kind: 'ambiguous_source',
+      title: '缺少关键阶段/候选身份，需人工核对',
+      detail: 'docs/CURRENT_HANDOFF.md 未写明当前裁决对应的阶段编号或候选编号，请先人工核对原文。',
+      boundPaths: ['docs/CURRENT_HANDOFF.md'],
+      suggestedChoices: [
+        { choice: 'undecided', label: '暂不决定（先补充或核对原文）' },
+        { choice: 'defer', label: '暂缓' },
+      ],
+    });
+    return {
+      profile: 'tracedesk',
+      sourceClass,
+      projectName,
+      checkedAt,
+      versionContext,
+      stage: {
+        stageId: null,
+        title: `${h1Tail || 'TraceDesk 状态'}（缺少关键阶段/候选身份，依据待核）`,
+        projectWording: h1Text || '缺少关键身份',
+        status: 'ambiguous',
+        origin: 'rule_derivation',
+        summary: '当前交接缺少明确的阶段编号或候选身份，无法确认具体裁决对象，请展开依据人工核对。',
+        stages: [],
+        citations: idGapCitations,
+      },
+      currentTasks: [],
+      noActiveTaskReason: '当前交接缺少关键阶段或候选身份，不自动推断裁决对象。',
+      nextOwnerRole: {
+        value: null,
+        display: '未指定（缺少关键阶段/候选身份）',
+        origin: 'rule_derivation',
+        citations: idGapCitations,
+      },
+      nextSteps: [
+        {
+          id: 'tracedesk:clarify-identity',
+          kind: 'unclear',
+          title: '先核实当前交接对应的阶段与候选身份',
+          minimumAction: '检查 docs/CURRENT_HANDOFF.md 标题与生效正文，补充或核对明确阶段号、候选编号与冻结代码提交后再作裁决。',
+          responsibleRole: null,
+          preconditions: ['当前交接缺少明确阶段或候选标识'],
+          origin: 'rule_derivation',
+          status: 'ambiguous',
+          citations: idGapCitations,
+        },
+      ],
+      stopPoints,
+      gaps,
+      localObservations,
+      confirmationPrompts,
+      hasBlockingConflict: false,
+      promotionBlockedReason: null,
+    };
+  }
+
+  // 7. Record separated version identities (current tested_commit + historical archived baselines).
+  if (currentCodeCommit && subjectLabel) {
+    versionContext.identities.push({
+      role: 'tested_commit',
+      label:
+        currentState === 'accepted_archived'
+          ? `${subjectLabel} 已归档受测代码提交`
+          : `${subjectLabel} 受测代码提交`,
+      value: currentCodeCommit.hash,
+      origin: 'project_record',
+      note:
+        verifyVerdict === 'ACCEPT'
+          ? `对应 ${subjectLabel} 独立复验 ACCEPT 结论的冻结代码提交（与当前阅读版本分开记录）。`
+          : `对应 ${subjectLabel} 在当前交接中声明的代码提交（与当前阅读版本分开记录）。`,
+      citation: makeCitation(
+        handoffFile,
+        handoffDoc,
+        `docs/CURRENT_HANDOFF.md · L${currentCodeCommit.line}`,
+        currentCodeCommit.line,
+        currentCodeCommit.line,
+        'project_record',
+      ),
+    });
+  }
+
+  for (const hist of historicalArchives) {
+    if (hist.phase === currentPhase) continue;
+    const histLabel = tdFormatSubject(hist.phase, hist.candidateNum, hist.rev) ?? hist.phase;
+    const val = hist.archiveCommit ?? hist.codeCommit;
+    if (val) {
+      versionContext.identities.push({
+        role: 'signoff_commit',
+        label: `历史已归档基线（${histLabel}）`,
+        value: val,
         origin: 'project_record',
-        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${stopBullet.line}`, stopBullet.line, stopBullet.line, 'project_record')],
+        note: `${histLabel} 历史归档记录${hist.codeCommit && hist.codeCommit !== val ? `（冻结代码 ${hist.codeCommit}）` : ''}，不属于当前活跃候选。`,
+        citation: makeCitation(
+          handoffFile,
+          handoffDoc,
+          `docs/CURRENT_HANDOFF.md · L${hist.line}`,
+          hist.line,
+          hist.line,
+          'project_record',
+        ),
       });
     }
+  }
 
-    nextSteps.push({
-      id: 'tracedesk:p2-planning-first',
-      kind: 'optional_suggestion',
-      title: 'P2 前置步骤：先开展独立产品规划与真实工程需求分析（暂不启动功能开发）',
-      minimumAction: '先明确真实项目只读范围、材料格式契约、签署权边界与价值对照指标，经负责人确认规划后再安排 P2 实现。',
-      responsibleRole: '项目负责人',
-      preconditions: ['P1 已验收归档停止', '不得从 P2 规划表述推断 P2 已开工'],
+  // Record prior rejected candidates as explicit historical context (never confused with current target).
+  const priorRejected = historicalRejections.filter(
+    (r) => !(r.candidateNum === candidateNum && (r.rev ?? null) === (candidateRev ?? null)),
+  );
+  if (priorRejected.length > 0) {
+    const descList = priorRejected.map((r) => {
+      const lbl = tdFormatSubject(r.phase ?? currentPhase, r.candidateNum, r.rev) ?? `候选 #${r.candidateNum}`;
+      return r.commit ? `${lbl} (${r.commit})` : lbl;
+    });
+    gaps.push({
+      id: 'tracedesk:historical-rejections',
+      kind: 'scope_limitation',
+      severity: 'info',
+      title: '历史退回候选记录（不作为当前裁决对象）',
+      reason: `已记录历史退回候选：${descList.join('、')}；历次退回与修复证据保留可查，不与当前候选混淆。`,
       origin: 'project_record',
-      status: 'not_started',
+      citations: priorRejected.map((r) =>
+        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${r.line}`, r.line, r.line, 'project_record'),
+      ),
+    });
+  }
+
+  // 8. Check & preserve the P1 Candidate #2 (b4cc808) 30-min soak attribution boundary cleanly (citing the dedicated line!).
+  const authContentLines = handoffDoc.sections
+    .filter((s) => !s.isNonAuthoritativeZone)
+    .flatMap((s) => [
+      ...s.paragraphs.map((p) => ({ line: p.lineStart, text: stripMarkdownFormatting(p.text) })),
+      ...s.bullets.map((b) => ({ line: b.line, text: stripMarkdownFormatting(b.text) })),
+    ]);
+
+  const soakLineEntry =
+    authContentLines.find(
+      (entry) =>
+        /历史性能结果/.test(entry.text) && /(?:30\s*分钟|1815\.6|b4cc808)/.test(entry.text),
+    ) ??
+    authContentLines.find(
+      (entry) =>
+        /b4cc808/.test(entry.text) &&
+        /(?:30\s*分钟|1815\.6)/.test(entry.text) &&
+        !/自身隔离克隆|TraceDesk\s*自身/.test(entry.text),
+    ) ??
+    authContentLines.find(
+      (entry) =>
+        /(?:30\s*分钟|1815\.6)/.test(entry.text) &&
+        !/自身隔离克隆|TraceDesk\s*自身/.test(entry.text),
+    ) ??
+    null;
+
+  if (soakLineEntry) {
+    const targetRef = subjectLabel ?? currentPhase ?? '当前候选';
+    gaps.push({
+      id: 'tracedesk:c2-soak-boundary',
+      kind: 'scope_limitation',
+      severity: 'info',
+      title: '历史性能数据边界：30 分钟长测仅属于 P1 候选 #2 (b4cc808)',
+      reason: `P1 候选 #2（b4cc808）的 30 分钟空闲长测数据仅作 P1 候选 #2 历史参考，绝不归入 P1 候选 #3 或当前 ${targetRef}（${targetRef} 未执行 30 分钟长测）。`,
+      origin: 'project_record',
       citations: [
         makeCitation(
           handoffFile,
           handoffDoc,
-          `docs/CURRENT_HANDOFF.md · ${ownerDecisionSec.title} (L${ownerDecisionSec.lineStart})`,
-          ownerDecisionSec.lineStart,
-          ownerDecisionSec.lineEnd,
+          `docs/CURRENT_HANDOFF.md · L${soakLineEntry.line}`,
+          soakLineEntry.line,
+          soakLineEntry.line,
+          'project_record',
+        ),
+      ],
+    });
+  }
+
+  // 9. Discover explicitly mentioned future not-started phases (without marking parent phase of active stage as not_started!).
+  const futurePhaseMap = new Map<string, { line: number; wording: string }>();
+  const archivedPhaseSet = new Set(historicalArchives.map((h) => h.phase));
+  const futureSearchLines: { line: number; text: string }[] = [];
+  if (nextSec) {
+    for (const b of nextSec.bullets) futureSearchLines.push({ line: b.line, text: stripMarkdownFormatting(b.text) });
+    for (const p of nextSec.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+  }
+  if (activeStopBullet) futureSearchLines.push(activeStopBullet);
+  for (const vs of visionSections) {
+    for (const p of vs.paragraphs) futureSearchLines.push({ line: p.lineStart, text: stripMarkdownFormatting(p.text) });
+  }
+
+  for (const item of futureSearchLines) {
+    const patterns = [
+      /(?:未启动|尚未启动|暂不启动|不启动|不开启|待启动)[^。；;\n]{0,20}\b(P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?)\b/g,
+      /\b(P\d+(?:\.\d+)?(?:-[A-Z0-9]+)?)\b[^。；;\n]{0,24}(?:未启动|尚未启动|暂不启动|前置停点|先开展独立[^。；;\n]{0,16}规划)/g,
+    ];
+    for (const pat of patterns) {
+      let m: RegExpExecArray | null;
+      while ((m = pat.exec(item.text)) !== null) {
+        const fp = m[1];
+        if (fp === 'P0' || fp === currentPhase || archivedPhaseSet.has(fp)) continue;
+        if (currentPhase && tdIsParentPhaseOf(fp, currentPhase)) continue;
+        if (!futurePhaseMap.has(fp)) {
+          const isPlanningFirst = /规划/.test(item.text);
+          futurePhaseMap.set(fp, {
+            line: item.line,
+            wording: isPlanningFirst ? '未启动功能开发（先做独立产品规划）' : '未启动',
+          });
+        }
+      }
+    }
+  }
+
+  // Build ordered stage rows: historical archived phases -> current phase -> future not-started phases.
+  const buildStageRows = (
+    curStatus: ProjectItemStatus,
+    curWording: string,
+    curCiteLine: number,
+  ): StageRowSummary[] => {
+    const rows: StageRowSummary[] = [];
+    let prevPhase: string | null = 'P0';
+    for (const hist of historicalArchives) {
+      if (hist.phase === currentPhase) continue;
+      const histLabel = tdFormatSubject(hist.phase, hist.candidateNum, hist.rev) ?? hist.phase;
+      rows.push({
+        stageId: hist.phase,
+        prerequisite: prevPhase,
+        projectWording: `已归档历史基线（${histLabel}${hist.archiveCommit ? ` · ${hist.archiveCommit.slice(0, 7)}` : ''}）`,
+        status: 'limited_scope',
+        releaseRecordRef: 'docs/CURRENT_HANDOFF.md',
+        releaseCommit: hist.archiveCommit ?? hist.codeCommit,
+        citation: makeCitation(
+          handoffFile,
+          handoffDoc,
+          `docs/CURRENT_HANDOFF.md · L${hist.line}`,
+          hist.line,
+          hist.line,
+          'project_record',
+        ),
+      });
+      prevPhase = hist.phase;
+    }
+    if (currentPhase) {
+      rows.push({
+        stageId: currentPhase,
+        prerequisite: prevPhase,
+        projectWording: curWording,
+        status: curStatus,
+        releaseRecordRef: 'docs/CURRENT_HANDOFF.md',
+        releaseCommit: currentCodeCommit?.hash ?? null,
+        citation: makeCitation(
+          handoffFile,
+          handoffDoc,
+          `docs/CURRENT_HANDOFF.md · L${curCiteLine}`,
+          curCiteLine,
+          Math.min(curCiteLine + 4, handoffDoc.lines.length),
+          'project_record',
+        ),
+      });
+      prevPhase = currentPhase;
+    }
+    for (const [fp, info] of futurePhaseMap.entries()) {
+      rows.push({
+        stageId: fp,
+        prerequisite: prevPhase,
+        projectWording: info.wording,
+        status: 'not_started',
+        releaseRecordRef: null,
+        releaseCommit: null,
+        citation: makeCitation(
+          handoffFile,
+          handoffDoc,
+          `docs/CURRENT_HANDOFF.md · L${info.line}`,
+          info.line,
+          info.line,
+          'project_record',
+        ),
+      });
+    }
+    return rows;
+  };
+
+  // 10. Emit structured overview according to detected authoritative state!
+  if (currentState === 'accepted_archived' && currentPhase) {
+    const decisionSec = activeDecisionSec ?? h1;
+    const decLineStart = decisionSec?.lineStart ?? h1Line;
+    const decLineEnd = decisionSec?.lineEnd ?? Math.min(h1Line + 5, handoffDoc.lines.length);
+    const candSuffix = candidateNum !== null ? `（候选 #${candidateNum}${candidateRev !== null ? ` rev ${candidateRev}` : ''}）` : '';
+    const firstFuture = [...futurePhaseMap.entries()][0] ?? null;
+
+    if (firstFuture) {
+      const [fp, info] = firstFuture;
+      nextSteps.push({
+        id: `tracedesk:${fp.toLowerCase()}-planning-first`,
+        kind: 'optional_suggestion',
+        title: `${fp} 前置步骤：先开展独立产品规划与需求分析（暂不启动功能开发）`,
+        minimumAction: `先明确 ${fp} 只读范围、材料格式契约、签署权边界与对照指标，经负责人确认规划后再安排 ${fp} 实现。`,
+        responsibleRole: '项目负责人',
+        preconditions: [`${currentPhase} 已验收归档停止`, `不得从 ${fp} 规划表述推断 ${fp} 已开工`],
+        origin: 'project_record',
+        status: 'not_started',
+        citations: [
+          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${info.line}`, info.line, info.line, 'project_record'),
+        ],
+      });
+    }
+
+    const futureNote = firstFuture
+      ? `${firstFuture[0]} 尚未启动功能开发（不得从 ${firstFuture[0]} 规划推断已开工）。`
+      : '当前无后续活跃开发任务。';
+    const stageId = `${currentPhase}-archived-limited-scope`;
+    const title = `${currentPhase} 限定接受归档${candSuffix}`;
+    const summary = activeScopeBulletText
+      ? `负责人已接受 ${subjectLabel ?? currentPhase}${currentCodeCommit ? `（代码 ${currentCodeCommit.hash}）` : ''}并归档。${activeScopeBulletText} ${futureNote}`
+      : `负责人已接受 ${subjectLabel ?? currentPhase}${currentCodeCommit ? `（代码 ${currentCodeCommit.hash}）` : ''}并完成归档；${futureNote}`;
+
+    return {
+      profile: 'tracedesk',
+      sourceClass,
+      projectName,
+      checkedAt,
+      versionContext,
+      stage: {
+        stageId,
+        title,
+        projectWording: h1Text || `${currentPhase} 已验收归档`,
+        status: 'limited_scope',
+        origin: 'project_record',
+        summary,
+        stages: buildStageRows('limited_scope', `负责人限定接受归档${candSuffix}`, decLineStart),
+        citations: [
+          makeCitation(
+            handoffFile,
+            handoffDoc,
+            `docs/CURRENT_HANDOFF.md · ${decisionSec ? stripMarkdownFormatting(decisionSec.title) : 'H1'} (L${decLineStart})`,
+            decLineStart,
+            Math.min(decLineStart + 6, decLineEnd),
+            'project_record',
+          ),
+        ],
+      },
+      currentTasks: [],
+      noActiveTaskReason: `${currentPhase} 已按限定范围接受归档；${futureNote}`,
+      nextOwnerRole: {
+        value: '项目负责人',
+        display: firstFuture ? `项目负责人（决定何时启动 ${firstFuture[0]} 独立规划）` : '项目负责人',
+        origin: 'project_record',
+        citations: [
+          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${decLineStart}`, decLineStart, Math.min(decLineStart + 3, decLineEnd), 'project_record'),
+        ],
+      },
+      nextSteps,
+      stopPoints,
+      gaps,
+      localObservations,
+      confirmationPrompts,
+      hasBlockingConflict: false,
+      promotionBlockedReason: null,
+    };
+  }
+
+  if (currentState === 'awaiting_owner' && currentPhase) {
+    const label = subjectLabel ?? currentPhase;
+    const stageId =
+      candidateNum !== null
+        ? `${currentPhase}-candidate-${candidateNum}-awaiting-owner`
+        : `${currentPhase}-awaiting-owner`;
+    const verifiedPhrase =
+      verifyVerdict === 'ACCEPT' || /独立复验通过/.test(h1Tail)
+        ? '独立复验通过，待负责人裁决'
+        : '待负责人裁决';
+    const title = `${label} ${verifiedPhrase}`;
+    const histArchSummary = historicalArchives
+      .filter((h) => h.phase !== currentPhase)
+      .map((h) => `${h.phase} 已归档${h.archiveCommit ? `（${h.archiveCommit.slice(0, 7)}）` : ''}`)
+      .join('；');
+    const histRejSummary =
+      priorRejected.length > 0
+        ? `历史退回：${priorRejected
+            .map((r) => `${r.phase ?? currentPhase} 候选 #${r.candidateNum}${r.commit ? ` (${r.commit})` : ''}`)
+            .join('、')}。`
+        : '';
+    const futureStopSummary =
+      futurePhaseMap.size > 0
+        ? `未启动/禁止提前进入：${[...futurePhaseMap.keys()].join('、')}。`
+        : '';
+
+    const summary =
+      `${label}` +
+      `${currentCodeCommit ? `（代码 ${currentCodeCommit.hash}）` : ''}` +
+      `${verifyVerdict === 'ACCEPT' || /独立复验通过/.test(h1Tail) ? '已通过独立复验（ACCEPT），' : ''}` +
+      `当前停在负责人裁决之前，等待项目负责人决定接受、补验或退回（尚未接受、未合入主线、未推送）。` +
+      `${histArchSummary ? ` ${histArchSummary}。` : ''}` +
+      `${histRejSummary ? ` ${histRejSummary}` : ''}` +
+      `${futureStopSummary ? ` ${futureStopSummary}` : ''}`;
+
+    const actionCiteLine = nextFirstRulingBullet?.line ?? nextSec?.lineStart ?? h1Line;
+    const minAction = nextFirstRulingBullet
+      ? nextFirstRulingBullet.text
+      : `负责人审阅 ${label}${currentCodeCommit ? `（代码 ${currentCodeCommit.hash}）` : ''} 验收报告，决定接受、补验或退回，并明确是否授权合入与推送。`;
+
+    nextSteps.push({
+      id: 'tracedesk:owner-ruling',
+      kind: 'required_next',
+      title: `等待项目负责人对 ${label} 作出最终裁决`,
+      minimumAction: minAction,
+      responsibleRole: '项目负责人',
+      preconditions: [
+        ...(verifyVerdict === 'ACCEPT' || /独立复验通过/.test(h1Tail) ? ['独立复验结论为 ACCEPT'] : []),
+        '工作台不能代负责人签署接受、合入或推送',
+      ],
+      origin: 'project_record',
+      status: 'awaiting_owner',
+      citations: [
+        makeCitation(
+          handoffFile,
+          handoffDoc,
+          `docs/CURRENT_HANDOFF.md · L${actionCiteLine}`,
+          actionCiteLine,
+          nextSec ? Math.min(actionCiteLine + 2, nextSec.lineEnd) : actionCiteLine,
           'project_record',
         ),
       ],
     });
 
-    return {
-      profile: 'tracedesk',
-      sourceClass,
-      projectName,
-      checkedAt,
-      versionContext,
-      stage: {
-        stageId: 'P1-archived-limited-scope',
-        title: 'P1 限定接受归档（候选 #3 rev 2）',
-        projectWording: h1Text || 'P1 已验收归档',
-        status: 'limited_scope',
-        origin: 'project_record',
-        summary: scopeBullet
-          ? `负责人已接受 P1 候选 #3 rev 2 并归档。${stripMarkdownFormatting(scopeBullet.text)} P2 尚未启动功能开发。`
-          : '负责人已接受 P1 候选 #3 rev 2（限定 Windows 本地单用户、合成工程环境）并完成归档；P2 尚未启动功能开发。',
-        stages: [
-          {
-            stageId: 'P1',
-            prerequisite: 'P0',
-            projectWording: '负责人限定接受归档（候选 #3 rev 2）',
-            status: 'limited_scope',
-            releaseRecordRef: 'docs/CURRENT_HANDOFF.md',
-            releaseCommit: null,
-            citation: makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${ownerDecisionSec.lineStart}`, ownerDecisionSec.lineStart, ownerDecisionSec.lineStart + 4, 'project_record'),
-          },
-          {
-            stageId: 'P2',
-            prerequisite: 'P1',
-            projectWording: '未启动功能开发（先做独立产品规划）',
-            status: 'not_started',
-            releaseRecordRef: null,
-            releaseCommit: null,
-            citation: makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${stopBullet?.line ?? ownerDecisionSec.lineStart}`, stopBullet?.line ?? ownerDecisionSec.lineStart, stopBullet?.line ?? ownerDecisionSec.lineEnd, 'project_record'),
-          },
-        ],
-        citations: [
-          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · ${ownerDecisionSec.title} (L${ownerDecisionSec.lineStart})`, ownerDecisionSec.lineStart, Math.min(ownerDecisionSec.lineStart + 6, ownerDecisionSec.lineEnd), 'project_record'),
-        ],
-      },
-      currentTasks: [],
-      noActiveTaskReason: 'P1 已按限定范围接受归档；P2 尚未启动功能开发（不得从 P2 规划推断已开工）。',
-      nextOwnerRole: {
-        value: '项目负责人',
-        display: '项目负责人（决定何时启动 P2 独立规划）',
-        origin: 'project_record',
-        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${ownerDecisionSec.lineStart}`, ownerDecisionSec.lineStart, ownerDecisionSec.lineStart + 3, 'project_record')],
-      },
-      nextSteps,
-      stopPoints,
-      gaps,
-      localObservations,
-      confirmationPrompts,
-      hasBlockingConflict: false,
-      promotionBlockedReason: null,
-    };
-  }
-
-  if (isAwaitingOwner) {
-    // f340507 state: Independent verification PASSED (ACCEPT), awaiting owner decision!
-    if (nextSec) {
-      for (const b of nextSec.bullets) {
-        stopPoints.push({
-          id: `tracedesk:stop:${b.line}`,
-          text: stripMarkdownFormatting(b.text),
-          scope: 'docs/CURRENT_HANDOFF.md',
-          origin: 'project_record',
-          citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${b.line}`, b.line, b.line, 'project_record')],
-        });
-      }
-    }
-    nextSteps.push({
-      id: 'tracedesk:owner-ruling',
-      kind: 'required_next',
-      title: '等待负责人对 P1 候选 #3 作出最终裁决',
-      minimumAction: '负责人基于独立复验结论（ACCEPT）与已知未验范围，决定接受、补验或退回 P1 候选 #3，并明确是否授权推送与合入 main。',
-      responsibleRole: '项目负责人',
-      preconditions: ['独立复验结论为 ACCEPT，工作台不能代负责人签署'],
-      origin: 'project_record',
-      status: 'awaiting_owner',
-      citations: [
-        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${nextSec?.lineStart ?? 1}`, nextSec?.lineStart ?? 1, nextSec?.lineEnd ?? 5, 'project_record'),
-      ],
-    });
     gaps.push({
       id: 'tracedesk:awaiting-owner-ruling',
       kind: 'unverified_item',
       severity: 'info',
-      title: '待负责人最终裁决（尚未归档）',
-      reason: '独立复验已通过，但负责人尚未签署接受、补验或退回裁决；不得将其等同于已接受归档。',
+      title: `待项目负责人对 ${label} 作出最终裁决（尚未接受归档）`,
+      reason: `${label} 尚停在负责人裁决之前，负责人未签署接受、补验或退回；不得将其等同于已接受、已合入或已推送。`,
       origin: 'project_record',
-      citations: [makeCitation(handoffFile, handoffDoc, 'docs/CURRENT_HANDOFF.md · L1', 1, Math.min(5, handoffDoc.lines.length), 'project_record')],
+      citations: [
+        makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record'),
+      ],
     });
+
+    if (!currentCodeCommit) {
+      gaps.push({
+        id: 'tracedesk:missing-code-commit',
+        kind: 'missing_material',
+        severity: 'info',
+        title: `未在当前交接正文中定位到 ${label} 的冻结代码提交号`,
+        reason: '当前交接未写明冻结代码提交号，已按原文留白，未套用历史提交号。',
+        origin: 'rule_derivation',
+        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, h1Line, 'project_record')],
+      });
+    }
 
     return {
       profile: 'tracedesk',
@@ -1622,41 +2537,30 @@ function evaluateTraceDeskProject(
       checkedAt,
       versionContext,
       stage: {
-        stageId: 'P1-candidate-3-awaiting-owner',
-        title: 'P1 候选 #3 独立复验通过，待负责人裁决',
-        projectWording: h1Text || '候选 #3 独立复验通过，待负责人裁决',
+        stageId,
+        title,
+        projectWording: h1Text || title,
         status: 'awaiting_owner',
         origin: 'project_record',
-        summary: 'P1 候选 #3 rev 2 已通过独立复验（ACCEPT），当前停在负责人裁决之前，尚未归档或合入主线，P2 未启动。',
-        stages: [
-          {
-            stageId: 'P1',
-            prerequisite: 'P0',
-            projectWording: '候选 #3 独立复验通过，待负责人裁决',
-            status: 'awaiting_owner',
-            releaseRecordRef: 'docs/CURRENT_HANDOFF.md',
-            releaseCommit: null,
-            citation: makeCitation(handoffFile, handoffDoc, 'docs/CURRENT_HANDOFF.md · L1', 1, Math.min(5, handoffDoc.lines.length), 'project_record'),
-          },
-          {
-            stageId: 'P2',
-            prerequisite: 'P1',
-            projectWording: '未启动',
-            status: 'not_started',
-            releaseRecordRef: null,
-            releaseCommit: null,
-            citation: makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${nextSec?.lineStart ?? 1}`, nextSec?.lineStart ?? 1, nextSec?.lineEnd ?? 5, 'project_record'),
-          },
+        summary,
+        stages: buildStageRows(
+          'awaiting_owner',
+          `${candidateNum !== null ? `候选 #${candidateNum}${candidateRev !== null ? ` rev ${candidateRev}` : ''} ` : ''}${verifiedPhrase}`,
+          h1Line,
+        ),
+        citations: [
+          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record'),
         ],
-        citations: [makeCitation(handoffFile, handoffDoc, 'docs/CURRENT_HANDOFF.md · L1', 1, Math.min(5, handoffDoc.lines.length), 'project_record')],
       },
       currentTasks: [],
-      noActiveTaskReason: '开发与独立复验均已完成，当前无活跃开发任务，停在负责人裁决之前。',
+      noActiveTaskReason: `${label} 开发与独立复验均已完成，当前无活跃开发任务，停在项目负责人裁决之前。`,
       nextOwnerRole: {
         value: '项目负责人',
         display: '项目负责人',
         origin: 'project_record',
-        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${nextSec?.lineStart ?? 1}`, nextSec?.lineStart ?? 1, nextSec?.lineEnd ?? 5, 'project_record')],
+        citations: [
+          makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${actionCiteLine}`, actionCiteLine, actionCiteLine, 'project_record'),
+        ],
       },
       nextSteps,
       stopPoints,
@@ -1668,13 +2572,100 @@ function evaluateTraceDeskProject(
     };
   }
 
-  // Fallback for other TraceDesk revisions (format drift or earlier handoff).
+  if (
+    (currentState === 'awaiting_verification' || currentState === 'rejected' || currentState === 'in_progress') &&
+    currentPhase
+  ) {
+    const label = subjectLabel ?? currentPhase;
+    const statusMap: Record<'awaiting_verification' | 'rejected' | 'in_progress', ProjectItemStatus> = {
+      awaiting_verification: 'awaiting_verification',
+      rejected: 'rejected',
+      in_progress: 'in_progress',
+    };
+    const wordingMap: Record<'awaiting_verification' | 'rejected' | 'in_progress', string> = {
+      awaiting_verification: '待独立复验',
+      rejected: '已退回修复',
+      in_progress: '开发中',
+    };
+    const roleMap: Record<'awaiting_verification' | 'rejected' | 'in_progress', string> = {
+      awaiting_verification: '独立复验者',
+      rejected: '唯一开发写入者',
+      in_progress: '唯一开发写入者',
+    };
+    const itemStatus = statusMap[currentState];
+    const wording = wordingMap[currentState];
+    const role = roleMap[currentState];
+    const actionLine = nextFirstRulingBullet?.line ?? nextSec?.lineStart ?? h1Line;
+
+    nextSteps.push({
+      id: `tracedesk:${currentState}`,
+      kind: 'required_next',
+      title: `${label}：${wording}`,
+      minimumAction:
+        nextFirstRulingBullet?.text ?? `按当前交接由 ${role} 推进 ${label}（当前状态：${wording}）。`,
+      responsibleRole: role,
+      preconditions: ['以当前交接停点为准，不擅自推进后续阶段'],
+      origin: 'project_record',
+      status: itemStatus,
+      citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${actionLine}`, actionLine, actionLine, 'project_record')],
+    });
+
+    return {
+      profile: 'tracedesk',
+      sourceClass,
+      projectName,
+      checkedAt,
+      versionContext,
+      stage: {
+        stageId: `${currentPhase}-${currentState}`,
+        title: `${label}（${wording}）`,
+        projectWording: h1Text || `${label} ${wording}`,
+        status: itemStatus,
+        origin: 'project_record',
+        summary: `${label}${currentCodeCommit ? `（代码 ${currentCodeCommit.hash}）` : ''}当前处于「${wording}」，下一责任角色：${role}。`,
+        stages: buildStageRows(itemStatus, wording, h1Line),
+        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record')],
+      },
+      currentTasks:
+        currentState === 'in_progress'
+          ? [
+              {
+                id: `tracedesk:task:${currentPhase}`,
+                title: `${label} 开发实施`,
+                projectWording: h1Tail || wording,
+                status: 'in_progress',
+                origin: 'project_record',
+                ownerRole: role,
+                detail: nextFirstRulingBullet?.text ?? h1Tail,
+                citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record')],
+              },
+            ]
+          : [],
+      noActiveTaskReason:
+        currentState === 'in_progress' ? null : `${label} 当前状态为「${wording}」，等待 ${role} 处理。`,
+      nextOwnerRole: {
+        value: role,
+        display: role,
+        origin: 'project_record',
+        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${actionLine}`, actionLine, actionLine, 'project_record')],
+      },
+      nextSteps,
+      stopPoints,
+      gaps,
+      localObservations,
+      confirmationPrompts,
+      hasBlockingConflict: false,
+      promotionBlockedReason: null,
+    };
+  }
+
+  // Fallback for unrecognized / draft / format-drift TraceDesk handoffs (never guesses or applies old defaults).
   gaps.push({
     id: 'tracedesk:unrecognized-state',
     kind: 'unsupported_structure',
     severity: 'warn',
     title: '未匹配到明确的 TraceDesk 裁决或归档标记，依据待确认',
-    reason: 'docs/CURRENT_HANDOFF.md 既无明确的负责人接受归档区块，也未见「待负责人裁决」标记。',
+    reason: 'docs/CURRENT_HANDOFF.md 生效正文中既无明确的负责人接受归档声明，也未见有效的待裁决/待复验/开发中声明（代码块、引用块与示例区已排除）。',
     origin: 'rule_derivation',
     citations: [makeCitation(handoffFile, handoffDoc, 'docs/CURRENT_HANDOFF.md · L1', 1, Math.min(8, handoffDoc.lines.length), 'project_record')],
   });
@@ -2099,6 +3090,9 @@ export function diffProjectSnapshots(
   if (!before) {
     summaryLines.push(`初始项目概况快照：${afterStage}。`);
   } else {
+    if (before.evaluatorVersion !== after.evaluatorVersion) {
+      summaryLines.push(`评估器版本升级：${before.evaluatorVersion} → ${after.evaluatorVersion}`);
+    }
     if (stageChanged || statusChanged) {
       summaryLines.push(`阶段/状态变化：${beforeStage} → ${afterStage}`);
     }

@@ -1,6 +1,6 @@
 export const SCHEMA_VERSION = 2;
 export const EVALUATOR_VERSION = 'p1-eval-v1';
-export const PROJECT_EVALUATOR_VERSION = 'p2.1a-eval-v1';
+export const PROJECT_EVALUATOR_VERSION = 'p2.1a-eval-v2';
 export const SCOPE_VERSION = 'p1-scope-v1';
 export const PROJECT_SCOPE_VERSION = 'p2.1a-scope-v1';
 

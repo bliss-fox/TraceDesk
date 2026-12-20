@@ -601,7 +601,7 @@
                 <td class="mono"><strong>${esc(st.stageId)}</strong></td>
                 <td class="mono">${esc(st.prerequisite ?? '—')}</td>
                 <td>${statusPill(st.status, st.projectWording)}</td>
-                <td class="mono small">${st.releaseRecordRef ? `${esc(st.releaseRecordRef)} (${esc(st.releaseCommit?.slice(0, 10) ?? '')})` : '—'}</td>
+                <td class="mono small">${st.releaseRecordRef ? `${esc(st.releaseRecordRef)}${st.releaseCommit ? ` (${esc(st.releaseCommit.slice(0, 10))})` : ''}` : '—'}</td>
               </tr>`,
             )
             .join('')}</tbody>

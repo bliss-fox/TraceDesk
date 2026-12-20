@@ -32,6 +32,7 @@ import { previewProjectScope, readProjectScopeDoubleCheck } from '../dist/core/p
 import { WorkspaceReconciler } from '../dist/core/reconciler.js';
 import { sha256 } from '../dist/core/scope.js';
 import { TraceDeskStore } from '../dist/core/store.js';
+import { PROJECT_EVALUATOR_VERSION } from '../dist/core/types.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, '..', '..');
@@ -269,52 +270,151 @@ test('P2A-03 · ReplayDelta 仅建议未开工、不猜责任人、旧样本 PAS
   }
 });
 
-test('P2A-04 · TraceDesk 自身对照：f340507（待负责人裁决）与 35ba83a（P1 限定接受归档）严格区分，不从 P2 规划推断已开工', () => {
+test('P2A-04 · TraceDesk 自身三版对照：f340507（P1 #3 待裁决）、35ba83a（P1 归档）与 3630eff（P2.1-A #2 待裁决）精准区分且顺序切换不回退', () => {
   const fxA = createTempDir('td-p2-self-a-');
   const fxB = createTempDir('td-p2-self-b-');
+  const fxC = createTempDir('td-p2-self-c-');
+  const fxSeq = createTempDir('td-p2-self-seq-');
+  const dbDir = createTempDir('td-p2-self-db-');
+  let store = null;
+  let reconciler = null;
+  const extractTraceDeskRev = (commit) => ({
+    'docs/CURRENT_HANDOFF.md': execFileSync('git', ['show', `${commit}:docs/CURRENT_HANDOFF.md`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }),
+    'docs/PROJECT_MEMORY.md': execFileSync('git', ['show', `${commit}:docs/PROJECT_MEMORY.md`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }),
+    'README.md': execFileSync('git', ['show', `${commit}:README.md`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }),
+  });
   try {
-    for (const [commit, fx] of [
-      [PINNED_REFS.tracedesk.awaitingOwner, fxA],
-      [PINNED_REFS.tracedesk.p1Archived, fxB],
-    ]) {
-      const handoff = execFileSync('git', ['show', `${commit}:docs/CURRENT_HANDOFF.md`], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-      });
-      const mem = execFileSync('git', ['show', `${commit}:docs/PROJECT_MEMORY.md`], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-      });
-      writeFixtureFiles(fx.root, {
-        'docs/CURRENT_HANDOFF.md': handoff,
-        'docs/PROJECT_MEMORY.md': mem,
-      });
-    }
+    const revA = extractTraceDeskRev(PINNED_REFS.tracedesk.awaitingOwner);
+    const revB = extractTraceDeskRev(PINNED_REFS.tracedesk.p1Archived);
+    const revC = extractTraceDeskRev(PINNED_REFS.tracedesk.p21aC2Handoff);
+    writeFixtureFiles(fxA.root, revA);
+    writeFixtureFiles(fxB.root, revB);
+    writeFixtureFiles(fxC.root, revC);
 
+    // 1. f340507: P1 Candidate #3 rev 2 awaiting owner (NOT accepted!)
     const prevA = previewProjectScope(fxA.root);
     assert.equal(prevA.detectedProfile, 'tracedesk');
     const rA = readProjectScopeDoubleCheck(fxA.root, fxA.root, makeProjectScope(prevA, { allowGit: false }));
     assert.equal(rA.ok, true);
     const ovA = evaluateProjectBatch(rA.batch, 'TraceDesk f340507', 'real_project');
     assert.equal(ovA.stage.status, 'awaiting_owner');
+    assert.equal(ovA.hasBlockingConflict, false);
+    assert.match(ovA.stage.title, /P1.*候选\s*#3/);
+    assert.equal(ovA.stage.title.includes('已验收归档'), false);
     assert.equal(ovA.currentTasks.length, 0);
     assert.match(ovA.nextOwnerRole.display, /负责人/);
-    assert.ok(ovA.gaps.some((g) => g.reason.includes('候选 #2')));
+    assert.ok(ovA.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value.startsWith('8eb7e6b')));
+    assert.ok(ovA.gaps.some((g) => g.id === 'tracedesk:c2-soak-boundary' && g.reason.includes('b4cc808')));
 
+    // 2. 35ba83a: P1 accepted limited-scope & archived; P2 NOT started coding
     const prevB = previewProjectScope(fxB.root);
     assert.equal(prevB.detectedProfile, 'tracedesk');
     const rB = readProjectScopeDoubleCheck(fxB.root, fxB.root, makeProjectScope(prevB, { allowGit: false }));
     assert.equal(rB.ok, true);
     const ovB = evaluateProjectBatch(rB.batch, 'TraceDesk 35ba83a', 'real_project');
     assert.equal(ovB.stage.status, 'limited_scope');
+    assert.equal(ovB.hasBlockingConflict, false);
+    assert.match(ovB.stage.title, /P1.*归档/);
     assert.equal(ovB.currentTasks.length, 0);
     assert.match(ovB.noActiveTaskReason ?? '', /不得从 P2 规划推断已开工/);
+    assert.ok(ovB.stage.stages.some((s) => s.stageId === 'P1' && s.status === 'limited_scope'));
     assert.ok(ovB.stage.stages.some((s) => s.stageId === 'P2' && s.status === 'not_started'));
-    assert.ok(ovB.gaps.some((g) => g.reason.includes('候选 #2')));
+    assert.ok(ovB.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value.startsWith('8eb7e6b')));
+    assert.ok(ovB.gaps.some((g) => g.id === 'tracedesk:c2-soak-boundary' && g.reason.includes('b4cc808')));
     assert.notEqual(ovA.stage.status, ovB.stage.status);
+
+    // 3. 3630eff: P2.1-A Candidate #2, code f746bc5, ACCEPT, awaiting owner; P1 archived, A #1 rejected!
+    const prevC = previewProjectScope(fxC.root);
+    assert.equal(prevC.detectedProfile, 'tracedesk');
+    const rC = readProjectScopeDoubleCheck(fxC.root, fxC.root, makeProjectScope(prevC, { allowGit: false }));
+    assert.equal(rC.ok, true);
+    const ovC = evaluateProjectBatch(rC.batch, 'TraceDesk 3630eff', 'real_project');
+    assert.equal(ovC.stage.status, 'awaiting_owner');
+    assert.equal(ovC.hasBlockingConflict, false);
+    assert.match(ovC.stage.stageId ?? '', /P2\.1-A/i);
+    assert.equal((ovC.stage.stageId ?? '').includes('P1-candidate-3'), false);
+    assert.match(ovC.stage.title, /P2\.1-A.*候选\s*#2/);
+    assert.equal(ovC.stage.title.includes('P1 候选 #3'), false);
+    assert.match(ovC.stage.summary, /P2\.1-A.*候选\s*#2/);
+    assert.match(ovC.stage.summary, /f746bc5/);
+    assert.equal(ovC.stage.summary.includes('P2 未启动'), false);
+    assert.equal(ovC.stage.summary.includes('尚未启动'), false);
+    assert.equal(ovC.currentTasks.length, 0);
+    assert.match(ovC.nextOwnerRole.display, /项目负责人/);
+    assert.ok(ovC.nextSteps.length >= 1);
+    assert.match(ovC.nextSteps[0].title, /P2\.1-A.*候选\s*#2/);
+    assert.equal(ovC.nextSteps[0].title.includes('P1 候选 #3'), false);
+    assert.match(ovC.nextSteps[0].minimumAction, /P2\.1-A.*候选\s*#2/);
+    assert.match(ovC.nextSteps[0].minimumAction, /接受|补验|退回/);
+    // Stage rows: P1 archived (limited_scope) + P2.1-A awaiting_owner; NO fake "P2: not_started"!
+    assert.ok(ovC.stage.stages.some((s) => s.stageId === 'P1' && s.status === 'limited_scope'));
+    assert.ok(ovC.stage.stages.some((s) => s.stageId === 'P2.1-A' && s.status === 'awaiting_owner'));
+    assert.equal(ovC.stage.stages.some((s) => s.stageId === 'P2' && s.status === 'not_started'), false);
+    // Version identities: f746bc5 as tested_commit, 35ba83a as historical archive, NOT 8eb7e6b as current tested_commit!
+    assert.ok(ovC.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value.startsWith('f746bc5')));
+    assert.equal(ovC.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value.startsWith('8eb7e6b')), false);
+    assert.ok(ovC.versionContext.identities.some((i) => i.value.startsWith('35ba83a')));
+    // Historical rejection of P2.1-A #1 (e78d4b1) preserved
+    assert.ok(
+      ovC.gaps.some((g) => g.reason.includes('e78d4b1') || g.title.includes('历史退回')) ||
+        ovC.stage.summary.includes('e78d4b1'),
+    );
+    // 30-min soak citation must point to the dedicated historical performance line (b4cc808), NOT a test bullet, and disambiguate P1 #2!
+    const soakGap = ovC.gaps.find((g) => g.id === 'tracedesk:c2-soak-boundary');
+    assert.ok(soakGap, 'must keep 30-min soak boundary gap');
+    assert.match(soakGap.title, /P1\s*候选\s*#2/);
+    assert.match(soakGap.reason, /P1\s*候选\s*#2.*b4cc808/);
+    assert.match(soakGap.citations[0]?.excerpt ?? '', /历史性能结果|b4cc808/);
+
+    // 4. Sequential switching on a single workspace (f340507 -> 35ba83a -> 3630eff) + pendingReason verification
+    writeFixtureFiles(fxSeq.root, revA);
+    store = new TraceDeskStore(join(dbDir.root, 'seq.sqlite'));
+    reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+    const prevSeq = previewProjectScope(fxSeq.root);
+    const ws = store.authorizeProjectWorkspace({
+      rootPath: fxSeq.root,
+      label: 'TraceDesk Seq',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevSeq.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+
+    reconciler.reconcileNow(ws.workspaceId, 'start');
+    const sum1 = store.buildWorkspaceSummaries().find((s) => s.workspace.workspaceId === ws.workspaceId);
+    assert.equal(sum1.needsReview, true);
+    assert.match(sum1.pendingReason ?? '', /P1.*候选\s*#3/);
+
+    writeFixtureFiles(fxSeq.root, revB);
+    reconciler.reconcileNow(ws.workspaceId, 'manual');
+    const sum2 = store.buildWorkspaceSummaries().find((s) => s.workspace.workspaceId === ws.workspaceId);
+    assert.equal(sum2.needsReview, false);
+    assert.equal(sum2.pendingReason, null);
+
+    writeFixtureFiles(fxSeq.root, revC);
+    reconciler.reconcileNow(ws.workspaceId, 'manual');
+    const sum3 = store.buildWorkspaceSummaries().find((s) => s.workspace.workspaceId === ws.workspaceId);
+    assert.equal(sum3.needsReview, true);
+    assert.match(sum3.pendingReason ?? '', /P2\.1-A.*候选\s*#2/);
+    assert.equal((sum3.pendingReason ?? '').includes('P1 候选 #3'), false);
+    assert.equal(store.listProjectSnapshots(ws.workspaceId).length, 3);
   } finally {
+    reconciler?.closeAll();
+    store?.close();
     fxA.dispose();
     fxB.dispose();
+    fxC.dispose();
+    fxSeq.dispose();
+    dbDir.dispose();
   }
 });
 
@@ -1094,5 +1194,403 @@ test('P2A-11 · 独立复验候选 #1 缺陷回归：反向跨来源冲突、当
       fx.dispose();
       dbDir.dispose();
     }
+  }
+});
+
+test('P2A-12 · TraceDesk 合成反例与正常对照：换阶段/候选号、旧归档与新待裁决并存、历史字样、仅示例提及、标题与正文冲突、关键身份缺失', () => {
+  const evalTraceDeskText = (handoffMd, label = 'TraceDesk Synth') => {
+    const fx = createTempDir('td-p2-syn-');
+    try {
+      writeFixtureFiles(fx.root, { 'docs/CURRENT_HANDOFF.md': handoffMd });
+      const prev = previewProjectScope(fx.root);
+      const r = readProjectScopeDoubleCheck(
+        fx.root,
+        fx.root,
+        makeProjectScope(prev, { profile: 'tracedesk', allowedPaths: ['docs/CURRENT_HANDOFF.md'], allowGit: false }),
+      );
+      assert.equal(r.ok, true);
+      return evaluateProjectBatch(r.batch, label, 'synthetic_sample');
+    } finally {
+      fx.dispose();
+    }
+  };
+
+  // 1. Swapped stage & candidate number (proves zero hardcoding to P1 #3 or P2.1-A #2!)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-B 候选 #4 rev 1 独立复验通过，待负责人裁决
+
+2026-12-22 · 第 5 版（P2.1-B 候选 #4 rev 1 代码 \`abc1234\` 独立复验 ACCEPT，停在待负责人裁决）
+
+## P2.1-B 当前状态与停点（待负责人裁决）
+
+- **候选 #4 rev 1（代码提交 \`abc1234\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：修复全部复验项。
+- **停点**：停在 P2.1-B 候选 #4 rev 1 交付，待负责人裁决。
+
+## 下一项操作与停点
+
+1. 请项目负责人审阅 P2.1-B 候选 #4 rev 1（代码 \`abc1234\`），决定接受、补验或退回。
+2. 未经授权不合入 main，不启动 P2.1-C。
+`);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.match(ov.stage.title, /P2\.1-B.*候选\s*#4\s*rev\s*1/i);
+    assert.equal(ov.stage.title.includes('P1 候选 #3'), false);
+    assert.equal(ov.stage.title.includes('P2.1-A'), false);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === 'abc1234'));
+    assert.match(ov.nextSteps[0].title, /P2\.1-B.*候选\s*#4\s*rev\s*1/i);
+    assert.equal(ov.gaps.some((g) => g.id === 'tracedesk:c2-soak-boundary'), false);
+  }
+
+  // 2. Old archived stage + new stage awaiting owner coexisting (with prior rejected candidate!)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 候选 #3 独立复验通过，待负责人裁决
+
+2026-12-21 · 第 5 版（P1 已于 \`35ba83a\` 验收归档 · P2.1-A 候选 #3 代码 \`cafe001\` 独立复验 \`ACCEPT\`，待负责人裁决）
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选演进（候选 #1 → #2 → #3）**：
+  - **候选 #1（本地提交 \`e78d4b1\`，独立复验退回 \`REJECT\`）**：首轮退回。
+  - **候选 #2（本地提交 \`f746bc5\`，定向补验退回 \`REJECT\`）**：三版对照发现自识别硬编码。
+  - **候选 #3（本地提交 \`cafe001\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：修复泛化解析与旧快照升级。
+- **停点**：严格停在 P2.1-A 候选 #3 交付，待负责人裁决。
+
+## 已归档历史基线（P1 候选 #3 rev 2 · \`35ba83a\`）
+
+2026-12-20 负责人已接受 P1 候选 #3 rev 2（代码 \`8eb7e6b\`），完成 P1 归档并合入 \`main\`（\`35ba83a\`）。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P2.1-A 候选 #3（代码 \`cafe001\`）决定接受、补验或退回。
+2. 不合入 main，不开启 P2.1-B 或 P2.2。
+`);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.match(ov.stage.title, /P2\.1-A.*候选\s*#3/);
+    assert.ok(ov.stage.stages.some((s) => s.stageId === 'P1' && s.status === 'limited_scope'));
+    assert.ok(ov.stage.stages.some((s) => s.stageId === 'P2.1-A' && s.status === 'awaiting_owner'));
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === 'cafe001'));
+    assert.ok(ov.versionContext.identities.some((i) => i.value === '35ba83a'));
+    assert.ok(ov.gaps.some((g) => g.reason.includes('e78d4b1') && g.reason.includes('f746bc5')));
+  }
+
+  // 3. Currently accepted & archived while historical text still mentions "待负责人裁决"
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 已验收归档（候选 #3，待启动 P2.1-B 规划）
+
+2026-12-23 · 第 6 版（P2.1-A 候选 #3 已由负责人接受归档）
+
+## 负责人裁决与 P2.1-A 归档结论（2026-12-23）
+
+- **裁决**：负责人**接受** P2.1-A 候选 #3（代码提交 \`5566778\`，独立复验结论 \`ACCEPT\`），完成 P2.1-A 阶段归档。
+- **验收范围**：限定为 Windows 本地单用户离线只读环境。
+- **停点**：P2.1-A 归档后即停止。P2.1-B 先开展独立规划，暂不启动功能开发。
+
+## P2.1-A 演进与历史记录
+
+- **候选 #2（本地提交 \`f746bc5\`，已退回）**：曾停在待负责人裁决，后经补验退回。
+
+## 依据与核对
+
+- 对照样本 \`f340507\`（待负责人裁决）与 \`3630eff\`（待负责人裁决）均已核对通过。
+
+## 下一项操作与停点
+
+1. **P2.1-A 阶段已归档停止**：完成归档。
+2. **P2.1-B 前置停点（暂不启动功能开发）**：先完成规划确认。
+`);
+    assert.equal(ov.stage.status, 'limited_scope');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.match(ov.stage.title, /P2\.1-A.*归档/);
+    assert.equal(ov.stage.status === 'awaiting_owner', false);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '5566778'));
+    assert.ok(ov.stage.stages.some((s) => s.stageId === 'P2.1-A' && s.status === 'limited_scope'));
+    assert.ok(ov.stage.stages.some((s) => s.stageId === 'P2.1-B' && s.status === 'not_started'));
+  }
+
+  // 4. Mentioned ONLY in example section, blockquote, or fenced code block -> MUST NOT trigger awaiting_owner or archived!
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜状态整理中
+
+2026-12-24 · 草稿
+
+## 当前说明
+
+正在核对公开文档格式，尚未形成新的候选交付记录。
+
+> 示例引用：P1 候选 #3 独立复验通过，待负责人裁决；负责人接受归档。
+
+\`\`\`markdown
+# TraceDesk 当前交接｜P2.1-A 候选 #9 待负责人裁决
+负责人接受 P2.1-A 候选 #9 归档。
+\`\`\`
+
+## 示例与推演
+
+- 若后续出现「待负责人裁决」或「负责人接受归档」，应按正文结构识别。
+`);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.notEqual(ov.stage.status, 'awaiting_owner');
+    assert.notEqual(ov.stage.status, 'limited_scope');
+    assert.ok(ov.gaps.some((g) => g.kind === 'unsupported_structure' || g.kind === 'missing_material'));
+  }
+
+  // 5a. H1 vs Body status conflict (H1 claims archived, active body says awaiting owner) -> blocker conflict, no fabricated ruling!
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 已验收归档（候选 #2）
+
+2026-12-21 · 冲突样本 A
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选 #2（本地提交 \`f746bc5\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：等待负责人裁决。
+
+## 下一项操作与停点
+
+1. 停在负责人裁决之前：请负责人决定对 P2.1-A 候选 #2 接受、补验或退回。
+`);
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    assert.ok(ov.confirmationPrompts.length >= 1);
+    assert.equal(ov.nextSteps[0]?.kind, 'blocked_prerequisite');
+  }
+
+  // 5b. H1 vs Body subject/candidate conflict (H1 says P2.1-A #2, active body says P1 #3!)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 候选 #2 独立复验通过，待负责人裁决
+
+2026-12-21 · 冲突样本 B
+
+## P1 当前状态与停点（待负责人裁决）
+
+- **P1 候选 #3（代码提交 \`8eb7e6b\`，待负责人裁决）**：停在负责人裁决之前。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P1 候选 #3（代码 \`8eb7e6b\`）决定接受、补验或退回。
+`);
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+    assert.ok(ov.confirmationPrompts.length >= 1);
+    assert.equal(ov.nextSteps[0]?.kind, 'blocked_prerequisite');
+  }
+
+  // 5c. Status section vs Next-steps section internal conflict (status says P2.1-A #2, next-step says P1 #3!)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 候选 #2 独立复验通过，待负责人裁决
+
+2026-12-21 · 冲突样本 C
+
+## P2.1-A 当前状态与停点（待负责人裁决）
+
+- **候选 #2（本地提交 \`f746bc5\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：等待裁决。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P1 候选 #3（代码 \`8eb7e6b\`）决定接受、补验或退回。
+`);
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+  }
+
+  // 5d. Same-candidate rejected in body while H1 claims awaiting owner -> blocker conflict!
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P2.1-A 候选 #2 独立复验通过，待负责人裁决
+
+2026-12-21 · 冲突样本 D
+
+## P2.1-A 当前状态与停点
+
+- **候选 #2（本地提交 \`f746bc5\`，独立复验退回 \`REJECT\`）**：发现阻断缺陷。
+`);
+    assert.equal(ov.hasBlockingConflict, true);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.ok(ov.gaps.some((g) => g.kind === 'cross_source_conflict' && g.severity === 'blocker'));
+  }
+
+  // 6. Missing key identity (awaiting owner with no phase or candidate # -> ambiguous, NEVER invents P1 #3!)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜待负责人裁决
+
+2026-12-21 · 缺省身份样本
+
+## 当前状态与停点
+
+- 独立复验已完成，当前停在负责人裁决之前。
+
+## 下一项操作与停点
+
+1. 请负责人审阅并决定接受、补验或退回。
+`);
+    assert.equal(ov.stage.status, 'ambiguous');
+    assert.equal(ov.stage.title.includes('P1 候选 #3'), false);
+    assert.equal(ov.stage.summary.includes('P1 候选 #3'), false);
+    assert.equal(ov.nextSteps.some((n) => n.title.includes('P1 候选 #3')), false);
+    assert.ok(ov.gaps.some((g) => g.kind === 'missing_material' || g.kind === 'unsupported_structure'));
+    assert.ok(ov.confirmationPrompts.length >= 1);
+  }
+
+  // 7. Normal control: clean awaiting-owner TraceDesk handoff (zero false conflict)
+  {
+    const ov = evalTraceDeskText(`# TraceDesk 当前交接｜P3 候选 #1 独立复验通过，待负责人裁决
+
+2026-12-25 · 正常对照
+
+## P3 当前状态与停点（待负责人裁决）
+
+- **候选 #1（代码提交 \`1122334\`，独立复验结论 \`ACCEPT\`，待负责人裁决）**：完成最小闭环。
+
+## 下一项操作与停点
+
+1. 请项目负责人对 P3 候选 #1（代码 \`1122334\`）决定接受、补验或退回。
+`);
+    assert.equal(ov.stage.status, 'awaiting_owner');
+    assert.equal(ov.hasBlockingConflict, false);
+    assert.match(ov.stage.title, /P3.*候选\s*#1/);
+    assert.ok(ov.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === '1122334'));
+  }
+});
+
+test('P2A-13 · 旧快照评估器升级：保留 Candidate #2 (p2.1a-eval-v1) 历史原文与判断，同材料同 HEAD 纠偏为新快照，连续刷新不重复且不恢复已撤权/待重授权工作区', () => {
+  const fxActive = createTempDir('td-p2-upg-act-');
+  const fxRevoked = createTempDir('td-p2-upg-rev-');
+  const fxReauth = createTempDir('td-p2-upg-reauth-');
+  const dbDir = createTempDir('td-p2-upg-db-');
+  let store = null;
+  let reconciler = null;
+  try {
+    const rev3630 = {
+      'docs/CURRENT_HANDOFF.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC2Handoff}:docs/CURRENT_HANDOFF.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+      'docs/PROJECT_MEMORY.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC2Handoff}:docs/PROJECT_MEMORY.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+      'README.md': execFileSync('git', ['show', `${PINNED_REFS.tracedesk.p21aC2Handoff}:README.md`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      }),
+    };
+    writeFixtureFiles(fxActive.root, rev3630);
+    writeFixtureFiles(fxRevoked.root, rev3630);
+    writeFixtureFiles(fxReauth.root, rev3630);
+    const headActive = initGitFixture(fxActive.root, 'seed 3630eff');
+
+    const dbPath = join(dbDir.root, 'upgrade.sqlite');
+    store = new TraceDeskStore(dbPath);
+    reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+
+    const prevAct = previewProjectScope(fxActive.root);
+    const wsActive = store.authorizeProjectWorkspace({
+      rootPath: fxActive.root,
+      label: 'TraceDesk Upgrade Active',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: true },
+    });
+    const wsRevoked = store.authorizeProjectWorkspace({
+      rootPath: fxRevoked.root,
+      label: 'TraceDesk Upgrade Revoked',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+    const wsReauth = store.authorizeProjectWorkspace({
+      rootPath: fxReauth.root,
+      label: 'TraceDesk Upgrade Reauth',
+      sourceClass: 'real_project',
+      profile: 'tracedesk',
+      allowedPaths: prevAct.proposedAllowedPaths,
+      permissions: { allowRetainHistory: true, allowGit: false },
+    });
+
+    // Seed initial snapshots, then simulate an existing Candidate #2 (`p2.1a-eval-v1`) DB state with the old wrong P1 #3 overview!
+    reconciler.reconcileNow(wsActive.workspaceId, 'start');
+    reconciler.reconcileNow(wsRevoked.workspaceId, 'start');
+    reconciler.reconcileNow(wsReauth.workspaceId, 'start');
+
+    const bk = store.createAndVerifyBackup(join(dbDir.root, 'backups'), '0.2.0-p2.1a', null);
+    store.revokeWorkspace(wsRevoked.workspaceId, true);
+    const rest = store.restoreFromVerifiedBackup(bk.backupPath, bk.manifestPath);
+    assert.equal(rest.ok, true);
+    // Re-authorize ONLY wsActive (so wsRevoked remains revoked and wsReauth remains reauthRequired=true, paused=true).
+    store.reauthorizeWorkspace(wsActive.workspaceId, fxActive.root);
+    const snapBefore = store.listProjectSnapshots(wsActive.workspaceId).at(-1);
+    assert.ok(snapBefore);
+
+    reconciler.closeAll();
+    reconciler = null;
+    store.close();
+    store = null;
+
+    // Directly downgrade the stored snapshot row in SQLite to exact Candidate #2 (`p2.1a-eval-v1`) misclassified output,
+    // keeping identical fingerprint, files, HEAD, and authorization!
+    const oldWrongOverview = structuredClone(snapBefore.overview);
+    oldWrongOverview.stage.stageId = 'P1-candidate-3-awaiting-owner';
+    oldWrongOverview.stage.title = 'P1 候选 #3 独立复验通过，待负责人裁决';
+    oldWrongOverview.stage.summary = 'P1 候选 #3 rev 2 已通过独立复验（ACCEPT），当前停在负责人裁决之前，尚未归档或合入主线，P2 未启动。';
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb
+      .prepare('UPDATE project_snapshots SET evaluator_version = ?, overview_json = ? WHERE workspace_id = ?')
+      .run('p2.1a-eval-v1', JSON.stringify(oldWrongOverview), wsActive.workspaceId);
+    rawDb
+      .prepare('UPDATE project_snapshots SET evaluator_version = ? WHERE workspace_id IN (?, ?)')
+      .run('p2.1a-eval-v1', wsReauth.workspaceId, wsRevoked.workspaceId);
+    rawDb.prepare("UPDATE meta SET value = 'p2.1a-eval-v1' WHERE key = 'project_evaluator_version'").run();
+    rawDb.close();
+
+    // Reopen with upgraded evaluator -> startAllActive() MUST correct wsActive WITHOUT touching files, HEAD, or auth,
+    // AND MUST NOT re-enable wsRevoked or wsReauth!
+    assert.notEqual(PROJECT_EVALUATOR_VERSION, 'p2.1a-eval-v1', 'Candidate #3 must bump PROJECT_EVALUATOR_VERSION');
+    store = new TraceDeskStore(dbPath);
+    reconciler = new WorkspaceReconciler(store, { notificationsEnabled: false });
+    reconciler.startAllActive();
+
+    const snapsAfterUpgrade = store.listProjectSnapshots(wsActive.workspaceId);
+    assert.equal(snapsAfterUpgrade.length, 2, 'Upgrade must preserve old snapshot #1 and append corrected snapshot #2');
+    assert.equal(snapsAfterUpgrade[0].evaluatorVersion, 'p2.1a-eval-v1');
+    assert.equal(snapsAfterUpgrade[0].overview.stage.stageId, 'P1-candidate-3-awaiting-owner');
+    assert.equal(snapsAfterUpgrade[1].evaluatorVersion, PROJECT_EVALUATOR_VERSION);
+    assert.equal(snapsAfterUpgrade[1].fingerprint, snapsAfterUpgrade[0].fingerprint, 'Input fingerprint unchanged');
+    assert.equal(snapsAfterUpgrade[1].overview.versionContext.localHead, headActive);
+    assert.match(snapsAfterUpgrade[1].overview.stage.title, /P2\.1-A.*候选\s*#2/);
+    assert.ok(snapsAfterUpgrade[1].overview.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value.startsWith('f746bc5')));
+
+    // Historical evidence blob on Snapshot #1 remains readable & intact!
+    const evSnap1 = store.getProjectSnapshotEvidence({
+      workspaceId: wsActive.workspaceId,
+      snapshotId: snapsAfterUpgrade[0].id,
+      relativePath: 'docs/CURRENT_HANDOFF.md',
+    });
+    assert.equal(evSnap1.readable, true);
+    assert.match(evSnap1.contentPreview ?? '', /P2\.1-A 候选 #2/);
+
+    // Consecutive refreshes MUST NOT add duplicate snapshots!
+    const r2 = reconciler.reconcileNow(wsActive.workspaceId, 'manual');
+    const r3 = reconciler.reconcileNow(wsActive.workspaceId, 'timer');
+    assert.equal(r2.added, false);
+    assert.equal(r3.added, false);
+    assert.equal(store.listProjectSnapshots(wsActive.workspaceId).length, 2);
+
+    // Revoked & reauthRequired workspaces MUST NOT be re-enabled or re-evaluated!
+    assert.equal(store.getWorkspace(wsRevoked.workspaceId).revoked, true);
+    assert.equal(store.getWorkspace(wsReauth.workspaceId).reauthRequired, true);
+    assert.equal(store.getWorkspace(wsReauth.workspaceId).paused, true);
+    assert.equal(store.listProjectSnapshots(wsReauth.workspaceId).at(-1).evaluatorVersion, 'p2.1a-eval-v1');
+  } finally {
+    reconciler?.closeAll();
+    store?.close();
+    fxActive.dispose();
+    fxRevoked.dispose();
+    fxReauth.dispose();
+    dbDir.dispose();
   }
 });

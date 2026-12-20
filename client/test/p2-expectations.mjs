@@ -38,6 +38,8 @@ export const PINNED_REFS = {
   tracedesk: {
     awaitingOwner: 'f340507beea75daf42c05231d9699a735c6a7cb5',
     p1Archived: '35ba83a379728e5626736be8071fc01a0e7e5210',
+    p21aC2Code: 'f746bc50817a31d3ad6ff6ba364a8abf91926e8d',
+    p21aC2Handoff: '3630eff9b75e729606150cbe51f688eadbd7b5d0',
   },
 };
 
@@ -95,6 +97,19 @@ export const EXPECTED_SCENARIOS = {
     currentTasksCount: 0,
     p2NotStarted: true,
     soakBelongsOnlyToC2: true,
+  },
+  tracedesk_3630eff: {
+    profile: 'tracedesk',
+    currentPhase: 'P2.1-A',
+    currentCandidate: 2,
+    currentCodeCommit: 'f746bc5',
+    currentStageStatus: 'awaiting_owner',
+    currentTasksCount: 0,
+    nextOwnerIncludes: '项目负责人',
+    historicalArchivedPhase: 'P1',
+    historicalArchivedCommit: '35ba83a',
+    historicalRejectedCommit: 'e78d4b1',
+    soakBelongsOnlyToP1C2: 'b4cc808',
   },
 };
 
