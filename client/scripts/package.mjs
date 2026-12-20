@@ -66,8 +66,8 @@ const appPaths = await packager({
     CompanyName: 'TraceDesk',
     ProductName: 'TraceDesk',
     FileDescription: includeTestBridge
-      ? 'TraceDesk Local Engineering Review Client (P1 Test Harness Build)'
-      : 'TraceDesk Local Engineering Review Client (P1)',
+      ? `TraceDesk Local Engineering Review Client (${pkg.version} Test Harness)`
+      : `TraceDesk Local Engineering Review Client (${pkg.version})`,
   },
 });
 
@@ -85,7 +85,7 @@ await flipFuses(exePath, {
 rmSync(stageDir, { recursive: true, force: true });
 console.log(
   includeTestBridge
-    ? 'Packaged P1 TEST-HARNESS build (with test-control bridge) at:'
-    : 'Packaged P1 PRODUCTION RELEASE build (test-control bridge stripped) at:',
+    ? `Packaged ${pkg.version} TEST-HARNESS build (with test-control bridge) at:`
+    : `Packaged ${pkg.version} PRODUCTION RELEASE build (test-control bridge stripped) at:`,
   appPaths[0],
 );

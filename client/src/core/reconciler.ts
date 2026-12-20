@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, watch, type FSWatcher } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { readProjectScopeDoubleCheck } from './project-scope.js';
 import { inspectGitWorktree, readScopeDoubleCheck } from './scope.js';
 import type { TraceDeskStore } from './store.js';
 import type { CheckVia, ReconcileResult, WorkspaceRecord } from './types.js';
@@ -161,17 +162,43 @@ export class WorkspaceReconciler {
     }
     slot.watchers = [];
 
-    const watchTargets = [
-      join(ws.realRootPath, 'Genesis'),
-      join(ws.realRootPath, 'ReplayDelta'),
-    ];
-    const manifestsDir = join(ws.realRootPath, 'manifests');
-    if (existsSync(manifestsDir)) {
-      watchTargets.push(manifestsDir);
-    }
-    const wt = inspectGitWorktree(ws.realRootPath);
-    if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
-      watchTargets.push(wt.gitDir);
+    const watchTargets: string[] = [];
+    if (ws.workspaceKind === 'project_p2' && ws.projectScope) {
+      // Watch ONLY safe subdirectories containing approved relative paths (never root itself, to avoid Windows EPERM on root rename).
+      const subDirs = new Set<string>();
+      for (const rel of ws.projectScope.allowedPaths) {
+        const dirRel = dirname(rel);
+        if (dirRel && dirRel !== '.' && dirRel !== '/') {
+          subDirs.add(join(ws.realRootPath, dirRel));
+          // Also watch immediate parent subdir (e.g. docs/ if docs/reviews/M2.6.md is watched).
+          const parentRel = dirname(dirRel);
+          if (parentRel && parentRel !== '.' && parentRel !== '/') {
+            subDirs.add(join(ws.realRootPath, parentRel));
+          }
+        }
+      }
+      for (const d of subDirs) {
+        if (existsSync(d)) watchTargets.push(d);
+      }
+      if (ws.projectScope.permissions.allowGit) {
+        const wt = inspectGitWorktree(ws.realRootPath);
+        if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
+          watchTargets.push(wt.gitDir);
+        }
+      }
+    } else {
+      watchTargets.push(
+        join(ws.realRootPath, 'Genesis'),
+        join(ws.realRootPath, 'ReplayDelta'),
+      );
+      const manifestsDir = join(ws.realRootPath, 'manifests');
+      if (existsSync(manifestsDir)) {
+        watchTargets.push(manifestsDir);
+      }
+      const wt = inspectGitWorktree(ws.realRootPath);
+      if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
+        watchTargets.push(wt.gitDir);
+      }
     }
 
     const validTargets = [...new Set(watchTargets)].filter((d) => this.isSafeWatchDir(d));
@@ -275,8 +302,21 @@ export class WorkspaceReconciler {
       };
     }
 
-    const outcome = readScopeDoubleCheck(ws.rootPath, ws.realRootPath);
-    const result = this.store.applyReconcileRead(workspaceId, gen, via, outcome);
+    let result: ReconcileResult;
+    if (ws.workspaceKind === 'project_p2') {
+      if (!ws.projectScope) {
+        result = this.store.applyProjectReconcileRead(workspaceId, gen, via, {
+          ok: false,
+          reason: 'missing_project_scope',
+        });
+      } else {
+        const outcome = readProjectScopeDoubleCheck(ws.rootPath, ws.realRootPath, ws.projectScope);
+        result = this.store.applyProjectReconcileRead(workspaceId, gen, via, outcome);
+      }
+    } else {
+      const outcome = readScopeDoubleCheck(ws.rootPath, ws.realRootPath);
+      result = this.store.applyReconcileRead(workspaceId, gen, via, outcome);
+    }
 
     // If any watchers died (error / offline dir) and workspace is readable again, re-attach watchers cleanly.
     if (result.state === 'readable' && !result.discardedStaleGeneration) {

@@ -12,9 +12,19 @@ import {
 import { dirname, join, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describePendingReview, diffSnapshots, evaluate, merge } from './domain.js';
-import { sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
+import { evaluateProjectBatch } from './project-adapters.js';
+import {
+  MAX_PROJECT_DOC_BYTES,
+  normalizeRelativePath,
+  sanitizeManualMappings,
+  validateProjectAllowedPaths,
+  type ProjectReadBatch,
+} from './project-scope.js';
+import { readBoundedFileInScope, sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
 import {
   EVALUATOR_VERSION,
+  PROJECT_EVALUATOR_VERSION,
+  PROJECT_SCOPE_VERSION,
   SCHEMA_VERSION,
   SCOPE_VERSION,
   type BackupListItem,
@@ -26,9 +36,18 @@ import {
   type DecisionDraft,
   type DecisionKind,
   type DecisionRecord,
+  type ProjectConfirmationChoice,
+  type ProjectConfirmationRecord,
+  type ProjectEvidenceView,
+  type ProjectOverview,
+  type ProjectProfile,
+  type ProjectScopeConfig,
+  type ProjectSnapshot,
   type ReconcileResult,
   type ReviewSnapshot,
   type Run,
+  type SourceClass,
+  type WorkspaceKind,
   type WorkspaceRecord,
   type WorkspaceSummary,
   type WorktreeIdentity,
@@ -280,19 +299,89 @@ export class TraceDeskStore {
         updated_at TEXT NOT NULL,
         FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
       );
+
+      -- P2.1-A read-only project overview snapshots (additive, P1 tables untouched).
+      CREATE TABLE IF NOT EXISTS project_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        auth_generation INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        via TEXT NOT NULL,
+        evaluator_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        worktree_json TEXT NOT NULL,
+        overview_json TEXT NOT NULL,
+        source_digests_json TEXT NOT NULL,
+        sanitized_only INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_snapshots_ws_id ON project_snapshots(workspace_id, id);
+
+      -- Versioned read-only snapshot text blobs so opening historical evidence never misrepresents edited live files.
+      CREATE TABLE IF NOT EXISTS project_snapshot_blobs (
+        workspace_id TEXT NOT NULL,
+        snapshot_id INTEGER NOT NULL,
+        relative_path TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        content_text TEXT NOT NULL,
+        PRIMARY KEY(workspace_id, snapshot_id, relative_path),
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      -- Local-only user confirmations bound to specific authoritative file digests.
+      CREATE TABLE IF NOT EXISTS project_confirmations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        field_key TEXT NOT NULL,
+        target_label TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        note TEXT NOT NULL,
+        bound_digests_json TEXT NOT NULL,
+        bound_snapshot_id INTEGER NOT NULL,
+        validity TEXT NOT NULL DEFAULT 'valid',
+        invalidated_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        superseded_by INTEGER,
+        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_confirmations_ws ON project_confirmations(workspace_id, id);
     `);
 
-    // Idempotent column migration for backups created before reauth_required existed.
+    // Idempotent column migrations for P1 databases & backups.
     const cols = this.db.prepare('PRAGMA table_info(workspaces)').all() as { name: string }[];
     if (!cols.some((c) => c.name === 'reauth_required')) {
       this.db.exec('ALTER TABLE workspaces ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.some((c) => c.name === 'workspace_kind')) {
+      this.db.exec("ALTER TABLE workspaces ADD COLUMN workspace_kind TEXT NOT NULL DEFAULT 'synthetic_p1'");
+    }
+    if (!cols.some((c) => c.name === 'source_class')) {
+      this.db.exec("ALTER TABLE workspaces ADD COLUMN source_class TEXT NOT NULL DEFAULT 'synthetic_sample'");
+    }
+    if (!cols.some((c) => c.name === 'project_profile')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN project_profile TEXT');
+    }
+    if (!cols.some((c) => c.name === 'project_scope_json')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN project_scope_json TEXT');
+    }
 
-    const upsertMeta = this.db.prepare(
-      'INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)',
-    );
-    upsertMeta.run('schema_version', String(SCHEMA_VERSION));
-    upsertMeta.run('evaluator_version', EVALUATOR_VERSION);
+    this.db
+      .prepare(
+        'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run('schema_version', String(SCHEMA_VERSION));
+    this.db
+      .prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)')
+      .run('evaluator_version', EVALUATOR_VERSION);
+    this.db
+      .prepare(
+        'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run('project_evaluator_version', PROJECT_EVALUATOR_VERSION);
   }
 
   getSqliteInfo(): { sqliteVersion: string; journalMode: string } {
@@ -318,8 +407,20 @@ export class TraceDeskStore {
   }
 
   private mapWorkspace(row: Record<string, unknown>): WorkspaceRecord {
+    const kind = (row.workspace_kind ? String(row.workspace_kind) : 'synthetic_p1') as WorkspaceKind;
+    const sourceClass = (
+      row.source_class
+        ? String(row.source_class)
+        : kind === 'project_p2'
+          ? 'real_project'
+          : 'synthetic_sample'
+    ) as SourceClass;
     return {
       workspaceId: String(row.workspace_id),
+      workspaceKind: kind,
+      sourceClass,
+      projectProfile: row.project_profile ? (String(row.project_profile) as ProjectProfile) : null,
+      projectScope: parseNullableJson<ProjectScopeConfig>(row.project_scope_json),
       label: String(row.label),
       rootPath: String(row.root_path),
       realRootPath: String(row.real_root_path),
@@ -342,6 +443,43 @@ export class TraceDeskStore {
       lastCheckState: String(row.last_check_state) as WorkspaceRecord['lastCheckState'],
       lastCheckReason: row.last_check_reason ? String(row.last_check_reason) : null,
       lastWorktree: parseNullableJson<WorktreeIdentity>(row.last_worktree_json),
+    };
+  }
+
+  private mapProjectSnapshot(row: Record<string, unknown>): ProjectSnapshot {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      authGeneration: Number(row.auth_generation),
+      fingerprint: String(row.fingerprint),
+      via: String(row.via) as CheckVia,
+      evaluatorVersion: String(row.evaluator_version),
+      createdAt: String(row.created_at),
+      worktree: parseJson<WorktreeIdentity>(row.worktree_json),
+      overview: parseJson<ProjectOverview>(row.overview_json),
+      sourceDigests: parseJson<Record<string, string | null>>(row.source_digests_json),
+      sanitizedOnly: Number(row.sanitized_only ?? 0) === 1,
+    };
+  }
+
+  private mapProjectConfirmation(row: Record<string, unknown>): ProjectConfirmationRecord {
+    return {
+      id: Number(row.id),
+      workspaceId: String(row.workspace_id),
+      fieldKey: String(row.field_key),
+      targetLabel: String(row.target_label),
+      choice: String(row.choice) as ProjectConfirmationChoice,
+      note: String(row.note),
+      boundDigests: parseJson<Record<string, string | null>>(row.bound_digests_json),
+      boundSnapshotId: Number(row.bound_snapshot_id),
+      validity: String(row.validity) as ProjectConfirmationRecord['validity'],
+      invalidatedReason: row.invalidated_reason ? String(row.invalidated_reason) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      supersededBy:
+        row.superseded_by !== null && row.superseded_by !== undefined
+          ? Number(row.superseded_by)
+          : null,
     };
   }
 
@@ -441,7 +579,7 @@ export class TraceDeskStore {
 
     return this.withImmediateTx(() => {
       const existing = this.db
-        .prepare('SELECT * FROM workspaces WHERE real_root_path = ? AND revoked = 0')
+        .prepare("SELECT * FROM workspaces WHERE real_root_path = ? AND workspace_kind = 'synthetic_p1' AND revoked = 0")
         .get(realRootPath) as Record<string, unknown> | undefined;
       if (existing) {
         return this.mapWorkspace(existing);
@@ -454,10 +592,11 @@ export class TraceDeskStore {
       this.db
         .prepare(
           `INSERT INTO workspaces(
-            workspace_id, label, root_path, real_root_path, auth_generation,
+            workspace_id, workspace_kind, source_class, project_profile, project_scope_json,
+            label, root_path, real_root_path, auth_generation,
             scope_version, paused, revoked, retain_sanitized, notifications_enabled, poll_interval_ms,
             created_at, updated_at, last_check_state
-          ) VALUES (?, ?, ?, ?, 1, ?, 0, 0, 0, ?, ?, ?, ?, 'idle')`,
+          ) VALUES (?, 'synthetic_p1', 'synthetic_sample', NULL, NULL, ?, ?, ?, 1, ?, 0, 0, 0, ?, ?, ?, ?, 'idle')`,
         )
         .run(workspaceId, derivedLabel, rootPath, realRootPath, SCOPE_VERSION, notif, pollMs, now, now);
 
@@ -472,6 +611,149 @@ export class TraceDeskStore {
         .prepare('SELECT * FROM workspaces WHERE workspace_id = ?')
         .get(workspaceId) as Record<string, unknown>;
       return this.mapWorkspace(created);
+    });
+  }
+
+  authorizeProjectWorkspace(input: {
+    rootPath: string;
+    label?: string;
+    sourceClass: SourceClass;
+    profile: ProjectProfile;
+    allowedPaths: string[];
+    manualMappings?: ProjectScopeConfig['manualMappings'];
+    permissions: {
+      allowRetainHistory: boolean;
+      allowGit: boolean;
+    };
+    notificationsEnabled?: boolean;
+    pollIntervalMs?: number;
+  }): WorkspaceRecord {
+    const { rootPath, realRootPath } = validateAuthorizedRoot(input.rootPath);
+    const allowedPaths = validateProjectAllowedPaths(input.allowedPaths);
+    const manualMappings = sanitizeManualMappings(input.manualMappings, allowedPaths);
+    const dirHint =
+      rootPath
+        .replace(/[\\/]+$/, '')
+        .split(/[\\/]/)
+        .at(-1) || 'project';
+    const derivedLabel = input.label?.trim() || dirHint;
+    const scopeConfig: ProjectScopeConfig = {
+      profile: input.profile,
+      allowedPaths,
+      manualMappings,
+      permissions: {
+        allowRead: true,
+        allowRetainHistory: Boolean(input.permissions.allowRetainHistory),
+        allowGit: Boolean(input.permissions.allowGit),
+        allowNetwork: false,
+        allowOutbound: false,
+      },
+      directoryHint: dirHint,
+    };
+
+    return this.withImmediateTx(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM workspaces WHERE real_root_path = ? AND workspace_kind = 'project_p2' AND revoked = 0")
+        .get(realRootPath) as Record<string, unknown> | undefined;
+      if (existing) {
+        return this.mapWorkspace(existing);
+      }
+
+      const now = nowIso();
+      const workspaceId = 'ws-' + randomUUID().slice(0, 8);
+      const notif = input.notificationsEnabled === false ? 0 : 1;
+      const pollMs = typeof input.pollIntervalMs === 'number' ? input.pollIntervalMs : null;
+
+      this.db
+        .prepare(
+          `INSERT INTO workspaces(
+            workspace_id, workspace_kind, source_class, project_profile, project_scope_json,
+            label, root_path, real_root_path, auth_generation,
+            scope_version, paused, revoked, reauth_required, retain_sanitized, notifications_enabled, poll_interval_ms,
+            created_at, updated_at, last_check_state
+          ) VALUES (?, 'project_p2', ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 0, 0, ?, ?, ?, ?, 'idle')`,
+        )
+        .run(
+          workspaceId,
+          input.sourceClass,
+          input.profile,
+          JSON.stringify(scopeConfig),
+          derivedLabel,
+          rootPath,
+          realRootPath,
+          PROJECT_SCOPE_VERSION,
+          notif,
+          pollMs,
+          now,
+          now,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO current_head(workspace_id, last_review_id, last_check_id, last_decision_id, updated_at)
+           VALUES (?, NULL, NULL, NULL, ?)`,
+        )
+        .run(workspaceId, now);
+
+      return this.getWorkspace(workspaceId)!;
+    });
+  }
+
+  updateProjectScope(
+    workspaceId: string,
+    update: {
+      profile?: ProjectProfile;
+      sourceClass?: SourceClass;
+      allowedPaths?: string[];
+      manualMappings?: ProjectScopeConfig['manualMappings'];
+      permissions?: { allowRetainHistory?: boolean; allowGit?: boolean };
+    },
+  ): WorkspaceRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.workspaceKind !== 'project_p2' || !ws.projectScope) throw new Error('not_project_workspace');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+
+      const nextProfile = update.profile ?? ws.projectScope.profile;
+      const nextSourceClass = update.sourceClass ?? ws.sourceClass;
+      const nextAllowed =
+        update.allowedPaths !== undefined
+          ? validateProjectAllowedPaths(update.allowedPaths)
+          : ws.projectScope.allowedPaths;
+      const nextMappings =
+        update.manualMappings !== undefined
+          ? sanitizeManualMappings(update.manualMappings, nextAllowed)
+          : sanitizeManualMappings(ws.projectScope.manualMappings, nextAllowed);
+
+      const nextScope: ProjectScopeConfig = {
+        profile: nextProfile,
+        allowedPaths: nextAllowed,
+        manualMappings: nextMappings,
+        permissions: {
+          allowRead: true,
+          allowRetainHistory:
+            update.permissions?.allowRetainHistory ?? ws.projectScope.permissions.allowRetainHistory,
+          allowGit: update.permissions?.allowGit ?? ws.projectScope.permissions.allowGit,
+          allowNetwork: false,
+          allowOutbound: false,
+        },
+        directoryHint: ws.projectScope.directoryHint,
+      };
+
+      const now = nowIso();
+      const nextGen = ws.authGeneration + 1;
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET source_class = ?, project_profile = ?, project_scope_json = ?,
+               auth_generation = ?, updated_at = ?
+           WHERE workspace_id = ?`,
+        )
+        .run(nextSourceClass, nextProfile, JSON.stringify(nextScope), nextGen, now, workspaceId);
+
+      return this.getWorkspace(workspaceId)!;
     });
   }
 
@@ -572,16 +854,22 @@ export class TraceDeskStore {
       )
       .run(nextGen, retainSanitized ? 1 : 0, `[revoked:${ws.workspaceId}]`, now, reason, ws.workspaceId);
 
-    // Always purge local evidence caches, raw run copies, source revisions and drafts.
+    // Always purge local evidence caches, raw run copies, source revisions, drafts, and P2 raw snapshot text blobs.
     this.db.prepare('DELETE FROM decision_drafts WHERE workspace_id = ?').run(ws.workspaceId);
     this.db.prepare('DELETE FROM run_variants WHERE workspace_id = ?').run(ws.workspaceId);
     this.db.prepare('DELETE FROM source_revisions WHERE workspace_id = ?').run(ws.workspaceId);
+    this.db.prepare('DELETE FROM project_snapshot_blobs WHERE workspace_id = ?').run(ws.workspaceId);
 
     if (!retainSanitized) {
       this.db.prepare('DELETE FROM reviews WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_snapshots WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db.prepare('DELETE FROM project_confirmations WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM collection_checks WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM decisions WHERE workspace_id = ?').run(ws.workspaceId);
       this.db.prepare('DELETE FROM current_head WHERE workspace_id = ?').run(ws.workspaceId);
+      this.db
+        .prepare('UPDATE workspaces SET project_scope_json = NULL WHERE workspace_id = ?')
+        .run(ws.workspaceId);
     } else {
       const reviewRows = this.db
         .prepare('SELECT id, worktree_json, frame_json FROM reviews WHERE workspace_id = ?')
@@ -598,6 +886,51 @@ export class TraceDeskStore {
         const sanitizedFrame = { target: frame.target, key: frame.key, runs: [] };
         upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
       }
+
+      // Sanitize P2 project snapshots: strip raw worktree paths & raw excerpts while keeping high-level status/conflict summary.
+      const p2Rows = this.db
+        .prepare('SELECT id, worktree_json, overview_json FROM project_snapshots WHERE workspace_id = ?')
+        .all(ws.workspaceId) as { id: number; worktree_json: string; overview_json: string }[];
+      const updP2 = this.db.prepare(
+        'UPDATE project_snapshots SET worktree_json = ?, overview_json = ?, sanitized_only = 1 WHERE id = ?',
+      );
+      for (const row of p2Rows) {
+        const wt = parseJson<WorktreeIdentity>(row.worktree_json);
+        wt.worktreeRoot = null;
+        wt.gitDir = null;
+        wt.error = null;
+        const ov = parseJson<ProjectOverview>(row.overview_json);
+        const scrubCitations = (cits: { excerpt: string }[]) =>
+          cits.map((c) => ({ ...c, excerpt: '[sanitized after revocation]' }));
+        ov.stage.citations = scrubCitations(ov.stage.citations) as typeof ov.stage.citations;
+        ov.stage.stages = ov.stage.stages.map((s) => ({
+          ...s,
+          citation: { ...s.citation, excerpt: '[sanitized after revocation]' },
+        }));
+        ov.currentTasks = ov.currentTasks.map((t) => ({
+          ...t,
+          citations: scrubCitations(t.citations) as typeof t.citations,
+        }));
+        ov.nextOwnerRole.citations = scrubCitations(ov.nextOwnerRole.citations) as typeof ov.nextOwnerRole.citations;
+        ov.nextSteps = ov.nextSteps.map((n) => ({
+          ...n,
+          citations: scrubCitations(n.citations) as typeof n.citations,
+        }));
+        ov.stopPoints = ov.stopPoints.map((sp) => ({
+          ...sp,
+          citations: scrubCitations(sp.citations) as typeof sp.citations,
+        }));
+        ov.gaps = ov.gaps.map((g) => ({
+          ...g,
+          citations: scrubCitations(g.citations) as typeof g.citations,
+        }));
+        ov.localObservations = ov.localObservations.map((o) => ({
+          ...o,
+          citations: scrubCitations(o.citations) as typeof o.citations,
+        }));
+        updP2.run(JSON.stringify(wt), JSON.stringify(ov), row.id);
+      }
+
       this.db
         .prepare(
           `UPDATE collection_checks
@@ -942,6 +1275,518 @@ export class TraceDeskStore {
     });
   }
 
+  applyProjectReconcileRead(
+    workspaceId: string,
+    expectedAuthGeneration: number,
+    via: CheckVia,
+    outcome: { ok: true; batch: ProjectReadBatch } | { ok: false; reason: string },
+  ): ReconcileResult {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (
+        !ws ||
+        ws.workspaceKind !== 'project_p2' ||
+        ws.revoked ||
+        ws.paused ||
+        ws.reauthRequired ||
+        ws.authGeneration !== expectedAuthGeneration
+      ) {
+        return {
+          workspaceId,
+          authGeneration: expectedAuthGeneration,
+          via,
+          state: 'unknown',
+          reason: ws?.reauthRequired ? 'reauth_required' : 'stale_or_revoked_generation',
+          added: false,
+          discardedStaleGeneration: true,
+          check: null,
+          lastReview: null,
+          lastProjectSnapshot: null,
+        };
+      }
+
+      const now = nowIso();
+      const snaps = this.listProjectSnapshots(workspaceId);
+      let lastSnap = snaps.at(-1) ?? null;
+
+      if (!outcome.ok) {
+        const checkInsert = this.db
+          .prepare(
+            `INSERT INTO collection_checks(
+              workspace_id, auth_generation, via, state, reason, checked_at, last_review_id, worktree_json, source_fingerprint
+            ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, NULL, NULL)`,
+          )
+          .run(workspaceId, expectedAuthGeneration, via, outcome.reason, now, lastSnap?.id ?? null);
+        const checkId = Number(checkInsert.lastInsertRowid);
+
+        this.db
+          .prepare(
+            `UPDATE workspaces
+             SET last_check_state = 'unknown', last_check_reason = ?, updated_at = ?
+             WHERE workspace_id = ?`,
+          )
+          .run(outcome.reason, now, workspaceId);
+
+        this.upsertCurrentHead(workspaceId, lastSnap?.id ?? null, checkId, null, now);
+
+        return {
+          workspaceId,
+          authGeneration: expectedAuthGeneration,
+          via,
+          state: 'unknown',
+          reason: outcome.reason,
+          added: false,
+          discardedStaleGeneration: false,
+          check: this.getCheckById(checkId),
+          lastReview: null,
+          lastProjectSnapshot: lastSnap,
+        };
+      }
+
+      const { batch } = outcome;
+      let added = false;
+
+      if (batch.fingerprint !== lastSnap?.fingerprint) {
+        const overview = evaluateProjectBatch(batch, ws.label, ws.sourceClass);
+        const ins = this.db
+          .prepare(
+            `INSERT INTO project_snapshots(
+              workspace_id, auth_generation, fingerprint, via, evaluator_version,
+              created_at, worktree_json, overview_json, source_digests_json, sanitized_only
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          )
+          .run(
+            workspaceId,
+            expectedAuthGeneration,
+            batch.fingerprint,
+            via,
+            PROJECT_EVALUATOR_VERSION,
+            now,
+            JSON.stringify(batch.worktree),
+            JSON.stringify(overview),
+            JSON.stringify(batch.sourceDigests),
+          );
+        const newSnapId = Number(ins.lastInsertRowid);
+
+        if (batch.scopeConfig.permissions.allowRetainHistory) {
+          const insBlob = this.db.prepare(
+            `INSERT OR REPLACE INTO project_snapshot_blobs(
+              workspace_id, snapshot_id, relative_path, sha256, size_bytes, content_text
+            ) VALUES (?, ?, ?, ?, ?, ?)`,
+          );
+          for (const f of batch.files) {
+            if (f.meta.exists && f.meta.readable && f.meta.sha256 && f.text !== null) {
+              insBlob.run(
+                workspaceId,
+                newSnapId,
+                f.meta.relativePath,
+                f.meta.sha256,
+                f.meta.sizeBytes ?? Buffer.byteLength(f.text, 'utf8'),
+                f.text,
+              );
+            }
+          }
+        }
+
+        // Precision invalidation: ONLY invalidate user confirmations whose bound critical source files changed!
+        const activeConfirmations = this.db
+          .prepare(
+            "SELECT * FROM project_confirmations WHERE workspace_id = ? AND validity = 'valid' AND superseded_by IS NULL",
+          )
+          .all(workspaceId) as Record<string, unknown>[];
+        const updInvalid = this.db.prepare(
+          "UPDATE project_confirmations SET validity = 'invalidated', invalidated_reason = ?, updated_at = ? WHERE id = ?",
+        );
+        for (const row of activeConfirmations) {
+          const bound = parseJson<Record<string, string | null>>(row.bound_digests_json);
+          const changedBoundPaths: string[] = [];
+          for (const [rel, oldSha] of Object.entries(bound)) {
+            const curSha = batch.sourceDigests[rel] ?? null;
+            if (curSha !== oldSha) {
+              changedBoundPaths.push(rel);
+            }
+          }
+          if (changedBoundPaths.length > 0) {
+            updInvalid.run(
+              `关键依据已变更，仅需重核该项：${changedBoundPaths.join(', ')}`,
+              now,
+              Number(row.id),
+            );
+          }
+        }
+
+        lastSnap = this.getProjectSnapshotById(workspaceId, newSnapId);
+        added = true;
+      }
+
+      const checkInsert = this.db
+        .prepare(
+          `INSERT INTO collection_checks(
+            workspace_id, auth_generation, via, state, reason, checked_at, last_review_id, worktree_json, source_fingerprint
+          ) VALUES (?, ?, ?, 'readable', NULL, ?, ?, ?, ?)`,
+        )
+        .run(
+          workspaceId,
+          expectedAuthGeneration,
+          via,
+          now,
+          lastSnap?.id ?? null,
+          JSON.stringify(batch.worktree),
+          batch.fingerprint,
+        );
+      const checkId = Number(checkInsert.lastInsertRowid);
+
+      this.db
+        .prepare(
+          `UPDATE workspaces
+           SET last_success_check_at = ?,
+               last_review_at = CASE WHEN ? = 1 THEN ? ELSE last_review_at END,
+               last_check_state = 'readable',
+               last_check_reason = NULL,
+               last_worktree_json = ?,
+               updated_at = ?
+           WHERE workspace_id = ?`,
+        )
+        .run(now, added ? 1 : 0, now, JSON.stringify(batch.worktree), now, workspaceId);
+
+      this.upsertCurrentHead(workspaceId, lastSnap?.id ?? null, checkId, null, now);
+
+      return {
+        workspaceId,
+        authGeneration: expectedAuthGeneration,
+        via,
+        state: 'readable',
+        reason: null,
+        added,
+        discardedStaleGeneration: false,
+        check: this.getCheckById(checkId),
+        lastReview: null,
+        lastProjectSnapshot: lastSnap,
+      };
+    });
+  }
+
+  listProjectSnapshots(workspaceId: string): ProjectSnapshot[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_snapshots WHERE workspace_id = ? ORDER BY id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapProjectSnapshot(r));
+  }
+
+  getProjectSnapshotById(workspaceId: string, snapshotId: number): ProjectSnapshot | null {
+    const row = this.db
+      .prepare('SELECT * FROM project_snapshots WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, snapshotId) as Record<string, unknown> | undefined;
+    return row ? this.mapProjectSnapshot(row) : null;
+  }
+
+  getProjectSnapshotEvidence(input: {
+    workspaceId: string;
+    snapshotId: number;
+    relativePath: string;
+    locator?: string | null;
+    lineStart?: number | null;
+    lineEnd?: number | null;
+  }): ProjectEvidenceView {
+    const ws = this.getWorkspace(input.workspaceId);
+    const locator = input.locator ?? null;
+    const lineStart = input.lineStart ?? null;
+    const lineEnd = input.lineEnd ?? null;
+
+    let cleanRel: string;
+    try {
+      cleanRel = normalizeRelativePath(input.relativePath);
+    } catch (err) {
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: input.relativePath,
+        readable: false,
+        snapshotSha256: null,
+        liveSha256: null,
+        liveMatchesSnapshot: false,
+        liveChangedWarning: null,
+        sizeBytes: null,
+        contentPreview: null,
+        truncated: false,
+        reason: err instanceof Error ? err.message : 'invalid_relative_path',
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+
+    if (!ws) {
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: cleanRel,
+        readable: false,
+        snapshotSha256: null,
+        liveSha256: null,
+        liveMatchesSnapshot: false,
+        liveChangedWarning: null,
+        sizeBytes: null,
+        contentPreview: null,
+        truncated: false,
+        reason: 'workspace_not_found',
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+    if (ws.revoked) {
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: cleanRel,
+        readable: false,
+        snapshotSha256: null,
+        liveSha256: null,
+        liveMatchesSnapshot: false,
+        liveChangedWarning: null,
+        sizeBytes: null,
+        contentPreview: null,
+        truncated: false,
+        reason: ws.retainSanitized ? 'sanitized_after_revocation' : 'workspace_revoked',
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+
+    const snap = this.getProjectSnapshotById(input.workspaceId, input.snapshotId);
+    if (!snap) {
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: cleanRel,
+        readable: false,
+        snapshotSha256: null,
+        liveSha256: null,
+        liveMatchesSnapshot: false,
+        liveChangedWarning: null,
+        sizeBytes: null,
+        contentPreview: null,
+        truncated: false,
+        reason: 'snapshot_not_found',
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+
+    const blobRow = this.db
+      .prepare(
+        'SELECT sha256, size_bytes, content_text FROM project_snapshot_blobs WHERE workspace_id = ? AND snapshot_id = ? AND relative_path = ?',
+      )
+      .get(input.workspaceId, input.snapshotId, cleanRel) as
+      | { sha256: string; size_bytes: number; content_text: string }
+      | undefined;
+
+    const snapSha = blobRow?.sha256 ?? snap.sourceDigests[cleanRel] ?? null;
+
+    // Never read live disk when workspace is disarmed after backup restore (`reauthRequired`)!
+    let liveSha: string | null = null;
+    let liveReadError: string | null = null;
+    let liveText: string | null = null;
+    if (!ws.reauthRequired && ws.projectScope?.allowedPaths.includes(cleanRel)) {
+      try {
+        const liveBuf = readBoundedFileInScope(
+          ws.rootPath,
+          ws.realRootPath,
+          cleanRel,
+          MAX_PROJECT_DOC_BYTES,
+        );
+        liveSha = sha256(liveBuf);
+        liveText = liveBuf.toString('utf8');
+      } catch (err) {
+        liveReadError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const maxPreview = 48 * 1024;
+    if (blobRow) {
+      const liveMatchesSnapshot = Boolean(!ws.reauthRequired && liveSha && liveSha === blobRow.sha256);
+      let liveChangedWarning: string | null = null;
+      if (ws.reauthRequired) {
+        liveChangedWarning = `工作区处于备份恢复待重新授权态（已禁止读盘）；下方为历史快照 #${input.snapshotId} 留存原件。`;
+      } else if (!liveMatchesSnapshot) {
+        liveChangedWarning = liveSha
+          ? `当前工作区文件已变更（现 SHA-256 ${liveSha.slice(0, 12)} ≠ 快照 ${blobRow.sha256.slice(0, 12)}）；下方展示历史快照 #${input.snapshotId} 留存原件，不以现文件冒充历史原件。`
+          : `当前工作区文件不可读或已缺失（${liveReadError ?? '未在当前批准范围'}）；下方展示历史快照 #${input.snapshotId} 留存原件。`;
+      }
+      const truncated = blobRow.content_text.length > maxPreview;
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: cleanRel,
+        readable: true,
+        snapshotSha256: blobRow.sha256,
+        liveSha256: liveSha,
+        liveMatchesSnapshot,
+        liveChangedWarning,
+        sizeBytes: blobRow.size_bytes,
+        contentPreview: truncated
+          ? blobRow.content_text.slice(0, maxPreview) + '\n…(已截断显示)'
+          : blobRow.content_text,
+        truncated,
+        reason: null,
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+
+    // No snapshot blob retained (e.g. allowRetainHistory=false): ONLY display live file if SHA-256 matches snapshot EXACTLY!
+    if (snapSha && liveSha && liveSha === snapSha && liveText !== null) {
+      const truncated = liveText.length > maxPreview;
+      return {
+        workspaceId: input.workspaceId,
+        snapshotId: input.snapshotId,
+        relativePath: cleanRel,
+        readable: true,
+        snapshotSha256: snapSha,
+        liveSha256: liveSha,
+        liveMatchesSnapshot: true,
+        liveChangedWarning: null,
+        sizeBytes: Buffer.byteLength(liveText, 'utf8'),
+        contentPreview: truncated ? liveText.slice(0, maxPreview) + '\n…(已截断显示)' : liveText,
+        truncated,
+        reason: null,
+        locator,
+        lineStart,
+        lineEnd,
+      };
+    }
+
+    // Refuse to present a changed live file as if it were the historical snapshot's original!
+    return {
+      workspaceId: input.workspaceId,
+      snapshotId: input.snapshotId,
+      relativePath: cleanRel,
+      readable: false,
+      snapshotSha256: snapSha,
+      liveSha256: liveSha,
+      liveMatchesSnapshot: false,
+      liveChangedWarning:
+        snapSha && liveSha && liveSha !== snapSha
+          ? `当前文件已变更（现 ${liveSha.slice(0, 12)} ≠ 历史快照 ${snapSha.slice(0, 12)}），且未保留历史正文副本；拒绝将现文件冒充为历史原件。`
+          : ws.reauthRequired
+            ? '工作区待重新授权，且该快照未保留历史正文副本。'
+            : null,
+      sizeBytes: null,
+      contentPreview: null,
+      truncated: false,
+      reason:
+        snapSha && liveSha && liveSha !== snapSha
+          ? 'live_file_changed_historical_blob_unavailable'
+          : ws.reauthRequired
+            ? 'reauth_required'
+            : (liveReadError ?? 'historical_evidence_unavailable'),
+      locator,
+      lineStart,
+      lineEnd,
+    };
+  }
+
+  listProjectConfirmations(workspaceId: string): ProjectConfirmationRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_confirmations WHERE workspace_id = ? ORDER BY id DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapProjectConfirmation(r));
+  }
+
+  saveProjectConfirmation(input: {
+    workspaceId: string;
+    fieldKey: string;
+    targetLabel: string;
+    choice: ProjectConfirmationChoice;
+    note: string;
+    boundPaths: string[];
+    boundSnapshotId: number;
+  }): ProjectConfirmationRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(input.workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.workspaceKind !== 'project_p2') throw new Error('not_project_workspace');
+      if (ws.revoked) throw new Error('workspace_revoked');
+
+      const snap = this.getProjectSnapshotById(input.workspaceId, input.boundSnapshotId);
+      if (!snap) throw new Error('snapshot_not_found');
+
+      const boundDigests: Record<string, string | null> = {};
+      const paths = input.boundPaths.length
+        ? input.boundPaths.map((p) => normalizeRelativePath(p))
+        : Object.keys(snap.sourceDigests);
+      for (const rel of paths) {
+        boundDigests[rel] = snap.sourceDigests[rel] ?? null;
+      }
+
+      const now = nowIso();
+      const prevRows = this.db
+        .prepare(
+          'SELECT id FROM project_confirmations WHERE workspace_id = ? AND field_key = ? AND superseded_by IS NULL',
+        )
+        .all(input.workspaceId, input.fieldKey) as { id: number }[];
+
+      const ins = this.db
+        .prepare(
+          `INSERT INTO project_confirmations(
+            workspace_id, field_key, target_label, choice, note,
+            bound_digests_json, bound_snapshot_id, validity, invalidated_reason,
+            created_at, updated_at, superseded_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'valid', NULL, ?, ?, NULL)`,
+        )
+        .run(
+          input.workspaceId,
+          input.fieldKey.trim(),
+          input.targetLabel.trim().slice(0, 200),
+          input.choice,
+          input.note.trim().slice(0, 2000),
+          JSON.stringify(boundDigests),
+          snap.id,
+          now,
+          now,
+        );
+      const newId = Number(ins.lastInsertRowid);
+
+      const updPrev = this.db.prepare(
+        'UPDATE project_confirmations SET superseded_by = ?, updated_at = ? WHERE id = ?',
+      );
+      for (const prev of prevRows) {
+        updPrev.run(newId, now, prev.id);
+      }
+
+      const created = this.db
+        .prepare('SELECT * FROM project_confirmations WHERE id = ?')
+        .get(newId) as Record<string, unknown>;
+      return this.mapProjectConfirmation(created);
+    });
+  }
+
+  revokeProjectConfirmation(workspaceId: string, confirmationId: number): ProjectConfirmationRecord {
+    return this.withImmediateTx(() => {
+      const ws = this.getWorkspace(workspaceId);
+      if (!ws) throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      const existing = this.db
+        .prepare('SELECT * FROM project_confirmations WHERE workspace_id = ? AND id = ?')
+        .get(workspaceId, confirmationId) as Record<string, unknown> | undefined;
+      if (!existing) throw new Error('confirmation_not_found');
+      const now = nowIso();
+      this.db
+        .prepare(
+          "UPDATE project_confirmations SET validity = 'revoked', invalidated_reason = 'revoked_by_user', updated_at = ? WHERE id = ?",
+        )
+        .run(now, confirmationId);
+      const updated = this.db
+        .prepare('SELECT * FROM project_confirmations WHERE id = ?')
+        .get(confirmationId) as Record<string, unknown>;
+      return this.mapProjectConfirmation(updated);
+    });
+  }
+
   private upsertCurrentHead(
     workspaceId: string,
     lastReviewId: number | null,
@@ -973,9 +1818,12 @@ export class TraceDeskStore {
       const workspaces = this.listWorkspaces();
       for (const ws of workspaces) {
         if (ws.revoked && !ws.retainSanitized) continue;
-        const lastReview = this.listReviews(ws.workspaceId).at(-1) ?? null;
+        const lastReview =
+          ws.workspaceKind === 'project_p2'
+            ? this.listProjectSnapshots(ws.workspaceId).at(-1) ?? null
+            : this.listReviews(ws.workspaceId).at(-1) ?? null;
         const lastCheck = this.listChecks(ws.workspaceId, 1)[0] ?? null;
-        const lastDecision = this.getLatestDecision(ws.workspaceId);
+        const lastDecision = ws.workspaceKind === 'project_p2' ? null : this.getLatestDecision(ws.workspaceId);
         this.upsertCurrentHead(
           ws.workspaceId,
           lastReview?.id ?? null,
@@ -1188,7 +2036,10 @@ export class TraceDeskStore {
         };
       }
       const manifest = JSON.parse(readFileSync(lastManifestPath, 'utf8')) as BackupManifest;
-      if (manifest.dbSha256 !== lastBackupSha256 || manifest.schemaVersion !== SCHEMA_VERSION) {
+      if (
+        manifest.dbSha256 !== lastBackupSha256 ||
+        (manifest.schemaVersion !== SCHEMA_VERSION && manifest.schemaVersion !== 1)
+      ) {
         return {
           verified: false,
           lastVerifiedAt,
@@ -1322,6 +2173,12 @@ export class TraceDeskStore {
       const decCount = Number(
         (checkDb.prepare('SELECT COUNT(*) AS c FROM decisions').get() as { c: number }).c,
       );
+      const projectSnapCount = Number(
+        (checkDb.prepare('SELECT COUNT(*) AS c FROM project_snapshots').get() as { c: number }).c,
+      );
+      const projectConfCount = Number(
+        (checkDb.prepare('SELECT COUNT(*) AS c FROM project_confirmations').get() as { c: number }).c,
+      );
       const disputeRows = checkDb.prepare('SELECT result_json FROM reviews').all() as {
         result_json: string;
       }[];
@@ -1354,6 +2211,8 @@ export class TraceDeskStore {
         reviewCount: revCount,
         decisionCount: decCount,
         historicalDisputeCount,
+        projectSnapshotCount: projectSnapCount,
+        projectConfirmationCount: projectConfCount,
         integrityCheck: integrityRow.integrity_check,
       };
       writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
@@ -1389,7 +2248,7 @@ export class TraceDeskStore {
         return { ok: false, reason: 'backup_or_manifest_missing' };
       }
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as BackupManifest;
-      if (manifest.schemaVersion !== SCHEMA_VERSION) {
+      if (manifest.schemaVersion !== SCHEMA_VERSION && manifest.schemaVersion !== 1) {
         return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
       }
       const actualSha = sha256(readFileSync(backupPath));
@@ -1748,8 +2607,6 @@ export class TraceDeskStore {
   buildWorkspaceSummaries(): WorkspaceSummary[] {
     const workspaces = this.listWorkspaces();
     return workspaces.map((ws) => {
-      const reviews = this.listReviews(ws.workspaceId);
-      const latestReview = reviews.at(-1) ?? null;
       const latestCheck = this.listChecks(ws.workspaceId, 1)[0] ?? null;
       const checkCount = Number(
         (
@@ -1758,6 +2615,60 @@ export class TraceDeskStore {
             .get(ws.workspaceId) as { c: number }
         ).c,
       );
+
+      if (ws.workspaceKind === 'project_p2') {
+        const snaps = this.listProjectSnapshots(ws.workspaceId);
+        const latestProjectSnapshot = snaps.at(-1) ?? null;
+        const confirmations = this.listProjectConfirmations(ws.workspaceId);
+        const activeConfs = confirmations.filter((c) => c.supersededBy === null);
+        const invalidatedCount = activeConfs.filter((c) => c.validity === 'invalidated').length;
+        let needsReview = false;
+        let pendingReason: string | null = null;
+        if (ws.revoked) {
+          needsReview = false;
+        } else if (ws.reauthRequired) {
+          needsReview = true;
+          pendingReason = '从备份恢复，待重新授权目录访问';
+        } else if (ws.lastCheckState === 'unknown') {
+          needsReview = true;
+          pendingReason = `当前状态未知（${ws.lastCheckReason ?? '读取失败'}）`;
+        } else if (latestProjectSnapshot?.overview.hasBlockingConflict) {
+          needsReview = true;
+          pendingReason =
+            latestProjectSnapshot.overview.promotionBlockedReason ?? '存在跨来源冲突或前置签署异常';
+        } else if (invalidatedCount > 0) {
+          needsReview = true;
+          pendingReason = `${invalidatedCount} 项个人确认因关键依据变化需重核`;
+        } else if (
+          latestProjectSnapshot?.overview.stage.status === 'awaiting_owner' ||
+          latestProjectSnapshot?.overview.stage.status === 'awaiting_verification' ||
+          latestProjectSnapshot?.overview.stage.status === 'rejected'
+        ) {
+          needsReview = true;
+          pendingReason = `${latestProjectSnapshot.overview.stage.title}（${latestProjectSnapshot.overview.stage.projectWording}）`;
+        }
+
+        return {
+          workspace: ws,
+          latestReview: null,
+          latestProjectSnapshot,
+          latestCheck,
+          reviewCount: 0,
+          projectSnapshotCount: snaps.length,
+          projectConfirmationCount: activeConfs.filter((c) => c.validity === 'valid').length,
+          invalidatedConfirmationCount: invalidatedCount,
+          checkCount,
+          decisionCount: 0,
+          needsReview,
+          pendingReason,
+          draft: null,
+          latestDecision: null,
+          decisionNeedsReevaluation: false,
+        };
+      }
+
+      const reviews = this.listReviews(ws.workspaceId);
+      const latestReview = reviews.at(-1) ?? null;
       const decisions = this.listDecisions(ws.workspaceId);
       const latestDecision = decisions[0] ?? null;
       const draft = this.getDecisionDraft(ws.workspaceId);
@@ -1765,8 +2676,12 @@ export class TraceDeskStore {
       return {
         workspace: ws,
         latestReview,
+        latestProjectSnapshot: null,
         latestCheck,
         reviewCount: reviews.length,
+        projectSnapshotCount: 0,
+        projectConfirmationCount: 0,
+        invalidatedConfirmationCount: 0,
         checkCount,
         decisionCount: decisions.length,
         needsReview: pending.needsReview,

@@ -25,9 +25,15 @@ import { createSyntheticFixture, sampleRun } from '../dist/core/fixture.js';
 import { sha256 } from '../dist/core/scope.js';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const packagedExe = join(clientDir, 'out', 'test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
-const productionExe = join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
-const productionAsar = join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
+const packagedExe =
+  process.env.TRACEDESK_TEST_EXE ||
+  join(clientDir, 'out', 'test-build', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const productionExe =
+  process.env.TRACEDESK_PROD_EXE ||
+  join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'TraceDesk.exe');
+const productionAsar =
+  process.env.TRACEDESK_PROD_ASAR ||
+  join(clientDir, 'out', 'release', 'TraceDesk-win32-x64', 'resources', 'app.asar');
 
 const r4 = sampleRun('r4', 17);
 const r5 = sampleRun('r5', 16);

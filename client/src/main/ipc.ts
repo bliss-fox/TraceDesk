@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
@@ -8,11 +9,29 @@ import {
 } from 'electron';
 import { createSyntheticFixture, type SyntheticFixture } from '../core/fixture.js';
 import { isPathStrictlyInside } from '../core/scope.js';
-import type { DecisionKind } from '../core/types.js';
+import type {
+  DecisionKind,
+  ManualDocMapping,
+  ManualMappingRole,
+  ProjectConfirmationChoice,
+  ProjectProfile,
+  SourceClass,
+} from '../core/types.js';
 import type { WorkerHost } from './worker-host.js';
 
 const WORKSPACE_ID_RE = /^ws-[a-f0-9]{8}$/;
 const DECISION_KINDS = new Set<DecisionKind>(['accept', 'reverify', 'reject']);
+const PROJECT_PROFILES = new Set<ProjectProfile>(['genesis', 'replaydelta', 'tracedesk', 'generic']);
+const SOURCE_CLASSES = new Set<SourceClass>(['real_project', 'synthetic_sample']);
+const MAPPING_ROLES = new Set<ManualMappingRole>(['status', 'tasks', 'next_step', 'stop_points', 'evidence']);
+const CONFIRMATION_CHOICES = new Set<ProjectConfirmationChoice>([
+  'adopt',
+  'defer',
+  'reject',
+  'custom_priority',
+  'select_source',
+  'undecided',
+]);
 const MAX_TEXT_LEN = 4000;
 const BACKUP_FILE_RE = /^[A-Za-z0-9._-]+\.sqlite$/;
 
@@ -102,6 +121,32 @@ export function validateDraftPayload(raw: unknown) {
   };
 }
 
+function validateAllowedPathsArg(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > 24) throw new Error('invalid_allowed_paths');
+  return raw.map((item) => assertBoundedString(item, 'allowedPath', 256));
+}
+
+function validateManualMappingsArg(raw: unknown): ManualDocMapping[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 24) throw new Error('invalid_manual_mappings');
+  const out: ManualDocMapping[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') throw new Error('invalid_manual_mapping');
+    const obj = item as Record<string, unknown>;
+    const role = obj.role as ManualMappingRole;
+    if (!MAPPING_ROLES.has(role)) throw new Error('invalid_manual_mapping_role');
+    out.push({
+      relativePath: assertBoundedString(obj.relativePath, 'relativePath', 256),
+      sectionHeading:
+        obj.sectionHeading === null || obj.sectionHeading === undefined || obj.sectionHeading === ''
+          ? null
+          : assertBoundedString(obj.sectionHeading, 'sectionHeading', 160),
+      role,
+    });
+  }
+  return out;
+}
+
 function resolveManagedBackupPair(
   backupDir: string,
   backupFileName: unknown,
@@ -129,6 +174,8 @@ export function registerIpcHandlers(options: {
   ownedSyntheticFixtures: SyntheticFixture[];
 }): void {
   const { worker, getWindow, expectedRendererUrl, ownedSyntheticFixtures } = options;
+  // Ephemeral one-time tokens binding native-dialog picked directories so renderer can NEVER supply arbitrary paths.
+  const pendingPickedProjects = new Map<string, { rootPath: string; createdAt: number }>();
 
   function handle<T>(
     channel: string,
@@ -146,7 +193,7 @@ export function registerIpcHandlers(options: {
   handle('tracedesk:chooseWorkspace', async () => {
     const win = getWindow();
     const pick = await dialog.showOpenDialog(win ?? undefined!, {
-      title: '选择只读授权工作区目录（仅读取指定工程清单）',
+      title: '选择 P1 合成只读工作区目录（含 Genesis/runs.json 等）',
       properties: ['openDirectory'],
     });
     if (pick.canceled || !pick.filePaths[0]) {
@@ -156,6 +203,166 @@ export function registerIpcHandlers(options: {
       rootPath: pick.filePaths[0],
     });
     return { canceled: false as const, ...res };
+  });
+
+  handle('tracedesk:pickProjectDirectory', async () => {
+    const win = getWindow();
+    const pick = await dialog.showOpenDialog(win ?? undefined!, {
+      title: '选择只读项目目录（先预览读取范围与权限，不会自动读取或写入）',
+      properties: ['openDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true as const };
+    }
+    const rootPath = pick.filePaths[0];
+    const preview = await worker.call('previewProjectScope', { rootPath });
+    const previewToken = randomUUID();
+    pendingPickedProjects.set(previewToken, { rootPath, createdAt: Date.now() });
+    // Prune stale tokens older than 15 minutes.
+    for (const [tok, entry] of pendingPickedProjects) {
+      if (Date.now() - entry.createdAt > 15 * 60_000) pendingPickedProjects.delete(tok);
+    }
+    return { canceled: false as const, previewToken, preview };
+  });
+
+  handle('tracedesk:previewExistingProjectScope', async (_ev, workspaceId) => {
+    return worker.call('previewExistingProjectScope', {
+      workspaceId: assertWorkspaceId(workspaceId),
+    });
+  });
+
+  handle('tracedesk:authorizeProjectWorkspace', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_project_auth_payload');
+    const p = raw as Record<string, unknown>;
+    const token = assertBoundedString(p.previewToken, 'previewToken', 128);
+    const picked = pendingPickedProjects.get(token);
+    if (!picked) throw new Error('invalid_or_expired_preview_token');
+
+    const profile = p.profile as ProjectProfile;
+    const sourceClass = p.sourceClass as SourceClass;
+    if (!PROJECT_PROFILES.has(profile)) throw new Error('invalid_project_profile');
+    if (!SOURCE_CLASSES.has(sourceClass)) throw new Error('invalid_source_class');
+    const perms = (p.permissions ?? {}) as Record<string, unknown>;
+    if (typeof perms.allowRetainHistory !== 'boolean' || typeof perms.allowGit !== 'boolean') {
+      throw new Error('invalid_project_permissions');
+    }
+
+    const allowedPaths = validateAllowedPathsArg(p.allowedPaths);
+    const manualMappings = validateManualMappingsArg(p.manualMappings);
+    const label =
+      typeof p.label === 'string' && p.label.trim()
+        ? assertBoundedString(p.label.trim(), 'label', 120)
+        : undefined;
+
+    pendingPickedProjects.delete(token);
+    return worker.call('authorizeProjectWorkspace', {
+      rootPath: picked.rootPath,
+      label,
+      sourceClass,
+      profile,
+      allowedPaths,
+      manualMappings,
+      permissions: {
+        allowRetainHistory: perms.allowRetainHistory,
+        allowGit: perms.allowGit,
+      },
+    });
+  });
+
+  handle('tracedesk:updateProjectScope', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_project_scope_payload');
+    const p = raw as Record<string, unknown>;
+    const workspaceId = assertWorkspaceId(p.workspaceId);
+    const profile = p.profile !== undefined ? (p.profile as ProjectProfile) : undefined;
+    if (profile !== undefined && !PROJECT_PROFILES.has(profile)) {
+      throw new Error('invalid_project_profile');
+    }
+    const sourceClass = p.sourceClass !== undefined ? (p.sourceClass as SourceClass) : undefined;
+    if (sourceClass !== undefined && !SOURCE_CLASSES.has(sourceClass)) {
+      throw new Error('invalid_source_class');
+    }
+    const allowedPaths = p.allowedPaths !== undefined ? validateAllowedPathsArg(p.allowedPaths) : undefined;
+    const manualMappings =
+      p.manualMappings !== undefined ? validateManualMappingsArg(p.manualMappings) : undefined;
+    let permissions: { allowRetainHistory?: boolean; allowGit?: boolean } | undefined;
+    if (p.permissions && typeof p.permissions === 'object') {
+      const pm = p.permissions as Record<string, unknown>;
+      permissions = {
+        allowRetainHistory:
+          typeof pm.allowRetainHistory === 'boolean' ? pm.allowRetainHistory : undefined,
+        allowGit: typeof pm.allowGit === 'boolean' ? pm.allowGit : undefined,
+      };
+    }
+    return worker.call('updateProjectScope', {
+      workspaceId,
+      profile,
+      sourceClass,
+      allowedPaths,
+      manualMappings,
+      permissions,
+    });
+  });
+
+  handle('tracedesk:listProjectSnapshots', async (_ev, workspaceId) => {
+    return worker.call('listProjectSnapshots', { workspaceId: assertWorkspaceId(workspaceId) });
+  });
+
+  handle('tracedesk:diffProjectSnapshots', async (_ev, workspaceId, beforeId, afterId) => {
+    const b = beforeId === null || beforeId === undefined ? null : assertPositiveInt(beforeId, 'beforeId');
+    return worker.call('diffProjectSnapshots', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      beforeId: b,
+      afterId: assertPositiveInt(afterId, 'afterId'),
+    });
+  });
+
+  handle('tracedesk:getProjectEvidence', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_evidence_query');
+    const p = raw as Record<string, unknown>;
+    return worker.call('getProjectEvidence', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      snapshotId: assertPositiveInt(p.snapshotId, 'snapshotId'),
+      relativePath: assertBoundedString(p.relativePath, 'relativePath', 256),
+      locator:
+        p.locator === null || p.locator === undefined
+          ? null
+          : assertBoundedString(p.locator, 'locator', 256),
+      lineStart:
+        p.lineStart === null || p.lineStart === undefined
+          ? null
+          : assertPositiveInt(p.lineStart, 'lineStart'),
+      lineEnd:
+        p.lineEnd === null || p.lineEnd === undefined
+          ? null
+          : assertPositiveInt(p.lineEnd, 'lineEnd'),
+    });
+  });
+
+  handle('tracedesk:listProjectConfirmations', async (_ev, workspaceId) => {
+    return worker.call('listProjectConfirmations', { workspaceId: assertWorkspaceId(workspaceId) });
+  });
+
+  handle('tracedesk:saveProjectConfirmation', async (_ev, raw) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_confirmation_payload');
+    const p = raw as Record<string, unknown>;
+    const choice = p.choice as ProjectConfirmationChoice;
+    if (!CONFIRMATION_CHOICES.has(choice)) throw new Error('invalid_confirmation_choice');
+    return worker.call('saveProjectConfirmation', {
+      workspaceId: assertWorkspaceId(p.workspaceId),
+      fieldKey: assertBoundedString(p.fieldKey, 'fieldKey', 160),
+      targetLabel: assertBoundedString(p.targetLabel, 'targetLabel', 200),
+      choice,
+      note: assertBoundedString(p.note ?? '', 'note', 2000),
+      boundPaths: validateAllowedPathsArg(p.boundPaths ?? []),
+      boundSnapshotId: assertPositiveInt(p.boundSnapshotId, 'boundSnapshotId'),
+    });
+  });
+
+  handle('tracedesk:revokeProjectConfirmation', async (_ev, workspaceId, confirmationId) => {
+    return worker.call('revokeProjectConfirmation', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      confirmationId: assertPositiveInt(confirmationId, 'confirmationId'),
+    });
   });
 
   handle('tracedesk:reauthorizeWorkspace', async (_ev, workspaceId) => {

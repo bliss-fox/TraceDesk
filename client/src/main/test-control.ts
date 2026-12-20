@@ -176,6 +176,82 @@ async function handleCmd(
           typeof p.notificationsEnabled === 'boolean' ? p.notificationsEnabled : undefined,
       });
 
+    case 'previewProjectScope':
+      return ctx.worker.call('previewProjectScope', {
+        rootPath: String(p.rootPath),
+      });
+
+    case 'authorizeProjectWorkspace':
+      return ctx.worker.call('authorizeProjectWorkspace', {
+        rootPath: String(p.rootPath),
+        label: typeof p.label === 'string' ? p.label : undefined,
+        sourceClass: (p.sourceClass === 'synthetic_sample' ? 'synthetic_sample' : 'real_project'),
+        profile: String(p.profile) as 'genesis' | 'replaydelta' | 'tracedesk' | 'generic',
+        allowedPaths: Array.isArray(p.allowedPaths) ? p.allowedPaths.map(String) : [],
+        manualMappings: Array.isArray(p.manualMappings)
+          ? (p.manualMappings as { relativePath: string; sectionHeading: string | null; role: 'status' | 'tasks' | 'next_step' | 'stop_points' | 'evidence' }[])
+          : undefined,
+        permissions: {
+          allowRetainHistory: (p.permissions as { allowRetainHistory?: boolean })?.allowRetainHistory !== false,
+          allowGit: (p.permissions as { allowGit?: boolean })?.allowGit !== false,
+        },
+        pollIntervalMs: typeof p.pollIntervalMs === 'number' ? p.pollIntervalMs : undefined,
+        notificationsEnabled:
+          typeof p.notificationsEnabled === 'boolean' ? p.notificationsEnabled : undefined,
+      });
+
+    case 'updateProjectScope':
+      return ctx.worker.call('updateProjectScope', {
+        workspaceId: String(p.workspaceId),
+        profile: p.profile ? (String(p.profile) as 'genesis' | 'replaydelta' | 'tracedesk' | 'generic') : undefined,
+        sourceClass: p.sourceClass ? (String(p.sourceClass) as 'real_project' | 'synthetic_sample') : undefined,
+        allowedPaths: Array.isArray(p.allowedPaths) ? p.allowedPaths.map(String) : undefined,
+        manualMappings: Array.isArray(p.manualMappings)
+          ? (p.manualMappings as { relativePath: string; sectionHeading: string | null; role: 'status' | 'tasks' | 'next_step' | 'stop_points' | 'evidence' }[])
+          : undefined,
+        permissions: p.permissions as { allowRetainHistory?: boolean; allowGit?: boolean } | undefined,
+      });
+
+    case 'listProjectSnapshots':
+      return ctx.worker.call('listProjectSnapshots', { workspaceId: String(p.workspaceId) });
+
+    case 'diffProjectSnapshots':
+      return ctx.worker.call('diffProjectSnapshots', {
+        workspaceId: String(p.workspaceId),
+        beforeId: p.beforeId === null || p.beforeId === undefined ? null : Number(p.beforeId),
+        afterId: Number(p.afterId),
+      });
+
+    case 'getProjectEvidence':
+      return ctx.worker.call('getProjectEvidence', {
+        workspaceId: String(p.workspaceId),
+        snapshotId: Number(p.snapshotId),
+        relativePath: String(p.relativePath),
+        locator: typeof p.locator === 'string' ? p.locator : null,
+        lineStart: typeof p.lineStart === 'number' ? p.lineStart : null,
+        lineEnd: typeof p.lineEnd === 'number' ? p.lineEnd : null,
+      });
+
+    case 'listProjectConfirmations':
+      return ctx.worker.call('listProjectConfirmations', { workspaceId: String(p.workspaceId) });
+
+    case 'saveProjectConfirmation':
+      return ctx.worker.call('saveProjectConfirmation', {
+        workspaceId: String(p.workspaceId),
+        fieldKey: String(p.fieldKey),
+        targetLabel: String(p.targetLabel),
+        choice: String(p.choice) as 'adopt' | 'defer' | 'reject' | 'custom_priority' | 'select_source' | 'undecided',
+        note: typeof p.note === 'string' ? p.note : '',
+        boundPaths: Array.isArray(p.boundPaths) ? p.boundPaths.map(String) : [],
+        boundSnapshotId: Number(p.boundSnapshotId),
+      });
+
+    case 'revokeProjectConfirmation':
+      return ctx.worker.call('revokeProjectConfirmation', {
+        workspaceId: String(p.workspaceId),
+        confirmationId: Number(p.confirmationId),
+      });
+
     case 'reauthorizeWorkspace':
       return ctx.worker.call('reauthorizeWorkspace', {
         workspaceId: String(p.workspaceId),

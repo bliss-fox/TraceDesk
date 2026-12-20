@@ -1,4 +1,6 @@
 import { buildSanitizedHandoffRequest, diffSnapshots } from '../core/domain.js';
+import { diffProjectSnapshots } from '../core/project-adapters.js';
+import { previewProjectScope } from '../core/project-scope.js';
 import { WorkspaceReconciler } from '../core/reconciler.js';
 import { readAuthorizedEvidencePreview } from '../core/scope.js';
 import { TraceDeskStore } from '../core/store.js';
@@ -119,6 +121,143 @@ function dispatch<M extends WorkerMethod>(
         workspace: s.getWorkspace(workspace.workspaceId)!,
         initialCheck,
       } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'previewProjectScope': {
+      const p = params as WorkerMethodMap['previewProjectScope']['params'];
+      return previewProjectScope(p.rootPath) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'previewExistingProjectScope': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['previewExistingProjectScope']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('reauth_required');
+      return previewProjectScope(ws.rootPath) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'authorizeProjectWorkspace': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['authorizeProjectWorkspace']['params'];
+      const workspace = s.authorizeProjectWorkspace({
+        rootPath: p.rootPath,
+        label: p.label,
+        sourceClass: p.sourceClass,
+        profile: p.profile,
+        allowedPaths: p.allowedPaths,
+        manualMappings: p.manualMappings,
+        permissions: p.permissions,
+        notificationsEnabled: p.notificationsEnabled,
+        pollIntervalMs: p.pollIntervalMs,
+      });
+      const initialCheck = r.startWorkspace(workspace.workspaceId, {
+        pollIntervalMs: p.pollIntervalMs,
+        notificationsEnabled: p.notificationsEnabled,
+      });
+      emitStateChanged('authorize_project_workspace', workspace.workspaceId);
+      return {
+        workspace: s.getWorkspace(workspace.workspaceId)!,
+        initialCheck,
+      } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'updateProjectScope': {
+      const { store: s, reconciler: r } = requireInit();
+      const p = params as WorkerMethodMap['updateProjectScope']['params'];
+      r.stopWorkspace(p.workspaceId);
+      const workspace = s.updateProjectScope(p.workspaceId, {
+        profile: p.profile,
+        sourceClass: p.sourceClass,
+        allowedPaths: p.allowedPaths,
+        manualMappings: p.manualMappings,
+        permissions: p.permissions,
+      });
+      const recheck = workspace.paused
+        ? {
+            workspaceId: workspace.workspaceId,
+            authGeneration: workspace.authGeneration,
+            via: 'manual' as const,
+            state: 'unknown' as const,
+            reason: 'workspace_paused',
+            added: false,
+            discardedStaleGeneration: false,
+            check: null,
+            lastReview: null,
+            lastProjectSnapshot: s.listProjectSnapshots(workspace.workspaceId).at(-1) ?? null,
+          }
+        : r.startWorkspace(workspace.workspaceId);
+      emitStateChanged('project_scope_updated', workspace.workspaceId);
+      return {
+        workspace: s.getWorkspace(workspace.workspaceId)!,
+        recheck,
+      } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'listProjectSnapshots': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['listProjectSnapshots']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || (ws.revoked && !ws.retainSanitized)) {
+        return [] as WorkerMethodMap[M]['result'];
+      }
+      return s.listProjectSnapshots(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'getProjectSnapshot': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['getProjectSnapshot']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || (ws.revoked && !ws.retainSanitized)) {
+        return null as WorkerMethodMap[M]['result'];
+      }
+      return s.getProjectSnapshotById(p.workspaceId, p.snapshotId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'diffProjectSnapshots': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['diffProjectSnapshots']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || (ws.revoked && !ws.retainSanitized)) {
+        return null as WorkerMethodMap[M]['result'];
+      }
+      const after = s.getProjectSnapshotById(p.workspaceId, p.afterId);
+      if (!after) return null as WorkerMethodMap[M]['result'];
+      const before = p.beforeId !== null ? s.getProjectSnapshotById(p.workspaceId, p.beforeId) : null;
+      return diffProjectSnapshots(before, after) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'getProjectEvidence': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['getProjectEvidence']['params'];
+      return s.getProjectSnapshotEvidence(p) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'listProjectConfirmations': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['listProjectConfirmations']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws || (ws.revoked && !ws.retainSanitized)) {
+        return [] as WorkerMethodMap[M]['result'];
+      }
+      return s.listProjectConfirmations(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'saveProjectConfirmation': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['saveProjectConfirmation']['params'];
+      const record = s.saveProjectConfirmation(p);
+      emitStateChanged('project_confirmation_saved', p.workspaceId);
+      return record as WorkerMethodMap[M]['result'];
+    }
+
+    case 'revokeProjectConfirmation': {
+      const { store: s } = requireInit();
+      const p = params as WorkerMethodMap['revokeProjectConfirmation']['params'];
+      const record = s.revokeProjectConfirmation(p.workspaceId, p.confirmationId);
+      emitStateChanged('project_confirmation_revoked', p.workspaceId);
+      return record as WorkerMethodMap[M]['result'];
     }
 
     case 'reauthorizeWorkspace': {

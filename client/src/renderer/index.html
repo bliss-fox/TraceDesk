@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
-  <title>TraceDesk · 独立工程复核客户端 (P1)</title>
+  <title>TraceDesk · 独立工程复核客户端 (P2.1-A)</title>
   <link rel="stylesheet" href="app.css">
+  <script defer src="project-view.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -17,26 +18,38 @@
           <path d="M27 4 18 26h5l9-22Z" fill="#ffca4e"/>
         </svg>
         <span>TraceDesk</span>
-        <span class="tag">P1 桌面客户端 · 离线本地</span>
+        <span class="tag">P2.1-A 离线桌面客户端 · 只读识别</span>
       </div>
       <div class="top-actions">
         <span id="workerBadge" class="pill amber">工作进程启动中</span>
-        <button id="btnChooseWorkspace" class="btn primary" type="button">选择只读工作区…</button>
-        <button id="btnCreateSynthetic" class="btn ghost-dark" type="button">创建 P0 合成工作区</button>
+        <button id="btnAddProject" class="btn primary" type="button">添加只读项目…</button>
+        <button id="btnChooseWorkspace" class="btn ghost-dark" type="button">选择 P1 合成工作区…</button>
+        <button id="btnCreateSynthetic" class="btn ghost-dark" type="button">创建 P0/P1 合成示例</button>
       </div>
     </div>
   </header>
 
   <div id="globalBanner" class="banner hidden" role="alert"></div>
 
+  <div id="projectScopeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="scopeModalTitle">
+    <div class="modal-card">
+      <div class="line">
+        <h2 id="scopeModalTitle">首次添加只读项目 · 确认读取范围与权限</h2>
+        <button id="btnCloseScopeModal" class="btn quiet" type="button">取消</button>
+      </div>
+      <div id="projectScopeModalBody" class="mt-md"></div>
+    </div>
+  </div>
+
   <div class="layout">
     <aside class="sidebar">
       <div class="panel">
         <div class="line">
-          <h2>授权工作区</h2>
-          <span id="pendingCounter" class="pill green">待复核 0</span>
+          <h2>工作区与项目</h2>
+          <span id="pendingCounter" class="pill green">待关注 0</span>
         </div>
-        <p class="muted small">关闭窗口后托盘与独立工作进程继续核对；右键托盘「退出」即全部停止。</p>
+        <div id="sourceClassCounts" class="small muted mt-sm"></div>
+        <p class="muted small mt-sm">关闭窗口后托盘与独立工作进程继续核对；右键托盘「退出」即全部停止。</p>
         <div id="workspaceList" class="ws-list"></div>
       </div>
 
@@ -52,18 +65,18 @@
           <button id="btnTogglePause" class="btn quiet" type="button">暂停核对</button>
           <button id="btnBackupSide" class="btn quiet" type="button">创建并验证备份</button>
           <button id="btnRevokeFull" class="btn danger" type="button">撤权（清除全部本地副本）</button>
-          <button id="btnRevokeSanitized" class="btn warn-outline" type="button">撤权（仅留脱敏争议引用）</button>
+          <button id="btnRevokeSanitized" class="btn warn-outline" type="button">撤权（仅留脱敏摘要）</button>
         </div>
       </div>
     </aside>
 
     <main class="main">
       <div id="emptyState" class="panel empty-state">
-        <div class="eyebrow">OFFLINE ENGINEERING REVIEW · ZERO AGENT REQUIRED</div>
-        <h1>从这里接管工程复核的持续感知</h1>
+        <div class="eyebrow">OFFLINE LOCAL-FIRST ENGINEERING WORKBENCH · ZERO AGENT REQUIRED</div>
+        <h1>不看原聊天，也能核对项目进度与下一步</h1>
         <p class="muted">
-          点击右上角「选择只读工作区…」授权包含 <code>Genesis/artifact.bin</code>、<code>Genesis/runs.json</code> 与
-          <code>ReplayDelta/matcher.json</code> 的目录，或点击「创建 P0 合成工作区」在独立临时目录体验九步持续复核与反证保留。
+          点击右上角「添加只读项目…」预览并授权本地只读项目（支持 Genesis、ReplayDelta、TraceDesk 及普通仓库手动映射），
+          或点击「创建 P0/P1 合成示例」体验 P1 持续复核与反证保留。示例与真实资料分开标识和计数。
         </p>
       </div>
 
@@ -79,6 +92,20 @@
         <section id="tab-diff" class="tab-pane hidden"></section>
         <section id="tab-decision" class="tab-pane hidden"></section>
         <section id="tab-audit" class="tab-pane hidden"></section>
+      </div>
+
+      <div id="projectDetail" class="hidden">
+        <div class="tabs" role="tablist">
+          <button class="ptab active" data-ptab="overview" type="button">项目概况</button>
+          <button class="ptab" data-ptab="snapshots" type="button">快照与版本差异</button>
+          <button class="ptab" data-ptab="scope" type="button">范围与手动映射</button>
+          <button class="ptab" data-ptab="audit" type="button">采集审计与备份</button>
+        </div>
+
+        <section id="ptab-overview" class="tab-pane active"></section>
+        <section id="ptab-snapshots" class="tab-pane hidden"></section>
+        <section id="ptab-scope" class="tab-pane hidden"></section>
+        <section id="ptab-audit" class="tab-pane hidden"></section>
       </div>
     </main>
   </div>

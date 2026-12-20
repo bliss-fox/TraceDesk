@@ -8,9 +8,18 @@ import type {
   DecisionKind,
   DecisionRecord,
   EvidenceFileView,
+  ManualDocMapping,
+  ProjectConfirmationChoice,
+  ProjectConfirmationRecord,
+  ProjectEvidenceView,
+  ProjectProfile,
+  ProjectScopePreview,
+  ProjectSnapshot,
+  ProjectSnapshotDiff,
   ReconcileResult,
   ReviewSnapshot,
   SnapshotDiff,
+  SourceClass,
   WorkspaceRecord,
   WorkspaceSummary,
 } from '../core/types.js';
@@ -40,6 +49,79 @@ export type WorkerMethodMap = {
   authorizeWorkspace: {
     params: { rootPath: string; label?: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
     result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+  };
+  previewProjectScope: {
+    params: { rootPath: string };
+    result: ProjectScopePreview;
+  };
+  previewExistingProjectScope: {
+    params: { workspaceId: string };
+    result: ProjectScopePreview;
+  };
+  authorizeProjectWorkspace: {
+    params: {
+      rootPath: string;
+      label?: string;
+      sourceClass: SourceClass;
+      profile: ProjectProfile;
+      allowedPaths: string[];
+      manualMappings?: ManualDocMapping[];
+      permissions: { allowRetainHistory: boolean; allowGit: boolean };
+      pollIntervalMs?: number;
+      notificationsEnabled?: boolean;
+    };
+    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+  };
+  updateProjectScope: {
+    params: {
+      workspaceId: string;
+      profile?: ProjectProfile;
+      sourceClass?: SourceClass;
+      allowedPaths?: string[];
+      manualMappings?: ManualDocMapping[];
+      permissions?: { allowRetainHistory?: boolean; allowGit?: boolean };
+    };
+    result: { workspace: WorkspaceRecord; recheck: ReconcileResult };
+  };
+  listProjectSnapshots: { params: { workspaceId: string }; result: ProjectSnapshot[] };
+  getProjectSnapshot: {
+    params: { workspaceId: string; snapshotId: number };
+    result: ProjectSnapshot | null;
+  };
+  diffProjectSnapshots: {
+    params: { workspaceId: string; beforeId: number | null; afterId: number };
+    result: ProjectSnapshotDiff | null;
+  };
+  getProjectEvidence: {
+    params: {
+      workspaceId: string;
+      snapshotId: number;
+      relativePath: string;
+      locator?: string | null;
+      lineStart?: number | null;
+      lineEnd?: number | null;
+    };
+    result: ProjectEvidenceView;
+  };
+  listProjectConfirmations: {
+    params: { workspaceId: string };
+    result: ProjectConfirmationRecord[];
+  };
+  saveProjectConfirmation: {
+    params: {
+      workspaceId: string;
+      fieldKey: string;
+      targetLabel: string;
+      choice: ProjectConfirmationChoice;
+      note: string;
+      boundPaths: string[];
+      boundSnapshotId: number;
+    };
+    result: ProjectConfirmationRecord;
+  };
+  revokeProjectConfirmation: {
+    params: { workspaceId: string; confirmationId: number };
+    result: ProjectConfirmationRecord;
   };
   reauthorizeWorkspace: {
     params: { workspaceId: string; rootPath: string };

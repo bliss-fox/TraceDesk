@@ -164,6 +164,10 @@
   interface WorkspaceSummary {
     workspace: {
       workspaceId: string;
+      workspaceKind: 'synthetic_p1' | 'project_p2';
+      sourceClass: 'real_project' | 'synthetic_sample';
+      projectProfile: 'genesis' | 'replaydelta' | 'tracedesk' | 'generic' | null;
+      projectScope: Record<string, unknown> | null;
       label: string;
       rootPath: string;
       authGeneration: number;
@@ -179,8 +183,12 @@
       lastWorktree: WorktreeIdentity | null;
     };
     latestReview: ReviewSnapshot | null;
+    latestProjectSnapshot: Record<string, unknown> | null;
     latestCheck: CollectionCheck | null;
     reviewCount: number;
+    projectSnapshotCount: number;
+    projectConfirmationCount: number;
+    invalidatedConfirmationCount: number;
     checkCount: number;
     decisionCount: number;
     needsReview: boolean;
@@ -226,6 +234,16 @@
   interface TraceDeskApi {
     getState(): Promise<AppStatePayload>;
     chooseWorkspace(): Promise<{ canceled: boolean; workspace?: { workspaceId: string } }>;
+    pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; previewToken: string; preview: Record<string, unknown> }>;
+    previewExistingProjectScope(workspaceId: string): Promise<Record<string, unknown>>;
+    authorizeProjectWorkspace(payload: Record<string, unknown>): Promise<{ workspace: { workspaceId: string } }>;
+    updateProjectScope(payload: Record<string, unknown>): Promise<{ workspace: { workspaceId: string } }>;
+    listProjectSnapshots(workspaceId: string): Promise<Record<string, unknown>[]>;
+    diffProjectSnapshots(workspaceId: string, beforeId: number | null, afterId: number): Promise<Record<string, unknown> | null>;
+    getProjectEvidence(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    listProjectConfirmations(workspaceId: string): Promise<Record<string, unknown>[]>;
+    saveProjectConfirmation(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+    revokeProjectConfirmation(workspaceId: string, confirmationId: number): Promise<Record<string, unknown>>;
     reauthorizeWorkspace(workspaceId: string): Promise<{ canceled: boolean; workspace?: { workspaceId: string } }>;
     createSyntheticWorkspace(): Promise<{ workspace: { workspaceId: string } }>;
     reconcileNow(workspaceId: string): Promise<unknown>;
@@ -255,6 +273,23 @@
   }
 
   const api = (window as unknown as { tracedesk: TraceDeskApi }).tracedesk;
+  const pv = (window as unknown as {
+    __tdProjectView: {
+      STATUS_LABELS: Record<string, [string, string]>;
+      PROFILE_LABELS: Record<string, string>;
+      getActiveTab: () => 'overview' | 'snapshots' | 'scope' | 'audit';
+      setActiveTab: (t: 'overview' | 'snapshots' | 'scope' | 'audit') => void;
+      resetSelection: () => void;
+      setSnapshots: (snaps: Record<string, unknown>[], confs: Record<string, unknown>[]) => { beforeId: number | null; afterId: number | null };
+      setDiff: (d: Record<string, unknown> | null) => void;
+      setEvidenceDrawer: (ev: Record<string, unknown> | null) => void;
+      setScopeEditPreview: (p: Record<string, unknown> | null) => void;
+      renderScopePreviewModal: (token: string, preview: Record<string, unknown>, onConfirm: (payload: Record<string, unknown>) => Promise<void>) => void;
+      renderProjectOverviewTab: (summary: WorkspaceSummary, workerDown: boolean, deps: Record<string, unknown>) => void;
+      renderProjectSnapshotsTab: (summary: WorkspaceSummary, onSelectDiff: (b: number | null, a: number) => Promise<void>) => void;
+      renderProjectScopeTab: (summary: WorkspaceSummary, deps: Record<string, unknown>) => void;
+    };
+  }).__tdProjectView;
 
   const VIA_LABELS: Record<string, string> = {
     start: '启动核对',
@@ -455,11 +490,39 @@
     if (appState.runtime.workerState !== 'ready') {
       // Preserve last committed snapshot from cached AppState instead of hiding it (fixes STOP-SHIP-4).
       const summary = getSelectedSummary();
-      if (summary?.latestReview && reviewsCache.length === 0) {
+      if (summary?.workspace.workspaceKind === 'project_p2') {
+        if (summary.latestProjectSnapshot) {
+          pv.setSnapshots([summary.latestProjectSnapshot], []);
+        }
+      } else if (summary?.latestReview && reviewsCache.length === 0) {
         reviewsCache = [summary.latestReview];
         selectedReviewId = summary.latestReview.id;
       }
       renderMainTabs();
+      return;
+    }
+
+    const summary = getSelectedSummary();
+    if (summary?.workspace.workspaceKind === 'project_p2') {
+      try {
+        const [snaps, confs, checks] = await Promise.all([
+          api.listProjectSnapshots(wsId),
+          api.listProjectConfirmations(wsId),
+          api.listChecks(wsId),
+        ]);
+        if (selectedWorkspaceId !== wsId) return;
+        checksCache = checks;
+        const { beforeId, afterId } = pv.setSnapshots(snaps, confs);
+        if (afterId !== null) {
+          const d = await api.diffProjectSnapshots(wsId, beforeId, afterId);
+          pv.setDiff(d);
+        } else {
+          pv.setDiff(null);
+        }
+        renderMainTabs();
+      } catch (err) {
+        showBanner('error', `加载项目概况失败：${err instanceof Error ? err.message : String(err)}`);
+      }
       return;
     }
 
@@ -522,52 +585,84 @@
     const pendingCount = appState.workspaces.filter((w) => !w.workspace.revoked && (workerDown || w.needsReview)).length;
     const counter = document.getElementById('pendingCounter')!;
     counter.className = workerDown ? 'pill red' : pendingCount > 0 ? 'pill amber' : 'pill green';
-    counter.textContent = workerDown ? `当前未知 (${pendingCount})` : `待复核 ${pendingCount}`;
+    counter.textContent = workerDown ? `当前未知 (${pendingCount})` : `待关注 ${pendingCount}`;
+
+    const realProjects = appState.workspaces.filter(
+      (w) => w.workspace.workspaceKind === 'project_p2' && w.workspace.sourceClass === 'real_project',
+    );
+    const syntheticItems = appState.workspaces.filter(
+      (w) => w.workspace.workspaceKind === 'synthetic_p1' || w.workspace.sourceClass === 'synthetic_sample',
+    );
+    const countsEl = document.getElementById('sourceClassCounts')!;
+    countsEl.textContent = `只读项目 ${realProjects.length} · 合成示例/对照 ${syntheticItems.length}（分开计数）`;
+
+    const renderWsButton = (s: WorkspaceSummary): string => {
+      const ws = s.workspace;
+      const active = ws.workspaceId === selectedWorkspaceId ? 'active' : '';
+      let pillClass = 'green';
+      let pillLabel = '正常';
+      if (ws.revoked) {
+        pillClass = 'gray';
+        pillLabel = ws.retainSanitized ? '已撤权·留摘要' : '已撤权';
+      } else if (workerDown) {
+        pillClass = 'amber';
+        pillLabel = '当前未知（降级）';
+      } else if (ws.reauthRequired) {
+        pillClass = 'amber';
+        pillLabel = '待重新授权';
+      } else if (ws.paused) {
+        pillClass = 'gray';
+        pillLabel = '已暂停';
+      } else if (ws.lastCheckState === 'unknown') {
+        pillClass = 'amber';
+        pillLabel = '当前未知';
+      } else if (ws.workspaceKind === 'project_p2' && s.latestProjectSnapshot) {
+        const ov = (s.latestProjectSnapshot as { overview: { hasBlockingConflict: boolean; stage: { status: string } } }).overview;
+        if (ov.hasBlockingConflict) {
+          pillClass = 'red';
+          pillLabel = '来源冲突';
+        } else {
+          const [lbl, tone] = pv.STATUS_LABELS[ov.stage.status] ?? [ov.stage.status, 'gray'];
+          pillClass = tone;
+          pillLabel = lbl;
+        }
+      } else if (s.latestReview) {
+        const [t, l] = reviewTone(
+          s.latestReview.result,
+          false,
+          s.latestReview.worktree.conflictedCount,
+        );
+        pillClass = t;
+        pillLabel = l;
+      }
+      const kindTag =
+        ws.workspaceKind === 'project_p2'
+          ? `${pv.PROFILE_LABELS[ws.projectProfile ?? 'generic'] ?? '项目'}${ws.sourceClass === 'synthetic_sample' ? ' · 合成对照' : ''}`
+          : 'P0/P1 合成示例';
+      const branchInfo = ws.lastWorktree?.isGitRepo
+        ? `Git: ${ws.lastWorktree.detached ? 'DETACHED' : ws.lastWorktree.branch ?? '-'}@${ws.lastWorktree.head?.slice(0, 7) ?? '-'}${ws.lastWorktree.conflictedCount ? '!' : ws.lastWorktree.dirty ? '*' : ''}`
+        : '文件快照';
+      const snapCnt = ws.workspaceKind === 'project_p2' ? s.projectSnapshotCount : s.reviewCount;
+      return `<button type="button" class="ws-item ${active}" data-ws="${esc(ws.workspaceId)}">
+        <div class="ws-title"><span>${esc(ws.label)}</span><span class="pill ${pillClass}">${esc(pillLabel)}</span></div>
+        <div class="ws-sub">${esc(kindTag)} · ${esc(branchInfo)} · 代次 #${ws.authGeneration} · 快照 ${snapCnt}</div>
+      </button>`;
+    };
 
     const listEl = document.getElementById('workspaceList')!;
     if (!appState.workspaces.length) {
-      listEl.innerHTML = '<p class="muted small">暂无授权工作区。</p>';
+      listEl.innerHTML = '<p class="muted small">暂无授权项目或合成示例。</p>';
     } else {
-      listEl.innerHTML = appState.workspaces
-        .map((s) => {
-          const ws = s.workspace;
-          const active = ws.workspaceId === selectedWorkspaceId ? 'active' : '';
-          let pillClass = 'green';
-          let pillLabel = '正常';
-          if (ws.revoked) {
-            pillClass = 'gray';
-            pillLabel = ws.retainSanitized ? '已撤权·留摘要' : '已撤权';
-          } else if (workerDown) {
-            // Never present historical basis as current while worker is down (fixes STOP-SHIP-4).
-            pillClass = 'amber';
-            pillLabel = '当前未知（降级）';
-          } else if (ws.reauthRequired) {
-            pillClass = 'amber';
-            pillLabel = '待重新授权';
-          } else if (ws.paused) {
-            pillClass = 'gray';
-            pillLabel = '已暂停';
-          } else if (ws.lastCheckState === 'unknown') {
-            pillClass = 'amber';
-            pillLabel = '当前未知';
-          } else if (s.latestReview) {
-            const [t, l] = reviewTone(
-              s.latestReview.result,
-              false,
-              s.latestReview.worktree.conflictedCount,
-            );
-            pillClass = t;
-            pillLabel = l;
-          }
-          const branchInfo = ws.lastWorktree?.isGitRepo
-            ? `Git: ${ws.lastWorktree.detached ? 'DETACHED' : ws.lastWorktree.branch ?? '-'}@${ws.lastWorktree.head?.slice(0, 7) ?? '-'}${ws.lastWorktree.conflictedCount ? '!' : ws.lastWorktree.dirty ? '*' : ''}`
-            : '文件级核对';
-          return `<button type="button" class="ws-item ${active}" data-ws="${esc(ws.workspaceId)}">
-            <div class="ws-title"><span>${esc(ws.label)}</span><span class="pill ${pillClass}">${esc(pillLabel)}</span></div>
-            <div class="ws-sub">${esc(branchInfo)} · 代次 #${ws.authGeneration} · 快照 ${s.reviewCount}</div>
-          </button>`;
-        })
-        .join('');
+      const parts: string[] = [];
+      if (realProjects.length) {
+        parts.push(`<div class="ws-group-title">只读项目 (${realProjects.length})</div>`);
+        parts.push(...realProjects.map(renderWsButton));
+      }
+      if (syntheticItems.length) {
+        parts.push(`<div class="ws-group-title">合成示例与对照 (${syntheticItems.length})</div>`);
+        parts.push(...syntheticItems.map(renderWsButton));
+      }
+      listEl.innerHTML = parts.join('');
     }
 
     listEl.querySelectorAll<HTMLButtonElement>('[data-ws]').forEach((btn) => {
@@ -581,6 +676,7 @@
         evidencePreview = null;
         handoffMarkdown = null;
         decisionFeedback = null;
+        pv.resetSelection();
         renderAll();
         if (selectedWorkspaceId) void loadWorkspaceDetails(selectedWorkspaceId);
       });
@@ -1295,16 +1391,183 @@
     });
   }
 
+  function renderProjectAuditTab(): void {
+    const el = document.getElementById('ptab-audit')!;
+    const rt = appState!.runtime;
+    const rows = checksCache
+      .map(
+        (c) => `<tr>
+          <td class="mono">#${c.id}</td>
+          <td>${esc(VIA_LABELS[c.via] ?? c.via)}</td>
+          <td><span class="pill ${c.state === 'readable' ? 'green' : 'amber'}">${c.state === 'readable' ? '可读' : '未知'}</span></td>
+          <td class="mono">代次 #${c.authGeneration}</td>
+          <td class="mono">${c.lastReviewId ? '#' + c.lastReviewId : '—'}</td>
+          <td class="mono">${esc(fmtTime(c.checkedAt))}</td>
+          <td class="muted">${esc(c.reason ?? '—')}</td>
+        </tr>`,
+      )
+      .join('');
+    const bkRows = backupsCache
+      .map(
+        (b) => `<tr>
+          <td class="mono small">${esc(b.backupFile)}</td>
+          <td class="mono small">${esc(fmtTime(b.manifest.createdAt))}</td>
+          <td><span class="pill ${b.valid ? 'green' : 'red'}">${b.valid ? '有效' : '异常'}</span></td>
+          <td><button type="button" class="btn warn-outline" data-prestore="${esc(b.backupFile)}" ${!b.valid ? 'disabled' : ''}>从此备份恢复</button></td>
+        </tr>`,
+      )
+      .join('');
+
+    el.innerHTML = `
+      <div class="panel">
+        <div class="line">
+          <h2>一致性备份与恢复演练</h2>
+          <div class="btn-row no-mt">
+            <button type="button" id="btnPCreateBackup" class="btn primary">创建并验证备份</button>
+            <button type="button" id="btnPRestoreDialog" class="btn quiet">从文件恢复备份…</button>
+          </div>
+        </div>
+        ${
+          backupsCache.length
+            ? `<table class="table"><thead><tr><th>备份文件</th><th>创建时间</th><th>校验</th><th>操作</th></tr></thead><tbody>${bkRows}</tbody></table>`
+            : '<p class="muted small mt-sm">尚未创建本机备份。</p>'
+        }
+      </div>
+      <div class="panel">
+        <div class="line">
+          <h3>运行时与采集审计日志（最近 ${checksCache.length} 条）</h3>
+          <button type="button" id="btnPRestartWorker" class="btn quiet">手动重启工作进程</button>
+        </div>
+        <div class="kv-list">
+          <div class="kv"><span>Electron / SQLite</span><span class="mono">${esc(rt.electronVersion)} / ${esc(rt.sqliteVersion)} (${esc(rt.journalMode)})</span></div>
+          <div class="kv"><span>Main PID / Worker PID</span><span class="mono">${rt.mainPid} / ${rt.workerPid ?? '—'} (${rt.workerState})</span></div>
+        </div>
+        ${
+          checksCache.length
+            ? `<table class="table">
+                <thead><tr><th>编号</th><th>触发方式</th><th>状态</th><th>代次</th><th>快照指针</th><th>时间</th><th>原因</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table>`
+            : '<p class="muted small mt-sm">尚无核对记录。</p>'
+        }
+      </div>
+    `;
+
+    el.querySelector('#btnPCreateBackup')?.addEventListener('click', () => {
+      void runAction(async () => {
+        const out = await api.createBackup();
+        showBanner('ok', `一致性备份已验证：${out.manifest.dbSha256.slice(0, 16)}…`);
+        await refreshAppState();
+      });
+    });
+    el.querySelector('#btnPRestoreDialog')?.addEventListener('click', () => {
+      void runAction(async () => {
+        const res = await api.restoreBackupFromDialog();
+        if (res.canceled) return;
+        if (res.ok) showBanner('ok', '已从所选备份恢复数据库（恢复后工作区需重新授权）。');
+        else showBanner('error', `备份恢复失败：${res.reason}`);
+        await refreshAppState();
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-prestore]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void runAction(async () => {
+          const res = await api.restoreBackup(btn.dataset.prestore!);
+          if (res.ok) showBanner('ok', `已从 ${btn.dataset.prestore} 恢复数据库（历史只读，恢复目录监听需重新授权）。`);
+          else showBanner('error', `备份恢复失败：${res.reason}`);
+          await refreshAppState();
+        });
+      });
+    });
+    el.querySelector('#btnPRestartWorker')?.addEventListener('click', () => {
+      void runAction(async () => {
+        appState = await api.restartWorker();
+        showBanner('ok', '工作进程已手动重启。');
+        renderAll();
+        if (selectedWorkspaceId) await loadWorkspaceDetails(selectedWorkspaceId);
+      });
+    });
+  }
+
   function renderMainTabs(): void {
     const emptyEl = document.getElementById('emptyState')!;
     const detailEl = document.getElementById('workspaceDetail')!;
+    const projectEl = document.getElementById('projectDetail')!;
     const summary = getSelectedSummary();
     if (!summary) {
       emptyEl.classList.remove('hidden');
       detailEl.classList.add('hidden');
+      projectEl.classList.add('hidden');
       return;
     }
     emptyEl.classList.add('hidden');
+
+    if (summary.workspace.workspaceKind === 'project_p2') {
+      detailEl.classList.add('hidden');
+      projectEl.classList.remove('hidden');
+      const curTab = pv.getActiveTab();
+      document.querySelectorAll<HTMLButtonElement>('.ptab').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.ptab === curTab);
+      });
+      (['overview', 'snapshots', 'scope', 'audit'] as const).forEach((t) => {
+        document.getElementById(`ptab-${t}`)!.classList.toggle('hidden', t !== curTab);
+      });
+
+      pv.renderProjectOverviewTab(summary, isWorkerDegraded(), {
+        openEvidence: async (q: Record<string, unknown>) => {
+          await runAction(async () => {
+            const view = await api.getProjectEvidence(q);
+            pv.setEvidenceDrawer(view);
+            renderMainTabs();
+            document.getElementById('evidenceDrawerPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          });
+        },
+        saveConfirmation: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.saveProjectConfirmation(payload);
+            showBanner('ok', '已保存本机个人安排（仅存本机，不等同于项目签署或 Agent 接单）。');
+            await refreshAppState();
+          });
+        },
+        revokeConfirmation: async (wsId: string, confId: number) => {
+          await runAction(async () => {
+            await api.revokeProjectConfirmation(wsId, confId);
+            showBanner('warn', '已撤销该条本机个人安排。');
+            await refreshAppState();
+          });
+        },
+      });
+
+      pv.renderProjectSnapshotsTab(summary, async (b, a) => {
+        await runAction(async () => {
+          const d = await api.diffProjectSnapshots(summary.workspace.workspaceId, b, a);
+          pv.setDiff(d);
+          renderMainTabs();
+        });
+      });
+
+      pv.renderProjectScopeTab(summary, {
+        loadPreview: async (wsId: string) => {
+          await runAction(async () => {
+            const p = await api.previewExistingProjectScope(wsId);
+            pv.setScopeEditPreview(p);
+            renderMainTabs();
+          });
+        },
+        saveScope: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.updateProjectScope(payload);
+            showBanner('ok', '只读范围与映射已更新并重新核对。');
+            await refreshAppState();
+          });
+        },
+      });
+
+      renderProjectAuditTab();
+      return;
+    }
+
+    projectEl.classList.add('hidden');
     detailEl.classList.remove('hidden');
 
     document.querySelectorAll<HTMLButtonElement>('.tab').forEach((btn) => {
@@ -1343,6 +1606,30 @@
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab as typeof activeTab;
       renderMainTabs();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.ptab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pv.setActiveTab(btn.dataset.ptab as 'overview' | 'snapshots' | 'scope' | 'audit');
+      renderMainTabs();
+    });
+  });
+
+  document.getElementById('btnAddProject')!.addEventListener('click', () => {
+    void runAction(async () => {
+      const picked = await api.pickProjectDirectory();
+      if (picked.canceled) return;
+      pv.renderScopePreviewModal(picked.previewToken, picked.preview, async (payload) => {
+        await runAction(async () => {
+          const res = await api.authorizeProjectWorkspace(payload);
+          selectedWorkspaceId = res.workspace.workspaceId;
+          pv.resetSelection();
+          pv.setActiveTab('overview');
+          showBanner('ok', '已按确认范围授权只读项目并完成首次核对。');
+          await refreshAppState();
+        });
+      });
     });
   });
 

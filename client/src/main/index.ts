@@ -102,6 +102,9 @@ function computeTrayTone(state: AppStatePayload): TrayVisualTone {
     if (r && (r.historicalConflict || r.missing.length || r.collisions.length || r.fails.length)) {
       return 'alert';
     }
+    if (s.latestProjectSnapshot?.overview.hasBlockingConflict) {
+      return 'alert';
+    }
   }
   if (state.workspaces.some((s) => s.needsReview)) return 'warn';
   return 'ok';
@@ -209,7 +212,7 @@ async function openMainWindow(): Promise<BrowserWindow> {
     minWidth: 920,
     minHeight: 620,
     show: !testControlRequested,
-    title: 'TraceDesk · 独立工程复核客户端 (P1)',
+    title: 'TraceDesk · 独立工程复核客户端 (P2.1-A)',
     icon: nativeImage.createFromBuffer(buildTrayIconPng('ok')),
     autoHideMenuBar: true,
     webPreferences: {

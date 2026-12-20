@@ -160,6 +160,31 @@ export function readBoundedFileInScope(
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 let cachedTrustedGitExe: string | null | undefined = undefined;
+let cachedHostAutocrlf: string | null | undefined = undefined;
+
+function resolveHostAutocrlf(gitExe: string): string | null {
+  if (cachedHostAutocrlf !== undefined) return cachedHostAutocrlf;
+  for (const scopeFlag of ['--global', '--system']) {
+    try {
+      const val = execFileSync(gitExe, ['config', scopeFlag, '--get', 'core.autocrlf'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+        .trim()
+        .toLowerCase();
+      if (val === 'true' || val === 'false' || val === 'input') {
+        cachedHostAutocrlf = val;
+        return cachedHostAutocrlf;
+      }
+    } catch {
+      // continue
+    }
+  }
+  cachedHostAutocrlf = null;
+  return null;
+}
 
 function resolveTrustedGitExecutable(): string | null {
   if (cachedTrustedGitExe !== undefined) return cachedTrustedGitExe;
@@ -244,6 +269,7 @@ function inspectRepoGitConfigSafety(
 
   const filterNames = new Set<string>();
   const diffDrivers = new Set<string>();
+  let repoSetsAutocrlf = false;
 
   for (const cfgPath of candidates) {
     let st;
@@ -263,6 +289,9 @@ function inspectRepoGitConfigSafety(
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+      if (/^autocrlf\s*=/i.test(line)) {
+        repoSetsAutocrlf = true;
+      }
       if (!line.startsWith('[')) continue;
 
       const lower = line.toLowerCase();
@@ -291,6 +320,13 @@ function inspectRepoGitConfigSafety(
   }
 
   const overrideArgs: string[] = [];
+  if (!repoSetsAutocrlf) {
+    const gitExe = resolveTrustedGitExecutable();
+    const hostAutocrlf = gitExe ? resolveHostAutocrlf(gitExe) : null;
+    if (hostAutocrlf) {
+      overrideArgs.push('-c', `core.autocrlf=${hostAutocrlf}`);
+    }
+  }
   for (const name of filterNames) {
     overrideArgs.push(
       '-c',
@@ -481,6 +517,183 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
     statusDigest,
     error: null,
   };
+}
+
+export type ProjectGitDetails = {
+  worktree: WorktreeIdentity;
+  trackingRef: { refName: string; oid: string } | null;
+  treeHashes: Record<string, { headTree: string | null; dirty: boolean; commitTrees: Record<string, string | null> }>;
+};
+
+const SAFE_HEX_REF_RE = /^[0-9a-f]{7,40}$/i;
+const SAFE_SUBPATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+/**
+ * Hardened read-only Git inspection for P2.1-A projects.
+ * - ONLY invoked when the user has explicitly authorized `allowGit`.
+ * - Never touches the network (only queries local refs/object DB).
+ * - Uses identical pure-Node repo-config safety checks and CLI overrides as `inspectGitWorktree`.
+ */
+export function inspectProjectGitDetails(
+  realRootPath: string,
+  options?: { treeSubpaths?: string[]; compareCommits?: string[] },
+): ProjectGitDetails {
+  const worktree = inspectGitWorktree(realRootPath);
+  const emptyResult: ProjectGitDetails = {
+    worktree,
+    trackingRef: null,
+    treeHashes: {},
+  };
+  if (!worktree.isGitRepo || !worktree.gitAvailable || worktree.error || !worktree.gitDir) {
+    return emptyResult;
+  }
+
+  const gitExe = resolveTrustedGitExecutable();
+  if (!gitExe || isPathStrictlyInside(realRootPath, gitExe)) {
+    return emptyResult;
+  }
+  const gitEnv = buildSafeGitEnv();
+
+  let commonDir: string | null = null;
+  try {
+    const out = execFileSync(gitExe, [...BASE_SAFE_GIT_ARGS, 'rev-parse', '--git-common-dir'], {
+      cwd: realRootPath,
+      env: gitEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    commonDir = out ? resolve(realRootPath, out) : null;
+  } catch {
+    return emptyResult;
+  }
+
+  const safety = inspectRepoGitConfigSafety(worktree.gitDir, commonDir);
+  if (!safety.safe) {
+    return {
+      worktree: {
+        ...worktree,
+        statusDigest: 'git-unsafe-config',
+        error: safety.reason,
+      },
+      trackingRef: null,
+      treeHashes: {},
+    };
+  }
+
+  // Query local tracking ref ONLY (never contacts remote).
+  let trackingRef: { refName: string; oid: string } | null = null;
+  if (!worktree.detached && worktree.branch) {
+    try {
+      const refName = execFileSync(
+        gitExe,
+        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
+        {
+          cwd: realRootPath,
+          env: gitEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      ).trim();
+      const oid = execFileSync(
+        gitExe,
+        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', '@{upstream}'],
+        {
+          cwd: realRootPath,
+          env: gitEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      ).trim();
+      if (refName && SAFE_HEX_REF_RE.test(oid)) {
+        trackingRef = { refName, oid };
+      }
+    } catch {
+      // No local upstream tracking ref configured — normal.
+    }
+  }
+
+  const treeHashes: ProjectGitDetails['treeHashes'] = {};
+  const subpaths = (options?.treeSubpaths ?? []).filter((p) => SAFE_SUBPATH_RE.test(p) && !p.includes('..'));
+  const commits = (options?.compareCommits ?? []).filter((c) => SAFE_HEX_REF_RE.test(c));
+
+  for (const sub of subpaths) {
+    let headTree: string | null = null;
+    try {
+      const out = execFileSync(
+        gitExe,
+        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `HEAD:${sub}`],
+        {
+          cwd: realRootPath,
+          env: gitEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      ).trim();
+      if (SAFE_HEX_REF_RE.test(out)) headTree = out;
+    } catch {
+      headTree = null;
+    }
+
+    let dirty = false;
+    try {
+      const stBuf = execFileSync(
+        gitExe,
+        [
+          ...BASE_SAFE_GIT_ARGS,
+          ...safety.overrideArgs,
+          'status',
+          '--porcelain=v2',
+          '-z',
+          '--untracked-files=all',
+          '--',
+          sub,
+        ],
+        {
+          cwd: realRootPath,
+          env: gitEnv,
+          windowsHide: true,
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      dirty = stBuf.length > 0;
+    } catch {
+      dirty = true;
+    }
+
+    const commitTrees: Record<string, string | null> = {};
+    for (const c of commits) {
+      try {
+        const out = execFileSync(
+          gitExe,
+          [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `${c}:${sub}`],
+          {
+            cwd: realRootPath,
+            env: gitEnv,
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 2000,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        ).trim();
+        commitTrees[c] = SAFE_HEX_REF_RE.test(out) ? out : null;
+      } catch {
+        commitTrees[c] = null;
+      }
+    }
+
+    treeHashes[sub] = { headTree, dirty, commitTrees };
+  }
+
+  return { worktree, trackingRef, treeHashes };
 }
 
 export type ScopedReadBatch = {

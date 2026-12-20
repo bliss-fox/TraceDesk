@@ -9,9 +9,18 @@ import type {
   DecisionKind,
   DecisionRecord,
   EvidenceFileView,
+  ManualDocMapping,
+  ProjectConfirmationChoice,
+  ProjectConfirmationRecord,
+  ProjectEvidenceView,
+  ProjectProfile,
+  ProjectScopePreview,
+  ProjectSnapshot,
+  ProjectSnapshotDiff,
   ReconcileResult,
   ReviewSnapshot,
   SnapshotDiff,
+  SourceClass,
   WorkspaceRecord,
 } from '../core/types.js';
 
@@ -36,6 +45,63 @@ const api = Object.freeze({
   chooseWorkspace: (): Promise<
     { canceled: true } | { canceled: false; workspace: WorkspaceRecord; initialCheck: ReconcileResult }
   > => ipcRenderer.invoke('tracedesk:chooseWorkspace'),
+  pickProjectDirectory: (): Promise<
+    { canceled: true } | { canceled: false; previewToken: string; preview: ProjectScopePreview }
+  > => ipcRenderer.invoke('tracedesk:pickProjectDirectory'),
+  previewExistingProjectScope: (workspaceId: string): Promise<ProjectScopePreview> =>
+    ipcRenderer.invoke('tracedesk:previewExistingProjectScope', workspaceId),
+  authorizeProjectWorkspace: (payload: {
+    previewToken: string;
+    label?: string;
+    sourceClass: SourceClass;
+    profile: ProjectProfile;
+    allowedPaths: string[];
+    manualMappings?: ManualDocMapping[];
+    permissions: { allowRetainHistory: boolean; allowGit: boolean };
+  }): Promise<{ workspace: WorkspaceRecord; initialCheck: ReconcileResult }> =>
+    ipcRenderer.invoke('tracedesk:authorizeProjectWorkspace', payload),
+  updateProjectScope: (payload: {
+    workspaceId: string;
+    profile?: ProjectProfile;
+    sourceClass?: SourceClass;
+    allowedPaths?: string[];
+    manualMappings?: ManualDocMapping[];
+    permissions?: { allowRetainHistory?: boolean; allowGit?: boolean };
+  }): Promise<{ workspace: WorkspaceRecord; recheck: ReconcileResult }> =>
+    ipcRenderer.invoke('tracedesk:updateProjectScope', payload),
+  listProjectSnapshots: (workspaceId: string): Promise<ProjectSnapshot[]> =>
+    ipcRenderer.invoke('tracedesk:listProjectSnapshots', workspaceId),
+  diffProjectSnapshots: (
+    workspaceId: string,
+    beforeId: number | null,
+    afterId: number,
+  ): Promise<ProjectSnapshotDiff | null> =>
+    ipcRenderer.invoke('tracedesk:diffProjectSnapshots', workspaceId, beforeId, afterId),
+  getProjectEvidence: (payload: {
+    workspaceId: string;
+    snapshotId: number;
+    relativePath: string;
+    locator?: string | null;
+    lineStart?: number | null;
+    lineEnd?: number | null;
+  }): Promise<ProjectEvidenceView> => ipcRenderer.invoke('tracedesk:getProjectEvidence', payload),
+  listProjectConfirmations: (workspaceId: string): Promise<ProjectConfirmationRecord[]> =>
+    ipcRenderer.invoke('tracedesk:listProjectConfirmations', workspaceId),
+  saveProjectConfirmation: (payload: {
+    workspaceId: string;
+    fieldKey: string;
+    targetLabel: string;
+    choice: ProjectConfirmationChoice;
+    note: string;
+    boundPaths: string[];
+    boundSnapshotId: number;
+  }): Promise<ProjectConfirmationRecord> =>
+    ipcRenderer.invoke('tracedesk:saveProjectConfirmation', payload),
+  revokeProjectConfirmation: (
+    workspaceId: string,
+    confirmationId: number,
+  ): Promise<ProjectConfirmationRecord> =>
+    ipcRenderer.invoke('tracedesk:revokeProjectConfirmation', workspaceId, confirmationId),
   reauthorizeWorkspace: (
     workspaceId: string,
   ): Promise<

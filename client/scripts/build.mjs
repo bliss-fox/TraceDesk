@@ -23,4 +23,4 @@ mkdirSync(rendererDist, { recursive: true });
 copyFileSync(join(clientDir, 'src', 'renderer', 'index.html'), join(rendererDist, 'index.html'));
 copyFileSync(join(clientDir, 'src', 'renderer', 'app.css'), join(rendererDist, 'app.css'));
 
-console.log('Built TraceDesk P1 client into', distDir);
+console.log('Built TraceDesk client into', distDir);
