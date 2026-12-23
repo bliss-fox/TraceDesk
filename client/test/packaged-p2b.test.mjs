@@ -172,7 +172,7 @@ test('P2BPKG-01 · 离线打包端到端：主树找实施树测试包、正式/
     label: 'TraceDesk P2.1-B E2E',
     sourceClass: 'real_project',
     profile: 'tracedesk',
-    allowedPaths: prev.proposedAllowedPaths,
+    allowedPaths: [...prev.proposedAllowedPaths, 'AGENTS.md'],
     permissions: { allowRetainHistory: true, allowGit: true },
   });
   const wsId = auth.workspace.workspaceId;

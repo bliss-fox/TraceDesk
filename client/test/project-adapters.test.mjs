@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import {
   existsSync,
   linkSync,
@@ -268,6 +269,103 @@ test('P2A-03 · ReplayDelta 仅建议未开工、不猜责任人、旧样本 PAS
   } finally {
     fx.dispose();
   }
+});
+
+test('ReplayDelta · 当前报告已启动时撤下旧建议，冲突或未知状态不推断进度', () => {
+  const fx = createTempDir('td-rd-progress-');
+  const path = 'docs/CURRENT_HANDOFF.md';
+  const files = buildSyntheticReplayDeltaFiles();
+  const original = files[path];
+  try {
+    writeFixtureFiles(fx.root, files);
+    const scope = makeProjectScope(previewProjectScope(fx.root), { allowGit: false });
+    const evaluate = (text) => {
+      writeFileSync(join(fx.root, path), text);
+      const read = readProjectScopeDoubleCheck(fx.root, fx.root, scope);
+      assert.equal(read.ok, true);
+      return evaluateProjectBatch(read.batch, 'ReplayDelta', 'synthetic_sample');
+    };
+    const change = (statement) => original.replace('当前尚未启动此开发。', statement);
+    const started = evaluate(change('当前已启动此开发，四笔订单差异报告正在实施。'));
+    assert.equal(started.stage.status, 'in_progress');
+    assert.equal(started.currentTasks.length, 1);
+    assert.equal(started.currentTasks[0].status, 'in_progress');
+    assert.match(started.currentTasks[0].citations[0].excerpt, /当前已启动/);
+    assert.equal(started.noActiveTaskReason, null);
+    assert.equal(started.nextOwnerRole.value, null);
+    assert.doesNotMatch(started.stage.summary, /尚未启动/);
+    assert.ok(started.nextSteps.every((s) => s.kind !== 'optional_suggestion'));
+    assert.equal(started.confirmationPrompts.length, 0);
+    assert.equal(evaluate(change('报告已开工。')).currentTasks.length, 1);
+    assert.equal(evaluate(change('已启动。')).stage.status, 'in_progress');
+    assert.equal(evaluate(original + '\n## 当前任务\n\n四笔订单差异报告已开工。\n').hasBlockingConflict, true);
+    assert.equal(evaluate(change('若报告已开工，请保留样本。')).currentTasks.length, 0);
+
+    const task = (text) => evaluate('# ReplayDelta 当前交接\n\n## 当前任务\n\n' + text);
+    const proposal = task('探针已启动，建议下一步研究四笔订单差异报告。');
+    assert.equal(proposal.currentTasks.length, 0);
+    assert.equal(proposal.nextSteps[0].kind, 'optional_suggestion');
+    assert.equal(task('已启动探针，建议下一步研究四笔订单差异报告。').currentTasks.length, 0);
+    assert.equal(task('当前任务：四笔订单差异报告已开工。').currentTasks.length, 1);
+    assert.equal(task('目前没有证据表明四笔订单差异报告已开工。').nextSteps[0].kind, 'unclear');
+    const parallel = task('四笔订单差异报告尚未启动，统一引擎正在开发。');
+    assert.equal(parallel.hasBlockingConflict, false);
+    assert.equal(parallel.currentTasks.length, 0);
+    assert.equal(task('四笔订单差异报告未正式启动。\n\n- 该报告正在实施。').hasBlockingConflict, true);
+    assert.equal(task('四笔订单差异报告已开工。停点为提交草案。').currentTasks.length, 1);
+
+    const conflict = evaluate(change('当前尚未启动此开发。四笔订单差异报告已开工。'));
+    assert.equal(conflict.hasBlockingConflict, true);
+    assert.equal(conflict.stage.status, 'ambiguous');
+    assert.equal(conflict.currentTasks.length, 0);
+    assert.equal(conflict.nextSteps[0].kind, 'unclear');
+    assert.equal(conflict.confirmationPrompts.length, 0);
+
+    const unknown = evaluate('# ReplayDelta 当前交接｜正在整理资料\n\n## 示例\n\n四笔订单差异报告已开工。\n');
+    assert.doesNotMatch(unknown.stage.summary + unknown.stage.title, /尚未启动|四组探针|引擎处于设计/);
+    assert.equal(unknown.currentTasks.length, 0);
+    assert.equal(unknown.nextSteps[0].kind, 'unclear');
+    const pending = evaluate(original + '\n> 四笔订单差异报告已开工。\n\n```\n当前已启动此开发。\n```\n');
+    assert.equal(pending.nextSteps[0].kind, 'optional_suggestion');
+    assert.equal(pending.currentTasks.length, 0);
+    assert.equal(pending.confirmationPrompts[0].fieldKey, 'suggestion:replaydelta-four-order-report');
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('项目预览 · 首次和再次列举仅取元数据，确认后仅打开勾选的文件', (t) => {
+  const fx = createTempDir('td-preview-scope-');
+  t.after(() => fx.dispose());
+  writeFixtureFiles(fx.root, {
+    ...buildSyntheticReplayDeltaFiles(),
+    'docs/notes.md': '# PRIVATE_TITLE_917\n',
+    'draft.txt': 'PRIVATE_TEXT_918',
+    'AGENTS.md': '主仓 main 直接单写',
+  });
+  const reads = [];
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(fx.root)) reads.push(file);
+    return read(file, ...args);
+  });
+  const preview = previewProjectScope(fx.root);
+  assert.deepEqual(reads, []);
+  const notes = preview.availableDocs.find((d) => d.relativePath === 'docs/notes.md');
+  assert.ok(notes.exists && notes.sizeBytes > 0);
+  assert.deepEqual(notes.headings, []);
+  assert.ok(!preview.proposedAllowedPaths.includes('docs/notes.md'));
+  assert.ok(!preview.proposedAllowedPaths.includes('AGENTS.md'));
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE_TITLE|PRIVATE_TEXT/);
+  const selected = ['docs/CURRENT_HANDOFF.md'];
+  const r = readProjectScopeDoubleCheck(fx.root, fx.root, makeProjectScope(preview, {
+    allowedPaths: selected, allowGit: false,
+  }));
+  assert.equal(r.ok, true);
+  assert.deepEqual([...new Set(reads)], [join(fx.root, selected[0])]);
+  reads.length = 0;
+  previewProjectScope(fx.root);
+  assert.deepEqual(reads, []);
 });
 
 test('P2A-04 · TraceDesk 自身三版对照：f340507（P1 #3 待裁决）、35ba83a（P1 归档）与 3630eff（P2.1-A #2 待裁决）精准区分且顺序切换不回退', () => {

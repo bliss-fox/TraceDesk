@@ -1119,7 +1119,8 @@ function evaluateReplayDeltaProject(
 
   const h1 = handoffDoc.sections.find((s) => s.level === 1);
   const testedSec = findSection(handoffDoc, { headingPattern: /受测版本与复现依据/i, excludeNonAuthoritative: true });
-  const nextSec = findSection(handoffDoc, { headingPattern: /下一项建议与停点/i, excludeNonAuthoritative: true });
+  const actionSections = handoffDoc.sections.filter((s) =>
+    s.level > 1 && !s.isNonAuthoritativeZone && /^(?:下一项|下一步|当前任务|当前进展|四笔订单差异报告)/.test(s.title));
 
   // Extract version identities from 受测版本与复现依据
   let documentedExpTree: string | null = null;
@@ -1151,7 +1152,7 @@ function evaluateReplayDeltaProject(
           label: '离线复现受测提交',
           value: documentedReproCommit,
           origin: 'project_record',
-          note: '2026-12-18 离线复现四组探针所用提交（交接说明本次未重新执行探针）。',
+          note: '交接记录的复现版本，未在本机重跑。',
           citation: makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${p.lineStart}`, p.lineStart, p.lineEnd, 'project_record'),
         });
       }
@@ -1237,56 +1238,85 @@ function evaluateReplayDeltaProject(
       id: 'replaydelta:undelivered',
       kind: 'scope_limitation',
       severity: 'info',
-      title: '尚未交付（统一引擎仍在设计中）',
+      title: '交接列出的尚未交付项',
       reason: stripMarkdownFormatting(undeliveredPara.text),
       origin: 'project_record',
       citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${undeliveredPara.lineStart}`, undeliveredPara.lineStart, undeliveredPara.lineEnd, 'project_record')],
     });
   }
 
-  // Parse suggestion next step (MUST be optional_suggestion, NOT active task!).
-  const suggestionItems: string[] = [];
-  if (nextSec) {
-    for (const b of nextSec.bullets) {
-      suggestionItems.push(stripMarkdownFormatting(b.text));
+  // Only current statements about this report can establish activity. A probe
+  // result, a suggested procedure and a stop condition are not task declarations.
+  const currentTasks: ProjectTaskItem[] = [];
+  const stopPara = actionSections.flatMap((s) => s.paragraphs).find((p) => /停点/.test(p.text));
+  const actionParts: string[] = [];
+  const heading = stripMarkdownFormatting(h1?.title ?? '');
+  const headingSummary = heading.replace(/^ReplayDelta\s*当前交接\s*[｜|：:]?\s*/i, '');
+  const reportEvidence: EvidenceCitation[] = [];
+  const statements: string[] = [];
+  for (const section of [h1, ...actionSections]) {
+    if (!section || section.isNonAuthoritativeZone) continue;
+    const parts = [...section.paragraphs, ...section.bullets]
+      .flatMap((p) => stripMarkdownFormatting(p.text).split(/(?<=[。；;！\n])/))
+      .filter((s) => !/停点/.test(s));
+    const context = [section === h1 ? headingSummary : stripMarkdownFormatting(section.title), ...parts].join('。');
+    if (!/四笔订单/.test(context) || !/报告/.test(context)) continue;
+    if (section !== h1) actionParts.push(...parts);
+    // Keep a predicate attached to its subject. A neighbouring probe or engine
+    // may already be running when the report is only a proposal.
+    for (const sentence of context.split(/[。；;！\n]/)) {
+      if (/如果|假如|若|一旦|示例|例如|假设|历史|停点|是否|[？?]/.test(sentence)) continue;
+      for (const clause of sentence.split(/[，,]/)) {
+        const text = clause.trim().replace(/^(?:当前任务[：:]|当前|目前|现阶段)\s*/, '');
+        const subject = text.match(/^四笔订单.{0,12}?报告/);
+        if (!subject && section === h1) continue;
+        const predicate = subject ? text.slice(subject[0].length) : text.replace(/^(?:该报告|报告|此开发)/, '');
+        statements.push(predicate.replace(/^[\s：:]*(?:当前|目前)?\s*/, ''));
+      }
     }
-    const leadSuggest = nextSec.paragraphs.find((p) => !/停点/.test(p.text));
-    const stopPara = nextSec.paragraphs.find((p) => /停点/.test(p.text));
+    reportEvidence.push(makeCitation(handoffFile, handoffDoc,
+      `docs/CURRENT_HANDOFF.md · ${section.title}`, section.lineStart, section.lineEnd));
+  }
+  const action = actionParts.join(' ');
+  const started = statements.some((s) =>
+    /^(?:已(?:经)?(?:正式)?(?:启动|开工)|正在(?:实施|开发)|(?:实施|开发|进行)中)(?:此开发|该报告|四笔订单.{0,12}报告)?$/.test(s));
+  const pending = statements.some((s) =>
+    /^(?:(?:尚|仍)?未(?:正式)?(?:启动|开工)|暂不启动)(?:此开发|该报告|四笔订单.{0,12}报告)?$/.test(s));
+  const conflict = started && pending;
+  const suggested = !started && actionParts.length > 0 && (pending || /建议/.test(action));
+  const statusNote = conflict ? '四笔订单差异报告的开工记录互相矛盾，需核对原文。'
+    : started ? '四笔订单差异报告已启动。'
+    : suggested ? (pending ? '四笔订单差异报告尚未启动，仅列为建议。' : '四笔订单差异报告仅见建议，开工状态待核。')
+    : '当前任务与下一步待核对。';
 
-    const notStartedExplicit =
-      /尚未启动/.test(leadSuggest?.text ?? '') || /尚未启动/.test(nextSec.paragraphs.map((p) => p.text).join(' '));
-
+  if (started && !conflict) {
+    currentTasks.push({
+      id: 'replaydelta:four-order-report', title: '四笔订单差异报告',
+      projectWording: statements.join('。'), status: 'in_progress', origin: 'project_record',
+      ownerRole: null, detail: action || statusNote, citations: reportEvidence,
+    });
+    nextSteps.push({
+      id: 'replaydelta:report-progress', kind: 'required_next', title: '核对进行中的四笔订单差异报告',
+      minimumAction: action || statusNote, responsibleRole: null, preconditions: [],
+      origin: 'rule_derivation', status: 'in_progress', citations: reportEvidence,
+    });
+  } else if (suggested) {
     nextSteps.push({
       id: 'replaydelta:suggested-four-order-report',
       kind: 'optional_suggestion',
-      title: '可选下一步（仅建议，尚未启动）：首份四笔订单差异报告（三组可手算对照）',
-      minimumAction:
-        (leadSuggest ? stripMarkdownFormatting(leadSuggest.text) : '建议先交付能区分输入重排与实现错误的四笔订单差异报告。') +
-        (suggestionItems.length
-          ? ` 三组对照：${suggestionItems.map((t, i) => `(${i + 1}) ${t}`).join(' ')}`
-          : ''),
+      title: '可选下一步 · 四笔订单差异报告',
+      minimumAction: action,
       responsibleRole: null,
-      preconditions: [
-        notStartedExplicit ? '当前尚未启动此开发，仅作下次确定任务范围时的建议' : '需先明确任务范围与实施者',
-      ],
+      preconditions: ['先确认任务范围与实施者'],
       origin: 'project_record',
       status: 'suggested',
-      citations: [
-        makeCitation(
-          handoffFile,
-          handoffDoc,
-          `docs/CURRENT_HANDOFF.md · ${nextSec.title} (L${nextSec.lineStart}-L${nextSec.lineEnd})`,
-          nextSec.lineStart,
-          nextSec.lineEnd,
-          'project_record',
-        ),
-      ],
+      citations: reportEvidence,
     });
 
     confirmationPrompts.push({
       fieldKey: 'suggestion:replaydelta-four-order-report',
       kind: 'optional_suggestion',
-      title: '是否将「四笔订单差异报告（三组对照）」记入我的本机安排？',
+      title: '是否将「四笔订单差异报告」记入我的本机安排？',
       detail: '项目交接仅列为建议且未指定实施者。此处确认仅保存在本机作为个人优先级参考，不等同于项目已开工或 Agent 已接单。',
       boundPaths: ['docs/CURRENT_HANDOFF.md'],
       suggestedChoices: [
@@ -1295,16 +1325,28 @@ function evaluateReplayDeltaProject(
         { choice: 'reject', label: '不采纳该建议' },
       ],
     });
-
-    if (stopPara) {
-      stopPoints.push({
-        id: 'replaydelta:stop-point',
-        text: stripMarkdownFormatting(stopPara.text),
-        scope: 'docs/CURRENT_HANDOFF.md',
-        origin: 'project_record',
-        citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${stopPara.lineStart}`, stopPara.lineStart, stopPara.lineEnd, 'project_record')],
-      });
-    }
+  } else {
+    const citations = reportEvidence.length ? reportEvidence : [makeCitation(handoffFile, handoffDoc,
+      'docs/CURRENT_HANDOFF.md', h1?.lineStart ?? 1, h1?.lineEnd ?? 1)];
+    gaps.push({
+      id: 'replaydelta:report-status', kind: conflict ? 'cross_source_conflict' : 'unsupported_structure',
+      severity: conflict ? 'blocker' : 'warn', title: '需确认当前任务状态',
+      reason: statusNote, origin: 'rule_derivation', citations,
+    });
+    nextSteps.push({
+      id: 'replaydelta:clarify-report', kind: 'unclear', title: '核对交接中的当前任务',
+      minimumAction: statusNote, responsibleRole: null, preconditions: [],
+      origin: 'rule_derivation', status: conflict ? 'ambiguous' : 'unrecorded', citations,
+    });
+  }
+  if (stopPara) {
+    stopPoints.push({
+      id: 'replaydelta:stop-point',
+      text: stripMarkdownFormatting(stopPara.text),
+      scope: 'docs/CURRENT_HANDOFF.md',
+      origin: 'project_record',
+      citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${stopPara.lineStart}`, stopPara.lineStart, stopPara.lineEnd)],
+    });
   }
 
   if (testedSec) {
@@ -1347,17 +1389,17 @@ function evaluateReplayDeltaProject(
     checkedAt,
     versionContext,
     stage: {
-      stageId: 'probes-reproduced-engine-in-design',
-      title: '四组探针已有复现记录；统一回放引擎处于设计阶段',
-      projectWording: h1 ? stripMarkdownFormatting(h1.title) : '四组探针已复现，统一回放引擎处于设计阶段',
-      status: 'limited_scope',
-      origin: 'project_record',
-      summary: '无阶段放行表；四组独立探针有离线复现记录，统一录制/回放/差分引擎仍在设计中，首份四笔订单差异报告尚未启动（无分母，不计算百分比）。',
+      stageId: 'replaydelta:handoff',
+      title: conflict ? '报告开工状态冲突' : started ? '四笔订单差异报告进行中' : headingSummary || '当前交接待核对',
+      projectWording: heading,
+      status: conflict ? 'ambiguous' : started ? 'in_progress' : suggested ? 'limited_scope' : 'unrecorded',
+      origin: 'rule_derivation',
+      summary: [headingSummary, statusNote].filter(Boolean).join(' '),
       stages: [],
-      citations: stageCitations,
+      citations: [...stageCitations, ...reportEvidence],
     },
-    currentTasks: [],
-    noActiveTaskReason: '当前无已开工的开发任务：首份四笔订单差异报告尚未启动，下方仅列可选建议。',
+    currentTasks,
+    noActiveTaskReason: currentTasks.length ? null : statusNote,
     nextOwnerRole: {
       value: null,
       display: '未指定（项目未声明实施者，不猜测）',
@@ -1369,8 +1411,8 @@ function evaluateReplayDeltaProject(
     gaps,
     localObservations,
     confirmationPrompts,
-    hasBlockingConflict: false,
-    promotionBlockedReason: null,
+    hasBlockingConflict: conflict,
+    promotionBlockedReason: conflict ? statusNote : null,
   };
 }
 

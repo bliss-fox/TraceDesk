@@ -381,7 +381,7 @@
           <input type="checkbox" name="scopePath" value="${esc(d.relativePath)}" ${proposedSet.has(d.relativePath) ? 'checked' : ''} data-idx="${i}">
           <div>
             <div class="mono"><strong>${esc(d.relativePath)}</strong> ${d.exists ? `<span class="muted small">(${d.sizeBytes} B)</span>` : '<span class="pill amber">缺失</span>'}</div>
-            <div class="small muted">${esc(d.purpose)}${d.headings.length ? ` · 标题：${esc(d.headings.slice(0, 4).join(' / '))}` : ''}</div>
+            <div class="small muted">${esc(d.purpose)}</div>
           </div>
         </label>`,
       )
@@ -395,7 +395,7 @@
     body.innerHTML = `
       <div class="callout ok no-mt">
         <strong>读取用途：</strong>${esc(preview.purposeSummary)}<br>
-        <span class="small">结构识别：${esc(preview.detectionReason)}（目录名「${esc(preview.directoryHint)}」仅作提示，不作为进度依据）</span>
+        <span class="small">预览仅查看路径和文件元数据，确认后才读取勾选的文档。${esc(preview.detectionReason)} 可在下方调整。</span>
       </div>
       <form id="scopeAuthForm">
         <div class="form-grid">
@@ -628,7 +628,7 @@
             </div>`,
           )
           .join('')
-      : `<div class="item-card"><span class="pill gray">当前无生效开发任务</span><p class="small muted mt-sm">${esc(ov.noActiveTaskReason ?? '项目未声明当前正在进行的开发任务。')}</p></div>`;
+      : `<div class="item-card"><span class="pill gray">未识别到明确的开发任务</span><p class="small muted mt-sm">${esc(ov.noActiveTaskReason ?? '项目未声明当前正在进行的开发任务。')}</p></div>`;
 
     const nextStepsHtml = ov.nextSteps.length
       ? ov.nextSteps

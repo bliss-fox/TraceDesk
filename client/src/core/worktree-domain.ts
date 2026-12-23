@@ -94,6 +94,32 @@ function buildPrimaryEntry(ws: WorkspaceRecord, dirs: ResolvedGitDirs, config: P
   };
 }
 
+function artifactKey(art: DeliveryArtifactSpec): string {
+  return JSON.stringify([art.packageType, art.relativePath.toLowerCase(), art.expectedSha256?.toLowerCase(), !!art.historicalRetained]);
+}
+
+// A union of per-file matches cannot locate a package. Intersect only the
+// trees with an exact digest for every file declared by this candidate.
+function locatePackage(
+  currentFiles: DeliveryArtifactVerification[],
+  type: 'test_build' | 'release',
+  rejected: DeliveryPackageType[],
+) {
+  const name = type === 'test_build' ? '测试包' : '正式包';
+  const files = currentFiles.filter((file) => file.artifact.packageType === type);
+  // An unreadable path must not shrink the denominator of a complete package.
+  if (rejected.includes(type) || rejected.includes('other')) {
+    return { type, files, name, key: null, alias: null, gap: `${name}清单存在无法核对的产物路径。` };
+  }
+  const matches = files.map((file) => file.artifact.expectedSha256 ? file.matchedWorktreeKeys : []);
+  const key = matches[0]?.find((k) => matches.every((keys) => keys.includes(k))) ?? null;
+  const alias = files[0]?.diskChecks.find((check) => check.worktreeKey === key)?.worktreeAlias ?? null;
+  const gap = !files.length || key ? null : matches.every((keys) => keys.length)
+    ? `${name}文件分散在不同工作树，未定位到同树完整包。`
+    : `${name}尚未在同一授权工作树核齐全部文件和预期摘要。`;
+  return { type, files, name, key, alias, gap };
+}
+
 function chooseCompareSubpaths(ws: WorkspaceRecord): string[] {
   if (ws.projectProfile === 'tracedesk') return ['client', 'docs/CURRENT_HANDOFF.md'];
   if (ws.projectProfile === 'replaydelta') return ['experiments', 'docs/CURRENT_HANDOFF.md'];
@@ -123,6 +149,7 @@ function snapshotConsistencyToken(
     }
     const sample = inspectAuthorizedWorktree({
       entry: e,
+      allowGit: Boolean(ws.projectScope?.permissions.allowGit),
       primaryRepoInstanceId: primaryDirs.repoInstanceId,
       primaryRootPath: ws.realRootPath,
       primaryOverrideArgs: primaryDirs.overrideArgs,
@@ -136,7 +163,7 @@ function snapshotConsistencyToken(
   }
 
   // Also digest configured delivery manifests in primary root
-  for (const rel of config.deliveryManifestPaths) {
+  for (const rel of config.allowDeliveryFiles ? config.deliveryManifestPaths : []) {
     try {
       const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, rel, 512 * 1024);
       parts.push(`mf:${rel}:${sha256(buf)}`);
@@ -213,6 +240,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   for (const entry of authorizedEntries) {
     const sample = inspectAuthorizedWorktree({
       entry,
+      allowGit,
       primaryRepoInstanceId: repoInstanceId,
       primaryRootPath: ws.realRootPath,
       primaryOverrideArgs: primaryDirs.overrideArgs,
@@ -319,7 +347,8 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const gaps: ProjectWorktreeOverview['gaps'] = [];
 
   if (!ws.reauthRequired && !ws.revoked) {
-    const manifestPathsToRead = [...new Set(config.deliveryManifestPaths)];
+    const manifestPathsToRead = config.allowDeliveryFiles && formalBasisEntry.allowDeliveryFiles
+      ? [...new Set(config.deliveryManifestPaths)] : [];
     if (manifestPathsToRead.length > 0) {
       const loaded = loadDeliverySourcesFromWorktree(
         formalBasisEntry.rootPath,
@@ -367,6 +396,13 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const manifestSyntheticRuns: DeliveryRunRecord[] = [];
   let synthRunId = -1;
   for (const src of parsedSources) {
+    if (src.warnings.length) {
+      gaps.push({
+        id: `manifest-warning:${src.sourcePath}`, severity: 'warn', epistemic: 'unknown',
+        title: `交付清单有 ${src.warnings.length} 项声明需核对：${src.sourcePath}`,
+        reason: src.warnings.join(' '), minimalAction: '按清单行号核对产物路径和 SHA-256。',
+      });
+    }
     for (const r of src.runs) {
       // Avoid duplicating if an identical run is already persisted in SQLite
       const existsInDb = runs.some(
@@ -404,7 +440,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
 
   const aggregatedRuns = aggregateDeliveryRuns([...runs, ...manifestSyntheticRuns]);
 
-  // Collect all delivery artifact specs (deduplicated by relativePath + expectedSha256)
+  // Hash repeated declarations once, but select the recommendation from one source.
   const artifactItems: {
     artifact: DeliveryArtifactSpec;
     sourceOrigin: string;
@@ -417,7 +453,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     sourceOrigin: string,
     buildInputs: DeliveryBuildInputs | null,
   ) => {
-    const key = `${artifact.relativePath.toLowerCase()}::${artifact.expectedSha256 ?? 'none'}`;
+    const key = artifactKey(artifact);
     if (seenArtKey.has(key)) return;
     seenArtKey.add(key);
     artifactItems.push({ artifact, sourceOrigin, buildInputs });
@@ -484,6 +520,17 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     testBuild: deliveries.filter((d) => d.artifact.packageType === 'test_build'),
     other: deliveries.filter((d) => d.artifact.packageType !== 'release' && d.artifact.packageType !== 'test_build'),
   };
+
+  // The recommendation and its locator must use the same candidate as targetCodeCommit.
+  // Other manifests and historical candidates remain visible in the file details.
+  const declared = latestCandidate?.artifacts ?? primaryManifest?.artifacts;
+  const declaredKeys = declared && new Set(declared.map(artifactKey));
+  const currentFiles = activeDeliveries.filter((d) =>
+    declaredKeys ? declaredKeys.has(artifactKey(d.artifact)) : d.sourceOrigin === 'manual_selection');
+  const rejected = latestCandidate ? [] : primaryManifest?.rejectedArtifactTypes ?? [];
+  const testPackage = locatePackage(currentFiles, 'test_build', rejected);
+  const releasePackage = locatePackage(currentFiles, 'release', rejected);
+  const preferred = testPackage.files.length || testPackage.gap ? testPackage : releasePackage;
 
   // 5. Formal Writer determination + Dual Formal Writer conflict detection across ALL active tasks!
   const activeTasks = tasks.filter((t) => !t.archived && t.status !== 'discussion_only');
@@ -568,95 +615,43 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     const mainWt = worktrees.find((w) => w.isMainWorktree && w.authorizationState === 'authorized');
     formalWriterWorktreeKey = mainWt?.worktreeKey ?? 'primary';
     formalWriterLabel = mainWt ? `${mainWt.alias}（主仓单写模式）` : '主工作树（主仓单写模式）';
-  } else {
-    // Check if an authorized non-main tree matched active delivery packages (clue/evidence for impl tree!)
-    const matchedDeliveryTreeKey =
-      activeDeliveries.find((d) => d.matchedWorktreeKeys.length > 0)?.matchedWorktreeKeys[0] ?? null;
-    if (matchedDeliveryTreeKey) {
-      const wt = worktrees.find((w) => w.worktreeKey === matchedDeliveryTreeKey);
-      formalWriterLabel = `未显式绑定写入者（交付产物实测位于 ${wt?.alias ?? matchedDeliveryTreeKey}，可在任务区确认关联）`;
-    }
+  } else if (preferred.alias) {
+    formalWriterLabel = `未显式绑定写入者（交付产物实测位于 ${preferred.alias}，可在任务区确认关联）`;
   }
 
-  // 6. Recommended Independent Verification Package (First Experience: Scenario B!)
-  const activeTestDeliveries = activeDeliveries.filter((d) => d.artifact.packageType === 'test_build');
-  const activeReleaseDeliveries = activeDeliveries.filter((d) => d.artifact.packageType === 'release');
-  const matchedTestDeliveries = activeTestDeliveries.filter(
-    (d) => d.reviewStatus === 'verified' && d.matchedWorktreeKeys.length > 0,
-  );
-  const matchedReleaseDeliveries = activeReleaseDeliveries.filter(
-    (d) => d.reviewStatus === 'verified' && d.matchedWorktreeKeys.length > 0,
-  );
-
-  let recPkgType: DeliveryPackageType | 'none' = 'none';
-  let recPkgWorktreeKey: string | null = null;
-  let recPkgWorktreeAlias: string | null = null;
-  let recPkgLabel = '无匹配交付包（可仅核对代码提交）';
-  let recPkgBasis = '当前未在已授权工作树中定位到匹配的测试包或正式包；无产物任务允许仅核代码。';
+  // 6. Never substitute a production build for a declared but incomplete test build.
+  const recPkgWorktreeKey = preferred.key;
+  const recPkgWorktreeAlias = preferred.alias;
+  const hasDeclaration = currentFiles.length > 0 || rejected.length > 0;
+  const recPkgType: DeliveryPackageType | 'none' = preferred.key
+    ? preferred.type : hasDeclaration ? 'none' : 'code_only';
   const recPkgGaps: string[] = [];
-
-  if (matchedTestDeliveries.length > 0) {
-    recPkgType = 'test_build';
-    const firstKey = matchedTestDeliveries[0].matchedWorktreeKeys[0];
-    const wt = worktrees.find((w) => w.worktreeKey === firstKey);
-    recPkgWorktreeKey = firstKey;
-    recPkgWorktreeAlias = wt?.alias ?? firstKey;
-    recPkgLabel = `测试包（${matchedTestDeliveries.length}/${activeTestDeliveries.length} 项文件在「${recPkgWorktreeAlias}」SHA-256 精确匹配）`;
-    const missingTrees = matchedTestDeliveries[0].diskChecks
-      .filter((c) => c.status === 'missing_at_path')
-      .map((c) => c.worktreeAlias);
-    const relNote =
-      matchedReleaseDeliveries.length > 0
-        ? `正式包另列（${matchedReleaseDeliveries.length}/${activeReleaseDeliveries.length} 项匹配于 ${
-            worktrees.find((w) => w.worktreeKey === matchedReleaseDeliveries[0].matchedWorktreeKeys[0])?.alias ??
-            matchedReleaseDeliveries[0].matchedWorktreeKeys[0]
-          }，已与测试包严格分列）。`
-        : activeReleaseDeliveries.length > 0
-          ? '正式包当前在已授权工作树中未全部匹配（另列）。'
-          : '';
-    recPkgBasis =
-      `依据 ${matchedTestDeliveries[0].sourceOrigin} 完整 SHA-256 逐项核实：位于 ${recPkgWorktreeAlias}` +
-      (missingTrees.length > 0 ? `（${missingTrees.join('、')} 指定路径缺失）` : '') +
-      `；${relNote}仅核对已授权工作树，不宣称全机唯一。`;
-    for (const d of activeTestDeliveries) {
-      if (d.reviewStatus !== 'verified') {
-        recPkgGaps.push(`测试包缺口：${d.artifact.label} (${d.reviewStatus})`);
-      }
-      for (const g of d.gaps) {
-        if (!recPkgGaps.includes(g)) recPkgGaps.push(g);
-      }
-    }
-  } else if (matchedReleaseDeliveries.length > 0) {
-    recPkgType = 'release';
-    const firstKey = matchedReleaseDeliveries[0].matchedWorktreeKeys[0];
-    const wt = worktrees.find((w) => w.worktreeKey === firstKey);
-    recPkgWorktreeKey = firstKey;
-    recPkgWorktreeAlias = wt?.alias ?? firstKey;
-    recPkgLabel = `正式包（${matchedReleaseDeliveries.length}/${activeReleaseDeliveries.length} 项在「${recPkgWorktreeAlias}」匹配；未找到测试包）`;
-    recPkgBasis = `仅找到正式包匹配于 ${recPkgWorktreeAlias}；独立自动化复验若需测试包请核对对应构建位置。仅核对已授权工作树，不宣称全机唯一。`;
-    if (activeTestDeliveries.length > 0) {
-      recPkgGaps.push('清单声明的测试包在已授权工作树中未找到匹配件（可能位于未授权树或已被替换）。');
-    }
-    for (const d of activeReleaseDeliveries) {
-      for (const g of d.gaps) {
-        if (!recPkgGaps.includes(g)) recPkgGaps.push(g);
-      }
-    }
-  } else if (activeDeliveries.length > 0) {
-    recPkgType = activeTestDeliveries.length > 0 ? 'test_build' : 'release';
-    recPkgLabel = `声明的 ${activeDeliveries.length} 项交付文件在已授权树中未命中匹配`;
-    recPkgBasis = config.allowDeliveryFiles
-      ? '已检查所有已授权且允许读交付文件的工作树，未找到完整 SHA-256 匹配文件（可能位于未授权兄弟树或文件已被替换）。'
-      : '尚未开启「指定交付文件核对」权限，未读取磁盘文件。';
-    for (const d of activeDeliveries) {
-      for (const g of d.gaps) {
-        if (!recPkgGaps.includes(g)) recPkgGaps.push(g);
-      }
-    }
-  } else {
-    recPkgType = 'code_only';
-    recPkgLabel = '纯代码复核（未声明交付包文件）';
-    recPkgBasis = '本项目/任务未指定打包产物清单，允许仅核对冻结提交与源码树。';
+  for (const pkg of [testPackage, releasePackage]) {
+    if (!pkg.gap) continue;
+    recPkgGaps.push(pkg.gap);
+    gaps.push({
+      id: `package-incomplete:${pkg.type}`,
+      severity: 'warn', title: pkg.gap, reason: pkg.gap, epistemic: 'unknown',
+      minimalAction: `请在同一授权工作树核齐${pkg.name}的所有清单项。`,
+    });
+  }
+  for (const file of currentFiles) {
+    for (const gap of file.gaps) if (!recPkgGaps.includes(gap)) recPkgGaps.push(gap);
+  }
+  let recPkgLabel = '纯代码复核（未声明交付包文件）';
+  let recPkgBasis = '本项目/任务未指定打包产物清单，允许仅核对冻结提交与源码树。';
+  if (hasDeclaration) {
+    const count = preferred.files.length;
+    recPkgLabel = preferred.key
+      ? `${preferred.name}（${count}/${count} 项文件在「${preferred.alias}」SHA-256 精确匹配）`
+      : preferred.gap ?? '未定位到可复验的完整包';
+    const source = latestCandidate ? '冻结候选' : primaryManifest?.sourcePath ?? '手动清单';
+    const note = preferred === testPackage && releasePackage.files.length
+      ? releasePackage.key ? `正式包另列于「${releasePackage.alias}」。` : releasePackage.gap
+      : '';
+    recPkgBasis = (config.allowDeliveryFiles
+      ? preferred.key ? `依据 ${source} 在「${preferred.alias}」逐项核实。` : '逐文件结果见明细，需核对同一工作树内的完整包。'
+      : '尚未开启指定交付文件核对权限。') + note + '仅核对已授权工作树，不宣称全机唯一。';
   }
 
   // 7. Delivered vs Now comparison (including history rewrite check!)
@@ -1095,14 +1090,16 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     null;
 
   const verifiedDigests: SanitizedHandoffLocator['verifiedDigests'] = [];
-  for (const d of activeDeliveries) {
-    if (d.reviewStatus !== 'verified' || d.matchedWorktreeKeys.length === 0) continue;
-    const matchedKey = d.matchedWorktreeKeys[0];
+  for (const d of currentFiles) {
+    if (!d.artifact.expectedSha256 || !d.matchedWorktreeKeys.length) continue;
+    const completeKey = d.artifact.packageType === 'test_build' ? testPackage.key
+      : d.artifact.packageType === 'release' ? releasePackage.key : null;
+    const matchedKey = completeKey ?? d.matchedWorktreeKeys[0];
     const wtAlias = worktrees.find((w) => w.worktreeKey === matchedKey)?.alias ?? matchedKey;
     verifiedDigests.push({
       label: d.artifact.label,
       packageType: d.artifact.packageType,
-      sha256Prefix: (d.artifact.expectedSha256 ?? d.diskChecks.find((c) => c.status === 'matched')?.actualSha256 ?? '').slice(0, 16),
+      sha256Prefix: d.artifact.expectedSha256.slice(0, 16),
       worktreeAlias: scrubPrivatePaths(wtAlias),
     });
   }
@@ -1112,7 +1109,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const roundLabel = primaryTask?.roundLabel ?? latestCandidate?.roundLabel ?? primaryManifest?.roundLabel ?? null;
   const candLabel = latestCandidate?.candidateLabel ?? primaryManifest?.candidateLabel ?? null;
   const revLabel = latestCandidate?.revisionLabel ?? primaryManifest?.revisionLabel ?? null;
-  const locatorAlias = scrubPrivatePaths(
+  const locatorAlias = recPkgType === 'none' ? null : scrubPrivatePaths(
     recPkgWorktreeAlias ??
       worktrees.find((w) => w.worktreeKey === (formalWriterWorktreeKey ?? viewingWorktreeKey))?.alias ??
       'primary',
@@ -1124,7 +1121,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     `任务/轮次：${taskKey ?? '未绑定'}${roundLabel ? ` · ${roundLabel}` : ''}`,
     `候选/修订：${candLabel ?? '未指定'}${revLabel ? ` ${revLabel}` : ''}`,
     `完整提交：${recommendedVerifyCodeOid ?? '未知（未授权 Git 或未首提）'}`,
-    `位置别名：${locatorAlias}`,
+    `位置别名：${locatorAlias ?? '未定位完整包'}`,
     `包型：${
       recPkgType === 'test_build'
         ? '测试包 (test_build)'
@@ -1164,7 +1161,8 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   if (formalWriterConflict) {
     nextUserDecisions.push('解决双正式写入者冲突（停写其一或纠正任务关联）。');
   }
-  if (registryOnlyCount > 0 && matchedTestDeliveries.length === 0 && activeDeliveries.length > 0) {
+  if (preferred.gap) nextUserDecisions.push(`核对同一工作树内的${preferred.name}完整性。`);
+  if (registryOnlyCount > 0 && preferred.gap) {
     nextUserDecisions.push(`在登记列表中勾选包含交付包的工作树授权读取（当前有 ${registryOnlyCount} 棵仅登记未授权树）。`);
   }
   if (!config.allowDeliveryFiles && activeDeliveries.length > 0) {
@@ -1272,15 +1270,19 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     formalBasisWorktreeKey,
     worktrees: worktrees.map((w) => ({
       k: w.worktreeKey,
+      alias: w.alias,
       s: w.authorizationState,
       h: w.headOid,
       b: w.branch,
       d: w.workingCopy.statusDigest,
       m: w.vsMainline?.directionSummary ?? null,
     })),
+    recommended: overview.primarySummary.recommendedVerifyPackage,
+    manifestWarnings: parsedSources.filter((s) => s.warnings.length).map((s) => [s.sourcePath, s.warnings]),
+    currentFiles: currentFiles.map((d) => artifactKey(d.artifact)),
     deliveries: deliveries.map((d) => ({
-      p: d.artifact.relativePath,
-      e: d.artifact.expectedSha256,
+      identity: artifactKey(d.artifact),
+      source: d.sourceOrigin,
       r: d.reviewStatus,
       c: d.diskChecks.map((x) => [x.worktreeKey, x.status, x.actualSha256]),
     })),

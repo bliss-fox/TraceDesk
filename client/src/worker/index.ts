@@ -710,7 +710,7 @@ function dispatch<M extends WorkerMethod>(
       const sources = loadDeliverySourcesFromWorktree(
         ws.rootPath,
         ws.realRootPath,
-        cfg.deliveryManifestPaths,
+        cfg.allowDeliveryFiles ? cfg.deliveryManifestPaths : [],
       ).sources;
       if (
         ws.projectScope?.allowedPaths.includes('docs/CURRENT_HANDOFF.md') &&

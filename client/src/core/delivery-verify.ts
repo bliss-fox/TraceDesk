@@ -295,6 +295,7 @@ export type ParsedDeliverySource = {
   signoffOrArchiveCommit: string | null;
   buildInputs: DeliveryBuildInputs | null;
   artifacts: DeliveryArtifactSpec[];
+  rejectedArtifactTypes: DeliveryPackageType[];
   runs: DeliveryRunInput[];
   ownerDecision: DeliveryOwnerDecision | null;
   remoteReceipts: RemoteVerificationReceipt[];
@@ -354,23 +355,24 @@ export function parseDeliveryManifestJson(
 
   const warnings: string[] = [];
   const artifacts: DeliveryArtifactSpec[] = [];
+  const rejectedArtifactTypes: DeliveryPackageType[] = [];
+  const validPkgTypes = new Set<DeliveryPackageType>(['release', 'test_build', 'code_only', 'other']);
   if (Array.isArray(raw.artifacts)) {
     for (let i = 0; i < raw.artifacts.length; i++) {
-      const a = raw.artifacts[i] as Record<string, unknown>;
-      if (!a || typeof a.relativePath !== 'string') {
-        warnings.push(`第 ${i + 1} 条产物缺少 relativePath，已跳过。`);
-        continue;
-      }
+      const a = (raw.artifacts[i] ?? {}) as Record<string, unknown>;
+      const rawPath = typeof a.relativePath === 'string' ? a.relativePath : '';
+      const label = typeof a.label === 'string' && a.label.trim() ? a.label.trim() : rawPath;
+      const inferred = classifyArtifactPackageType(label, rawPath);
+      const packageType = validPkgTypes.has(a.packageType as DeliveryPackageType)
+        ? (a.packageType as DeliveryPackageType) : inferred.packageType;
       let normPath: string;
       try {
-        normPath = normalizeRelativePath(a.relativePath);
+        normPath = normalizeRelativePath(rawPath);
       } catch {
-        warnings.push(`第 ${i + 1} 条产物路径非法（${a.relativePath}），已拒绝。`);
+        if (!a.historicalRetained) rejectedArtifactTypes.push(packageType);
+        warnings.push(`第 ${i + 1} 条产物的 relativePath 缺失或非法，已拒绝。`);
         continue;
       }
-      const label = typeof a.label === 'string' && a.label.trim() ? a.label.trim() : normPath;
-      const inferred = classifyArtifactPackageType(label, normPath);
-      const validPkgTypes = new Set<DeliveryPackageType>(['release', 'test_build', 'code_only', 'other']);
       const validRoles = new Set<DeliveryArtifactRole>([
         'release_exe',
         'release_asar',
@@ -392,9 +394,7 @@ export function parseDeliveryManifestJson(
       artifacts.push({
         id: typeof a.id === 'string' && a.id.trim() ? a.id.trim() : `art-${i + 1}`,
         label,
-        packageType: validPkgTypes.has(a.packageType as DeliveryPackageType)
-          ? (a.packageType as DeliveryPackageType)
-          : inferred.packageType,
+        packageType,
         role: validRoles.has(a.role as DeliveryArtifactRole)
           ? (a.role as DeliveryArtifactRole)
           : inferred.role,
@@ -506,6 +506,7 @@ export function parseDeliveryManifestJson(
         typeof raw.signoffOrArchiveCommit === 'string' ? raw.signoffOrArchiveCommit.trim().toLowerCase() : null,
       buildInputs,
       artifacts,
+      rejectedArtifactTypes,
       runs,
       ownerDecision,
       remoteReceipts,
@@ -520,6 +521,7 @@ export function parseDeliveryManifestJson(
  * from historical retained packages (`原包零改动保留` / `已归档`).
  */
 export function parseHandoffArtifactTable(sourcePath: string, text: string): ParsedDeliverySource | null {
+  const rejectedArtifactTypes: DeliveryPackageType[] = [];
   const parsed = parseMarkdownDocument(text);
   const artifacts: DeliveryArtifactSpec[] = [];
   const warnings: string[] = [];
@@ -561,24 +563,25 @@ export function parseHandoffArtifactTable(sourcePath: string, text: string): Par
         const label = (row.cells[0] ?? '').replace(/`/g, '').trim();
         const rawPath = (row.cells[1] ?? '').replace(/`/g, '').trim();
         const rawSha = (row.cells[2] ?? '').replace(/`/g, '').trim();
-        if (!rawPath || !SHA256_HEX_RE.test(rawSha)) continue;
-
+        const historicalRetained = /原包零改动保留|零改动保留|已归档\s*P1|旧包/.test(label);
+        const { packageType, role } = classifyArtifactPackageType(label, rawPath);
         let normPath: string;
         try {
           normPath = normalizeRelativePath(rawPath);
         } catch {
-          warnings.push(`交接产物表第 ${row.line} 行路径非法（${rawPath}），已忽略。`);
+          if (!historicalRetained) rejectedArtifactTypes.push(packageType);
+          warnings.push(`交接产物表第 ${row.line} 行路径缺失或非法，已拒绝。`);
           continue;
         }
-        const historicalRetained = /原包零改动保留|零改动保留|已归档\s*P1|旧包/.test(label);
-        const { packageType, role } = classifyArtifactPackageType(label, normPath);
+        const expectedSha256 = SHA256_HEX_RE.test(rawSha) ? rawSha.toLowerCase() : null;
+        if (!expectedSha256) warnings.push(`交接产物表第 ${row.line} 行 SHA-256 缺失或非法。`);
         artifacts.push({
           id: `handoff-L${row.line}`,
           label,
           role,
           packageType,
           relativePath: normPath,
-          expectedSha256: rawSha.toLowerCase(),
+          expectedSha256,
           historicalRetained,
           notes: historicalRetained ? '交接表标注为历史保留原包（非当前候选主包）' : undefined,
         });
@@ -586,7 +589,7 @@ export function parseHandoffArtifactTable(sourcePath: string, text: string): Par
     }
   }
 
-  if (artifacts.length === 0) return null;
+  if (!artifacts.length && !warnings.length) return null;
 
   return {
     sourcePath,
@@ -603,6 +606,7 @@ export function parseHandoffArtifactTable(sourcePath: string, text: string): Par
     signoffOrArchiveCommit: null,
     buildInputs: null,
     artifacts,
+    rejectedArtifactTypes,
     runs: [],
     ownerDecision: null,
     remoteReceipts: [],
@@ -1070,6 +1074,8 @@ export function reverseLookupDeliveryFile(input: {
   const actualSha = hashed.sha256;
   const matches: ReverseFileLookupResult['matches'] = [];
   const samePathHashCollisions: ReverseFileLookupResult['samePathHashCollisions'] = [];
+  const citations = new Map<DeliveryArtifactSpec, string[]>();
+  const repeated = new Set<DeliveryArtifactSpec>();
 
   const checkCatalog = (
     sourceLabel: string,
@@ -1092,9 +1098,11 @@ export function reverseLookupDeliveryFile(input: {
         : '无对应远端核实回执（离线未核）';
 
     for (const art of artifacts) {
+      if (repeated.has(art)) continue;
+      const source = [sourceLabel, ...(citations.get(art) ?? [])].join('、');
       if (art.expectedSha256 && art.expectedSha256.toLowerCase() === actualSha) {
         matches.push({
-          source: sourceLabel,
+          source,
           candidateLabel: candLabel,
           packageType: art.packageType,
           role: art.role,
@@ -1110,7 +1118,7 @@ export function reverseLookupDeliveryFile(input: {
         art.expectedSha256.toLowerCase() !== actualSha
       ) {
         samePathHashCollisions.push({
-          source: sourceLabel,
+          source,
           candidateLabel: candLabel,
           expectedSha256: art.expectedSha256.toLowerCase(),
           actualSha256: actualSha,
@@ -1119,6 +1127,25 @@ export function reverseLookupDeliveryFile(input: {
     }
   };
 
+  // A handoff table may repeat the JSON manifest. Keep both citations on one
+  // result only when the declaration identifies exactly one matching build.
+  const manifests = sources.filter((src) => src.format === 'json_manifest_v1');
+  for (const table of sources) {
+    if (table.format !== 'handoff_markdown_table' || !table.frozenCodeCommit || !table.candidateLabel) continue;
+    const code = table.frozenCodeCommit;
+    const sameCandidate = manifests.filter((src) => src.taskId === table.taskId &&
+      src.candidateLabel === table.candidateLabel && src.revisionLabel === table.revisionLabel &&
+      src.frozenCodeCommit?.startsWith(code));
+    for (const row of table.artifacts) {
+      if (row.historicalRetained || !row.expectedSha256) continue;
+      const entries = sameCandidate.flatMap((src) => src.artifacts.filter((art) =>
+        !art.historicalRetained && art.relativePath === row.relativePath && art.role === row.role &&
+        art.packageType === row.packageType && art.expectedSha256 === row.expectedSha256));
+      if (entries.length !== 1) continue;
+      repeated.add(row);
+      citations.set(entries[0], [...(citations.get(entries[0]) ?? []), table.sourcePath]);
+    }
+  }
   for (const src of sources) {
     const candLbl = [src.taskId, src.candidateLabel, src.revisionLabel].filter(Boolean).join(' ') || src.sourcePath;
     const decTxt = src.ownerDecision

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import {
   existsSync,
   linkSync,
@@ -9,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,10 +39,11 @@ import { evaluateProjectBatch } from '../dist/core/project-adapters.js';
 import { previewProjectScope, readProjectScopeDoubleCheck } from '../dist/core/project-scope.js';
 import { WorkspaceReconciler } from '../dist/core/reconciler.js';
 import { TraceDeskStore } from '../dist/core/store.js';
-import { PROJECT_EVALUATOR_VERSION, SCHEMA_VERSION } from '../dist/core/types.js';
+import { PROJECT_EVALUATOR_VERSION, SCHEMA_VERSION, WORKTREE_EVALUATOR_VERSION } from '../dist/core/types.js';
 import { evaluateProjectWorktreeDoubleCheck } from '../dist/core/worktree-domain.js';
 import {
   compareCommitsInRepo,
+  detectProjectWorkflowMode,
   isSafeGitRefInput,
   previewWorktreeRegistry,
   resolveSafeGitDirs,
@@ -191,7 +194,7 @@ test('P2B-02 · Scenario B（第一条可体验路径）：主树同提交无包
     label: 'TraceDesk Main',
     sourceClass: 'synthetic_sample',
     profile: 'tracedesk',
-    allowedPaths: prev.proposedAllowedPaths,
+    allowedPaths: [...prev.proposedAllowedPaths, 'AGENTS.md'],
     permissions: { allowRetainHistory: true, allowGit: true },
   });
   reconciler.reconcileNow(ws.workspaceId, 'start');
@@ -292,7 +295,10 @@ test('P2B-02 · Scenario B（第一条可体验路径）：主树同提交无包
   assert.equal(ov.handoffLocator.previewText.includes(fx.implRoot), false);
 
   // 4. Reverse SHA-256 lookup on implRoot test app.asar!
-  const sources = loadDeliverySourcesFromWorktree(ws.rootPath, ws.realRootPath, [fx.manifestPath]).sources;
+  const sources = loadDeliverySourcesFromWorktree(ws.rootPath, ws.realRootPath, [
+    fx.manifestPath, 'docs/CURRENT_HANDOFF.md',
+  ]).sources;
+  assert.equal(sources.length, 2);
   const revOk = reverseLookupDeliveryFile({
     worktree: {
       worktreeKey: addedImpl.added.worktreeKey,
@@ -314,6 +320,8 @@ test('P2B-02 · Scenario B（第一条可体验路径）：主树同提交无包
   assert.equal(revOk.actualSha256, fx.hashes.testAsarSha);
   assert.equal(revOk.matches.length, 1);
   assert.equal(revOk.matches[0].packageType, 'test_build');
+  assert.ok(revOk.matches[0].source.includes(fx.manifestPath));
+  assert.ok(revOk.matches[0].source.includes('docs/CURRENT_HANDOFF.md'));
 
   // 5. Adversarial variant: Swap ONLY test app.asar -> ONLY test app.asar fails; release & test exe stay matched!
   writeFileSync(
@@ -327,6 +335,9 @@ test('P2B-02 · Scenario B（第一条可体验路径）：主树同提交无包
   assert.equal(testAsarItem.reviewStatus, 'mismatch');
   assert.equal(testExeItem.reviewStatus, 'verified');
   assert.equal(relAsarItem.reviewStatus, 'verified');
+  assert.equal(snapTampered.overview.primarySummary.recommendedVerifyPackage.worktreeKey, null,
+    '完整正式包不能替代缺件或内容不符的测试包');
+  assert.equal(snapTampered.overview.handoffLocator.packageType, 'none');
 
   // Reverse lookup on tampered app.asar detects same-path hash collision!
   const revTampered = reverseLookupDeliveryFile({
@@ -360,6 +371,171 @@ test('P2B-02 · Scenario B（第一条可体验路径）：主树同提交无包
   );
 });
 
+test('交付包 · 按同树全件推荐，跨树分散时保留明细和缺口，补齐后恢复', (t) => {
+  const { store, reconciler } = makeStoreEnv(t);
+  const fx = createScenarioBFixture({ olderBehindCount: 3 });
+  t.after(() => fx.dispose());
+  const ws = store.authorizeProjectWorkspace({
+    rootPath: fx.mainRoot, label: 'main', sourceClass: 'synthetic_sample', profile: 'tracedesk',
+    allowedPaths: ['docs/CURRENT_HANDOFF.md'], permissions: { allowRetainHistory: true, allowGit: true },
+  });
+  store.saveWorktreeConfig(ws.workspaceId, {
+    allowWorktreeRegistry: true, allowDeliveryFiles: true, mainlineRef: 'main',
+    deliveryManifestPaths: [fx.manifestPath],
+  });
+  const impl = store.addAuthorizedWorktree(ws.workspaceId, {
+    rootPath: fx.implRoot, alias: 'impl', roleHint: 'formal_writer',
+    allowContentRead: true, allowDeliveryFiles: true,
+    primaryRepoInstanceId: resolveSafeGitDirs(ws.realRootPath).repoInstanceId,
+  }).added;
+  const check = () => reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot;
+  const { artifacts } = JSON.parse(readFileSync(join(fx.mainRoot, fx.manifestPath), 'utf8'));
+  const exeFiles = Object.fromEntries(artifacts.filter((a) => a.role.endsWith('_exe'))
+    .map(({ relativePath }) => [relativePath, readFileSync(join(fx.implRoot, relativePath))]));
+  // Both EXEs are now on both trees. Only impl has the matching ASARs.
+  writeFiles(fx.mainRoot, exeFiles);
+  const full = check().overview;
+  assert.equal(full.primarySummary.recommendedVerifyPackage.worktreeKey, impl.worktreeKey);
+  assert.equal(full.handoffLocator.worktreeAlias, 'impl');
+  assert.equal(full.handoffLocator.verifiedDigests.length, 4);
+  assert.ok(full.handoffLocator.verifiedDigests.every((d) => d.worktreeAlias === 'impl'));
+
+  for (const rel of Object.keys(exeFiles)) unlinkSync(join(fx.implRoot, rel));
+  const split = check().overview;
+  for (const group of [split.deliveryByPackageType.testBuild, split.deliveryByPackageType.release]) {
+    assert.equal(group.length, 2);
+    assert.ok(group.every((d) => d.reviewStatus === 'verified'));
+    assert.ok(!group[0].matchedWorktreeKeys.some((key) => group[1].matchedWorktreeKeys.includes(key)));
+  }
+  const rec = split.primarySummary.recommendedVerifyPackage;
+  assert.equal(rec.worktreeKey, null);
+  assert.equal(rec.worktreeAlias, null);
+  assert.doesNotMatch(rec.label + rec.basis, /2\/2/);
+  for (const kind of ['测试包', '正式包']) {
+    assert.ok(rec.unverifiedGaps.some((s) => s.includes(kind) && s.includes('分散')));
+  }
+  assert.equal(split.handoffLocator.worktreeAlias, null);
+  assert.match(split.handoffLocator.previewText, /未定位完整包/);
+  assert.match(split.handoffLocator.previewText, /分散/);
+
+  writeFiles(fx.implRoot, exeFiles);
+  const restored = check();
+  assert.equal(restored.overview.primarySummary.recommendedVerifyPackage.worktreeKey, impl.worktreeKey);
+  assert.equal(check().id, restored.id);
+});
+
+test('交付包 · 清单或交接表缺路径或摘要时不把剩余文件视为完整包', (t) => {
+  const { store, reconciler } = makeStoreEnv(t);
+  const tmp = createTempWorkspaceRoot('td-bad-declaration-');
+  t.after(() => tmp.dispose());
+  const handoff = 'docs/CURRENT_HANDOFF.md';
+  const sha = sha256Hex('abc');
+  const table = [
+    '# TraceDesk 当前交接', '', '| 产物 | 路径 | SHA-256 |', '| --- | --- | --- |',
+    `| 测试包可执行文件 | aa.bin | ${sha} |`,
+  ].join('\n');
+  writeFiles(tmp.base, { [handoff]: table, 'aa.bin': 'abc', 'bb.bin': 'abc' });
+  const ws = store.authorizeProjectWorkspace({
+    rootPath: tmp.base, label: 'test', sourceClass: 'synthetic_sample', profile: 'tracedesk',
+    allowedPaths: [handoff], permissions: { allowRetainHistory: true, allowGit: false },
+  });
+  const check = () => reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot.overview;
+  const assertIncomplete = (overview) => {
+    assert.equal(overview.primarySummary.recommendedVerifyPackage.packageType, 'none');
+    assert.equal(overview.handoffLocator.worktreeAlias, null);
+    assert.ok(overview.gaps.some((g) => g.id.startsWith('manifest-warning:')));
+    assert.equal(overview.deliveryByPackageType.testBuild[0].reviewStatus, 'verified');
+  };
+  store.saveWorktreeConfig(ws.workspaceId, { allowDeliveryFiles: true, deliveryManifestPaths: ['manifest.json'] });
+  for (const relativePath of [undefined, '../outside.bin']) {
+    writeFiles(tmp.base, { 'manifest.json': JSON.stringify({
+      schemaVersion: 1, kind: 'tracedesk-delivery-manifest',
+      artifacts: [
+        { packageType: 'test_build', relativePath: 'aa.bin', expectedSha256: sha },
+        { packageType: 'test_build', relativePath, expectedSha256: sha },
+      ],
+    }) });
+    assertIncomplete(check());
+  }
+  store.saveWorktreeConfig(ws.workspaceId, { deliveryManifestPaths: [] });
+  for (const cells of ['bb.bin | 待补', ` | ${sha}`]) {
+    writeFiles(tmp.base, { [handoff]: `${table}\n| 测试包应用归档 | ${cells} |` });
+    assertIncomplete(check());
+  }
+  writeFiles(tmp.base, { [handoff]: `${table}\n| 测试包应用归档 | bb.bin | ${sha} |` });
+  assert.match(check().primarySummary.recommendedVerifyPackage.label, /2\/2/);
+});
+
+test('项目约定 · 只有勾选 AGENTS.md 后才读取其工作流', (t) => {
+  const tmp = createTempWorkspaceRoot('td-wf-permission-');
+  t.after(() => tmp.dispose());
+  writeFiles(tmp.base, { 'AGENTS.md': '主仓 main 直接单写' });
+  assert.equal(detectProjectWorkflowMode(tmp.base, tmp.base, []).mode, 'unspecified');
+  assert.equal(detectProjectWorkflowMode(tmp.base, tmp.base, ['AGENTS.md']).mode, 'main_single_writer');
+});
+
+test('项目约定 · 纯文件模式的工作树核对不打开未授权的 Git 配置或交付清单', (t) => {
+  const { store, reconciler } = makeStoreEnv(t);
+  const tmp = createTempWorkspaceRoot('td-file-only-');
+  t.after(() => tmp.dispose());
+  gitRun(tmp.base, 'init', '-b', 'main');
+  writeFiles(tmp.base, { 'STATUS.md': '# Test', 'AGENTS.md': '主仓 main 直接单写', 'manifest.json': '{}' });
+  const ws = store.authorizeProjectWorkspace({
+    rootPath: tmp.base, label: 'file-only', sourceClass: 'synthetic_sample', profile: 'generic',
+    allowedPaths: ['STATUS.md'], permissions: { allowRetainHistory: false, allowGit: false },
+  });
+  store.saveWorktreeConfig(ws.workspaceId, {
+    allowDeliveryFiles: false, deliveryManifestPaths: ['manifest.json'],
+  });
+  const reads = [];
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(tmp.base)) reads.push(file);
+    return read(file, ...args);
+  });
+  const result = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot.overview;
+  assert.deepEqual(reads, []);
+  assert.equal(result.workflowMode, 'unspecified');
+  assert.equal(result.worktrees[0].workingCopy.known, false);
+  assert.equal(result.worktrees[0].branch, null);
+});
+
+test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保留原记录', (t) => {
+  const { store, dbPath, reconciler } = makeStoreEnv(t);
+  const tmp = createTempWorkspaceRoot('td-b-upgrade-');
+  t.after(() => tmp.dispose());
+  const path = 'docs/CURRENT_HANDOFF.md';
+  writeFiles(tmp.base, {
+    [path]: '# ReplayDelta 当前交接\n\n## 下一项建议与停点\n\n四笔订单差异报告已启动。\n',
+  });
+  const { workspaceId } = store.authorizeProjectWorkspace({
+    rootPath: tmp.base, label: 'Upgrade', sourceClass: 'synthetic_sample', profile: 'replaydelta',
+    allowedPaths: [path], permissions: { allowGit: false, allowRetainHistory: true },
+  });
+  reconciler.reconcileNow(workspaceId, 'start');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      UPDATE project_snapshots SET evaluator_version = 'p2.1b-eval-v1',
+        overview_json = json_set(overview_json, '$.stage.summary', '旧判断');
+      UPDATE project_worktree_snapshots SET evaluator_version = 'p2.1b-wt-v1',
+        overview_json = json_set(overview_json, '$.primarySummary.recommendedVerifyPackage.label', '旧推荐');
+    `);
+  } finally {
+    db.close();
+  }
+  reconciler.reconcileNow(workspaceId, 'manual');
+  reconciler.reconcileNow(workspaceId, 'manual');
+  const project = store.listProjectSnapshots(workspaceId);
+  const trees = store.listWorktreeSnapshots(workspaceId);
+  assert.deepEqual(project.map((s) => s.evaluatorVersion), ['p2.1b-eval-v1', PROJECT_EVALUATOR_VERSION]);
+  assert.deepEqual(trees.map((s) => s.evaluatorVersion), ['p2.1b-wt-v1', WORKTREE_EVALUATOR_VERSION]);
+  assert.equal(project[0].overview.stage.summary, '旧判断');
+  assert.equal(project[1].overview.stage.status, 'in_progress');
+  assert.equal(trees[0].overview.primarySummary.recommendedVerifyPackage.label, '旧推荐');
+  assert.notEqual(trees[1].overview.primarySummary.recommendedVerifyPackage.label, '旧推荐');
+});
+
 test('P2B-03 · Scenario C（Genesis 七树形态）：main 直接单写、5 树已包含、ai-01 分叉、五身份分列且 M3 不派开发任务', (t) => {
   const { store, reconciler } = makeStoreEnv(t);
   const fx = createScenarioCFixture({ mainAheadOfSpecial: 12 });
@@ -372,7 +548,7 @@ test('P2B-03 · Scenario C（Genesis 七树形态）：main 直接单写、5 树
     label: 'Genesis 7-Tree',
     sourceClass: 'synthetic_sample',
     profile: 'genesis',
-    allowedPaths: prev.proposedAllowedPaths,
+    allowedPaths: [...prev.proposedAllowedPaths, 'AGENTS.md'],
     permissions: { allowRetainHistory: true, allowGit: true },
   });
   reconciler.reconcileNow(ws.workspaceId, 'start');

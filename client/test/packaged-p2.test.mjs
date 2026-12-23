@@ -179,6 +179,7 @@ test('P2PKG-01 · 完整打包路径：预览范围 → 授权只读项目 → �
   writeFixtureFiles(fxGen.root, buildSyntheticGenesisFiles('m26_pending'));
   initGitFixture(fxGen.root, 'init genesis m26 pending');
   writeFixtureFiles(fxRd.root, buildSyntheticReplayDeltaFiles());
+  writeFixtureFiles(fxRd.root, { 'docs/notes.md': '# UNSELECTED_PREVIEW_MARKER\n' });
 
   await app.start();
 
@@ -199,6 +200,8 @@ test('P2PKG-01 · 完整打包路径：预览范围 → 授权只读项目 → �
 
   const prevRd = await app.call('previewProjectScope', { rootPath: fxRd.root });
   assert.equal(prevRd.detectedProfile, 'replaydelta');
+  assert.ok(!prevRd.proposedAllowedPaths.includes('docs/notes.md'));
+  assert.doesNotMatch(JSON.stringify(prevRd), /UNSELECTED_PREVIEW_MARKER/);
   const authRd = await app.call('authorizeProjectWorkspace', {
     rootPath: fxRd.root,
     label: 'ReplayDelta E2E',

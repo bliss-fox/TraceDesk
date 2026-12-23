@@ -83,18 +83,18 @@ export function verifyRootIntegrity(rootPath: string, expectedRealRootPath: stri
 }
 
 /**
- * Safely reads a file strictly inside `realRootPath`, rejecting:
+ * Checks a file's metadata without opening its contents, rejecting:
  * - absolute paths, `..` traversal, NUL bytes
  * - symlinks / NTFS directory junctions / reparse points on ANY path segment
  * - NTFS hardlinks (nlink > 1) that could alias files outside the authorized root
  * - files exceeding `maxBytes`
  */
-export function readBoundedFileInScope(
+export function inspectBoundedFileInScope(
   rootPath: string,
   expectedRealRootPath: string,
   relPath: string,
   maxBytes = MAX_EVIDENCE_BYTES,
-): Buffer {
+): { targetReal: string; sizeBytes: number } {
   verifyRootIntegrity(rootPath, expectedRealRootPath);
 
   if (!relPath || typeof relPath !== 'string' || relPath.includes('\0') || isAbsolute(relPath)) {
@@ -107,6 +107,7 @@ export function readBoundedFileInScope(
   }
 
   let cursor = expectedRealRootPath;
+  let sizeBytes = 0;
   for (let i = 0; i < segments.length; i++) {
     cursor = join(cursor, segments[i]);
     let st;
@@ -126,6 +127,7 @@ export function readBoundedFileInScope(
       throw new ScopeSecurityError('invalid_directory', `路径中间段不是目录：${cleanRel}`);
     }
     if (isLast) {
+      sizeBytes = st.size;
       if (!st.isFile()) {
         throw new ScopeSecurityError('not_regular_file', `目标不是普通文件：${cleanRel}`);
       }
@@ -150,9 +152,19 @@ export function readBoundedFileInScope(
     throw new ScopeSecurityError('cross_root_escape_rejected', `目标相对路径越界：${cleanRel}`);
   }
 
+  return { targetReal, sizeBytes };
+}
+
+export function readBoundedFileInScope(
+  rootPath: string,
+  expectedRealRootPath: string,
+  relPath: string,
+  maxBytes = MAX_EVIDENCE_BYTES,
+): Buffer {
+  const { targetReal } = inspectBoundedFileInScope(rootPath, expectedRealRootPath, relPath, maxBytes);
   const buf = readFileSync(targetReal);
   if (buf.length > maxBytes) {
-    throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${cleanRel}`);
+    throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${relPath}`);
   }
   return buf;
 }

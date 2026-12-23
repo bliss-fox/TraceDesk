@@ -331,7 +331,7 @@ export function registerIpcHandlers(options: {
   handle('tracedesk:pickProjectDirectory', async () => {
     const win = getWindow();
     const pick = await dialog.showOpenDialog(win ?? undefined!, {
-      title: '选择只读项目目录（先预览读取范围与权限，不会自动读取或写入）',
+      title: '选择只读项目目录（预览仅查看路径与文件元数据，确认后读取勾选文档）',
       properties: ['openDirectory'],
     });
     if (pick.canceled || !pick.filePaths[0]) {

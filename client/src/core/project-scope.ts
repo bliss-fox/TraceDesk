@@ -2,6 +2,7 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { parseMarkdownDocument } from './markdown.js';
 import {
+  inspectBoundedFileInScope,
   inspectProjectGitDetails,
   readBoundedFileInScope,
   ScopeSecurityError,
@@ -83,99 +84,24 @@ export function sanitizeManualMappings(
   return out;
 }
 
-function tryReadSafeTextForPreview(
-  rootPath: string,
-  realRootPath: string,
-  relPath: string,
-): { ok: true; text: string; sizeBytes: number } | { ok: false } {
+// Preview may enumerate names and metadata only. The first content read belongs to
+// readProjectScopeDoubleCheck, after the user has confirmed the exact allowlist.
+function listPreviewDocs(realRootPath: string, subdir: string): string[] {
+  let dir = realRootPath;
   try {
-    const buf = readBoundedFileInScope(rootPath, realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
-    if (buf.includes(0)) return { ok: false };
-    return { ok: true, text: buf.toString('utf8'), sizeBytes: buf.length };
-  } catch {
-    return { ok: false };
-  }
-}
-
-function listSafeFlatFiles(realRootPath: string, subdir: string, exts: string[]): string[] {
-  const dir = subdir ? join(realRootPath, subdir) : realRootPath;
-  let st;
-  try {
-    st = lstatSync(dir);
+    for (const segment of subdir.split('/').filter(Boolean)) {
+      dir = join(dir, segment);
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    }
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.(md|txt)$/i.test(entry.name))
+      .map((entry) => (subdir ? `${subdir}/${entry.name}` : entry.name));
   } catch {
     return [];
   }
-  if (st.isSymbolicLink() || !st.isDirectory()) return [];
-  let entries;
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const ent of entries) {
-    if (ent.isSymbolicLink() || !ent.isFile()) continue;
-    const lower = ent.name.toLowerCase();
-    if (!exts.some((ext) => lower.endsWith(ext))) continue;
-    const full = join(dir, ent.name);
-    try {
-      const fst = lstatSync(full);
-      if (fst.isSymbolicLink() || !fst.isFile() || fst.nlink > 1 || fst.size > MAX_PROJECT_DOC_BYTES) {
-        continue;
-      }
-      out.push(subdir ? `${subdir}/${ent.name}` : ent.name);
-    } catch {
-      // skip unreadable entry
-    }
-  }
-  return out.sort();
 }
 
-function extractTopHeadings(text: string): string[] {
-  const parsed = parseMarkdownDocument(text);
-  return parsed.sections
-    .filter((s) => s.level >= 1 && s.level <= 4 && s.title)
-    .slice(0, 20)
-    .map((s) => (s.anchorId ? `${s.title} (#${s.anchorId})` : s.title));
-}
-
-function extractGenesisReviewLinks(archText: string): string[] {
-  const parsed = parseMarkdownDocument(archText);
-  const sec = parsed.sections.find(
-    (s) => s.anchorId === 'genesis-release' || /Genesis\s*阶段放行/i.test(s.title),
-  );
-  if (!sec) return [];
-  const refs = new Set<string>();
-  for (const link of sec.links) {
-    if (link.href.startsWith('reviews/') && link.href.endsWith('.md')) {
-      const candidate = `docs/${link.href}`;
-      if (SAFE_REVIEW_FILE_RE.test(candidate)) {
-        refs.add(candidate);
-      }
-    }
-  }
-  return [...refs].sort();
-}
-
-function isGenesisArchContent(text: string): boolean {
-  const parsed = parseMarkdownDocument(text);
-  const sec = parsed.sections.find(
-    (s) => s.anchorId === 'genesis-release' || /Genesis\s*阶段放行/i.test(s.title),
-  );
-  if (!sec) return false;
-  return sec.tables.some(
-    (t) =>
-      t.headers.includes('阶段') &&
-      t.headers.includes('前置阶段') &&
-      t.headers.includes('状态') &&
-      t.headers.includes('独立放行记录'),
-  );
-}
-
-/**
- * Dry-run read-only scope preview shown to the user BEFORE authorizing a P2.1-A project.
- * Never writes to SQLite, never attaches watchers, never executes Git or project scripts.
- */
 export function previewProjectScope(inputRootPath: string): ProjectScopePreview {
   const { rootPath, realRootPath } = validateAuthorizedRoot(inputRootPath);
   const directoryHint = basename(realRootPath) || realRootPath;
@@ -188,58 +114,42 @@ export function previewProjectScope(inputRootPath: string): ProjectScopePreview 
     hasGitMarker = false;
   }
 
-  const archRead = tryReadSafeTextForPreview(rootPath, realRootPath, 'docs/ARCHITECTURE.md');
-  const handoffRead = tryReadSafeTextForPreview(rootPath, realRootPath, 'docs/CURRENT_HANDOFF.md');
-  const expReadmeRead = tryReadSafeTextForPreview(rootPath, realRootPath, 'experiments/README.md');
-  const readmeRead = tryReadSafeTextForPreview(rootPath, realRootPath, 'README.md');
+  const sizes = new Map<string, number>();
+  const names = [...listPreviewDocs(realRootPath, ''), ...listPreviewDocs(realRootPath, 'docs')];
+  const reviews = names.includes('docs/ARCHITECTURE.md')
+    ? listPreviewDocs(realRootPath, 'docs/reviews').filter((path) => SAFE_REVIEW_FILE_RE.test(path))
+    : [];
+  for (const path of [...names, ...reviews, 'experiments/README.md', ...REPLAYDELTA_SAMPLE_FILES]) {
+    try {
+      sizes.set(path, inspectBoundedFileInScope(rootPath, realRootPath, path, MAX_PROJECT_DOC_BYTES).sizeBytes);
+    } catch {
+      // Missing, excessive or unsafe entries must never be selected by default.
+    }
+  }
 
-  // Detect profile strictly by document structure (directory name is hint only).
   let detectedProfile: ProjectProfile = 'generic';
-  let detectionReason = '未命中专用项目文档结构，使用通用只读模式（支持手动选择文档与段落）。';
-
-  if (archRead.ok && isGenesisArchContent(archRead.text)) {
+  let detectionReason = '按文件名建议使用通用模式，可手动指定文档与段落。';
+  if (sizes.has('docs/ARCHITECTURE.md') &&
+      (sizes.has('docs/GENESIS_ROADMAP.md') || reviews.some((p) => sizes.has(p) && /\/M\d/.test(p)))) {
     detectedProfile = 'genesis';
-    detectionReason =
-      '检测到 docs/ARCHITECTURE.md 包含 #genesis-release 四列阶段放行表（阶段 / 前置阶段 / 状态 / 独立放行记录）。';
-  } else if (
-    handoffRead.ok &&
-    (/ReplayDelta\s*当前交接/i.test(handoffRead.text) ||
-      (expReadmeRead.ok && /四组探针|ReplayDelta/i.test(handoffRead.text)))
-  ) {
+    detectionReason = '根据架构文档与阶段文件的路径建议使用 Genesis 模式。';
+  } else if (sizes.has('experiments/README.md') && REPLAYDELTA_SAMPLE_FILES.some((p) => sizes.has(p))) {
     detectedProfile = 'replaydelta';
-    detectionReason =
-      '检测到 docs/CURRENT_HANDOFF.md 与 experiments/README.md 符合 ReplayDelta 探针与交接文档结构（无阶段放行表）。';
-  } else if (
-    !handoffRead.ok &&
-    expReadmeRead.ok &&
-    readmeRead.ok &&
-    /ReplayDelta/i.test(readmeRead.text)
-  ) {
-    detectedProfile = 'replaydelta';
-    detectionReason =
-      '检测到 README.md 与 experiments/README.md 符合 ReplayDelta 公开仓库结构（当前版本缺少 docs/CURRENT_HANDOFF.md，核对时将如实报缺口）。';
-  } else if (
-    handoffRead.ok &&
-    /TraceDesk\s*当前交接/i.test(handoffRead.text)
-  ) {
+    detectionReason = '根据 experiments 下的说明与样本路径建议使用 ReplayDelta 模式。';
+  } else if (sizes.has('docs/CURRENT_HANDOFF.md') && sizes.has('docs/PROJECT_MEMORY.md')) {
     detectedProfile = 'tracedesk';
-    detectionReason = '检测到 docs/CURRENT_HANDOFF.md 符合 TraceDesk 交接与负责人裁决结构。';
+    detectionReason = '根据交接和项目记忆文件的路径建议使用 TraceDesk 模式。';
   }
 
   const candidateMap = new Map<string, CandidateDocInfo>();
   const addCandidate = (relPath: string, recommended: boolean, purpose: string) => {
-    const norm = normalizeRelativePath(relPath);
-    if (candidateMap.has(norm)) {
-      if (recommended) candidateMap.get(norm)!.recommended = true;
-      return;
-    }
-    const read = tryReadSafeTextForPreview(rootPath, realRootPath, norm);
-    candidateMap.set(norm, {
-      relativePath: norm,
-      exists: read.ok,
-      sizeBytes: read.ok ? read.sizeBytes : 0,
-      headings: read.ok && norm.endsWith('.md') ? extractTopHeadings(read.text) : [],
-      recommended: recommended && read.ok,
+    const size = sizes.get(relPath);
+    candidateMap.set(relPath, {
+      relativePath: relPath,
+      exists: size !== undefined,
+      sizeBytes: size ?? 0,
+      headings: [],
+      recommended: recommended && size !== undefined,
       purpose,
     });
   };
@@ -248,12 +158,7 @@ export function previewProjectScope(inputRootPath: string): ProjectScopePreview 
     addCandidate('docs/ARCHITECTURE.md', true, '权威阶段放行表（#genesis-release）与更新规则');
     addCandidate('docs/CURRENT_HANDOFF.md', true, '当前交接、下一责任角色、本人操作与停点');
     addCandidate('docs/GENESIS_ROADMAP.md', true, '当前阶段（如 #m3）目标与条件补充');
-    const reviewLinks = archRead.ok ? extractGenesisReviewLinks(archRead.text) : [];
-    const existingReviews = listSafeFlatFiles(realRootPath, 'docs/reviews', ['.md']).filter((p) =>
-      SAFE_REVIEW_FILE_RE.test(p),
-    );
-    const allReviews = [...new Set([...reviewLinks, ...existingReviews])].sort();
-    for (const rev of allReviews) {
+    for (const rev of reviews.filter((path) => sizes.has(path))) {
       addCandidate(rev, true, '独立放行摘要（仅做声明一致性核对，不代替亲跑）');
     }
     addCandidate('docs/M2_2_RELEASE.md', true, 'M2.2 限定放行与 D12/D14 例外说明（按需）');
@@ -271,17 +176,13 @@ export function previewProjectScope(inputRootPath: string): ProjectScopePreview 
     addCandidate('README.md', true, '当前阶段范围说明');
   }
 
-  // Always enumerate safe top-level & docs/ markdown/text files so user can adjust or manually select in generic mode.
-  for (const rel of [
-    ...listSafeFlatFiles(realRootPath, '', ['.md', '.txt']),
-    ...listSafeFlatFiles(realRootPath, 'docs', ['.md', '.txt']),
-  ]) {
-    if (!candidateMap.has(rel)) {
-      const isDefaultGeneric =
-        detectedProfile === 'generic' &&
-        (rel === 'docs/CURRENT_HANDOFF.md' || rel === 'README.md' || /status|handoff|roadmap|plan/i.test(rel));
-      addCandidate(rel, isDefaultGeneric, '可选状态/说明文档（按需勾选并可指定段落）');
-    }
+  if (sizes.has('AGENTS.md')) addCandidate('AGENTS.md', false, '可选项目约定，仅用于识别工作流');
+  for (const rel of names) {
+    if (!sizes.has(rel) || candidateMap.has(rel)) continue;
+    const isDefaultGeneric =
+      detectedProfile === 'generic' &&
+      (rel === 'docs/CURRENT_HANDOFF.md' || rel === 'README.md' || /status|handoff|roadmap|plan/i.test(rel));
+    addCandidate(rel, isDefaultGeneric, '可选状态/说明文档（按需勾选并可指定段落）');
   }
 
   const availableDocs = [...candidateMap.values()].sort((a, b) => {

@@ -341,8 +341,7 @@ export function detectProjectWorkflowMode(
   const texts: { rel: string; text: string }[] = [];
 
   for (const rel of checkFiles) {
-    // Allow reading AGENTS.md only if explicitly in allowedPaths OR root convention file during preview
-    if (!allowedSet.has(rel) && rel !== 'AGENTS.md') continue;
+    if (!allowedSet.has(rel)) continue;
     try {
       const buf = readBoundedFileInScope(rootPath, realRootPath, rel, 256 * 1024);
       if (!buf.includes(0)) {
@@ -893,6 +892,7 @@ export function compareCommitsInRepo(input: {
  */
 export function inspectAuthorizedWorktree(input: {
   entry: AuthorizedWorktreeEntry;
+  allowGit: boolean;
   primaryRepoInstanceId: string | null;
   primaryRootPath: string;
   primaryOverrideArgs: string[];
@@ -957,15 +957,15 @@ export function inspectAuthorizedWorktree(input: {
     };
   }
 
-  const dirs = resolveSafeGitDirs(entry.realRootPath);
-  if (!dirs.isGitRepo) {
+  const dirs = input.allowGit ? resolveSafeGitDirs(entry.realRootPath) : null;
+  if (!dirs?.isGitRepo) {
     return {
       worktreeKey: entry.worktreeKey,
       alias: entry.alias,
       adminId: null,
       isMainWorktree: false,
       isPrimaryWorkspace,
-      authorizationState: entry.expectedRepoInstanceId ? 'identity_mismatch' : 'authorized',
+      authorizationState: dirs && entry.expectedRepoInstanceId ? 'identity_mismatch' : 'authorized',
       repoInstanceId: null,
       sameRepoInstance: false,
       sampledAt,
@@ -974,14 +974,14 @@ export function inspectAuthorizedWorktree(input: {
       detached: false,
       unbornHead: false,
       workingCopy: unknownWorkingCopy(
-        entry.expectedRepoInstanceId
+        !dirs ? '未授权 Git，未读取工作树状态。' : entry.expectedRepoInstanceId
           ? '目录不再是原 Git 仓库（疑似路径复用或移除 .git）。'
           : '非 Git 目录（纯文件模式，无 Git 干净状态判定）。',
       ),
       backupBasis: 'unknown',
       vsMainline: null,
       roleHint: entry.roleHint,
-      error: dirs.error,
+      error: dirs ? dirs.error : 'git_not_authorized',
     };
   }
 
