@@ -1,134 +1,39 @@
-# TraceDesk 当前交接｜P2.1-A 已验收归档（候选 #3 rev 3）
+# TraceDesk 当前交接｜P2.1-B 开发中
 
-2026-12-20 · 第 4 版（P2.1-A 候选 #3 rev 3 代码 `39aa927`，负责人已限定接受归档） · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [愿景](PROJECT_VISION.md#shared-vision) · [产品形态](product-form.md#memories) · [系统设计](design.md#memory-boundaries) · [调研与实施](client-study.md) · [复核契约 v0.2](review-contract.md) · [换机](PROJECT_MEMORY.md#move)
+2026-12-23 · [接手约定](../AGENTS.md) · [产品蓝图](../README.md) · [长期记忆](PROJECT_MEMORY.md) · [复核契约](review-contract.md)
 
-## 负责人裁决与 P2.1-A 归档结论（2026-12-20）
+## 当前状态
 
-- **裁决**　负责人接受 P2.1-A 候选 #3 rev 3（代码提交 `39aa927`，独立复验结论 `ACCEPT`），完成 P2.1-A 阶段归档。主线整合提交为 `729712f`，对应的已验交接为 `8390759`。
-- **验收范围**　限定为 Windows 本地单用户离线环境中的项目只读接入、进度与下一步识别、依据追溯、本机确认及已验证的升级路径。依据为固定公开版本、合成对照和标准交接格式。保留下方五项格式边界及全部未验项。
-- **停点**　P2.1-A 验收归档后停止，P2.1-B 暂不启动功能开发。本次不发布二进制 Release。
+- 当前状态：P2.1-B 开发中。本轮修复交付包定位、ReplayDelta 进度识别和预览读取范围，并补回归测试。
+- 本地主线基线为 `95d83c442ab3a3fc71dc42b7c3e93f3c51a6178f`。本轮整合范围包括 `codex/p2-1-b-worktrees` 至 `b9949a03e0a3b187222835230d3daf395737501b` 的 5 个提交、下列修复与本次交接。负责人授权验证并提交到本地 `main`，阶段验收另行决定。
 
-## P2.1-A 演进与历史记录
+## 依据与核对（对应代码 `b044604a7192c0b0f987d9d73e3281c3b5795c55`）
 
-- **交付目标**：在现有离线 Windows 桌面客户端中打通「添加只读项目（先预览读取范围与分级权限）→ 核对材料 → 项目概况首屏 → 展开版本化依据 → 本机按需确认 → 重新核对」的完整路径；首轮适配 Genesis、ReplayDelta 两种异构仓库组织方式，以 TraceDesk 自身作第三个对照，并为普通仓库保留手动选择现有文档与段落的入口。保留全部 P0/P1 合成示例、原复核流程、历史数据库兼容（SQLite schema v1 → v2）与回归测试；示例与真实/公开只读资料分开标识与计数。
-- **候选演进（候选 #1 → #2 → #3 rev 1 → #3 rev 2 → #3 rev 3）**：
-  - **候选 #1（本地提交 `e78d4b1`，独立复验退回 `REJECT`）**：新独立复验者实测复现 1 项阻断（`SS-1` 反向跨来源冲突）、2 项高危（`H-1` 撤权后 SQLite 原始字节残留、`H-2` 当前通过阶段破损签署未核对）、1 项中危（`M-1` 未授权签署误宣称核对与越界链接未阻断）及 3 项低危（`L-1` `reauthRequired` 未拦截确认、`L-2` 关正文保留未即时清旧块、`L-3` 仅根目录文件无 Git 仓库零监听）。
-  - **候选 #2（本地提交 `f746bc5` / 交接 `3630eff`，原包定向三版补验退回 `FAIL`）**：全部 7 项首轮缺陷已关闭且原包完整保留于 `client/out/p2.1-a-release/` 与 `client/out/p2.1-a-test-build/`；但独立定向补验在三版自身交接实测时复现阻断自识别硬编码（把 `P2.1-A 候选 #2` 错写成 `P1 候选 #3`、顺序切换把已归档 `P1` 倒退回待裁决、误称 `P2 未启动`、丢失 `f746bc5`、长测错引至测试说明行）及 `store.ts` 仅比对指纹导致旧库升级不纠偏。
-  - **候选 #3 rev 1（本地提交 `5f00b5f`，独立复验退回 `REJECT`）**：完成 TraceDesk 交接结构化泛化解析与 `p2.1a-eval-v2` 评估器版本重评升级；独立复验检出 4 项解析边界缺陷（`H-C3-1` 演进补验/退回措辞与长行、`H-C3-2` 忽略 `###` 子标题、`M-C3-1` 替代归档基线标题、`L-C3-1` 基线提交劫持 `tested_commit`）。
-  - **候选 #3 rev 2（本地提交 `38c0a4e` / 交接 `e07dd03`，最终交接基线复验退回修复）**：关闭 rev 1 全部 4 项缺陷且原包完整保留于 `client/out/p2.1-a-c3-release/` 与 `client/out/p2.1-a-c3-test-build/`；但独立基线复验在真实 `e07dd03` 与合成修订反例上确认 4 项缺陷：`B-1` 历史退回条目的阶段归属扫描解释正文导致 `f746bc5`/`5f00b5f` 被误标为 `P1`、`B-2` `stage.summary` 丢失 `5f00b5f` 的 `rev 1`、`B-3` 同号修订矛盾（标题 `rev 1` vs 正文/说明行/产物标题 `rev 2` 及反向仅改正文/下一步）完全未检出且错拼 `rev 1 + 38c0a4e`、`B-4`（原 `E6`）裸短语 `负责人裁决退回` 未升级为冲突（另确认 `E4` 分节 `### 候选 #2 历史退回` 误报冲突）。
-  - **候选 #3 rev 3（本地冻结代码 `39aa927`，主线整合提交 `729712f`，独立复验结论 `ACCEPT`，已由负责人接受归档）**：由唯一写入者一次性关闭 `B-1`、`B-2`、`B-3`、`E6` 与 `E4`（仅从候选主语前缀与所属章节归属历史阶段、摘要与缺口统一保留修订号、在 H1/版本说明行/生效正文/下一步行内/打包产物标题间做双向同号修订一致性校验且允许单侧省略修订号不误报、递增 `PROJECT_EVALUATOR_VERSION = 'p2.1a-eval-v3'` 触发旧库只增重评），在 `t3/hi-1` 正常合并经核实的最新 `main`（`e5cabc7`，仅带入 `AGENTS.md`，`client/` 树 `040733cc` 零变更，保留完整候选历史不变基不压缩），并隔离打包至全新目录 `client/out/p2.1-a-c3r3-release/` 与 `client/out/p2.1-a-c3r3-test-build/`（P1、C2 与 C3 rev 2 全部 10 份旧包零覆盖），经全新独立复验者实测后返回 **`ACCEPT`**。
-- **版本核对**　归档时保留受测代码、主线整合与已验交接三个提交。归档文档本身的提交号、快进结果和 GitHub 远端读回结果由收尾回执另记。
-
-## P2.1-A 候选 #3 rev 3 隔离打包产物身份（对应代码 `39aa927` / 整合 `729712f`，旧包全部零覆盖保留）
+- [交付与工作树测试](../client/test/worktrees-delivery.test.mjs)覆盖同树齐件、跨树分散、路径或摘要缺失、补齐与重复核对。清单和交接表重复记载同一产物时保留两个出处。测试包缺项时，正式包单列。工作树评估器升至 `p2.1b-wt-v2`。
+- [项目适配测试](../client/test/project-adapters.test.mjs)核对报告建议、启动、冲突与未知。预览只查路径与元数据，授权后才读取勾选文档。工作流约定、Git 与交付文件按各自许可核对。项目评估器升至 `p2.1b-eval-v2`。旧快照保留原判断，新版本只追加一次重评。
+- 开发者在隔离副本使用 Node.js 24.20.0、Electron 45.8.2 构建，核对 Git 文件树与上述代码提交一致。两套 TypeScript 类型检查通过。示例 31 项、客户端 39 项、Windows 打包测试 13 项全部通过，无跳过。P2A-10 实测 Genesis 三版和 ReplayDelta 两版公开副本。[打包回归](../client/test/packaged-p2.test.mjs)从 P2.1-A 候选 #2 和 #3 rev 2 的原测试包分别创建旧库，验证升级到本轮版本。
+- 独立复验者在合成副本复现了邻近任务误报开工和清单漏行误报齐件。修复后重编译复跑两组反例、三树交付对照及预览读取检查，结果符合预期。独立复验限于核心逻辑。未做整包独立验收、原生文件选择、长测或私人项目验证。
+- 下列路径相对于 `codex/p2-1-b-worktrees` 的工作树。两包各 73 份文件，已逐项核对实测包与本机副本的 SHA-256。实测包和 `typecheck.log`、`examples.log`、`client.log`、`packages.log` 仅保存在该工作树的忽略目录 `client/out/p2.1-b-local-fixes/verify-b044604/`。原有 `p2.1-b-c1-*` 包未改动。
 
 | 产物 | 路径 | SHA-256 |
 | --- | --- | --- |
-| P2.1-A 候选 #3 rev 3 正式发布可执行文件（无测试桥） | `client/out/p2.1-a-c3r3-release/TraceDesk-win32-x64/TraceDesk.exe` | `C0C493BED4B9C72F55C7F4842807EEEA682DEC41B555ACCFF12E4B9DE5568745` |
-| P2.1-A 候选 #3 rev 3 正式发布应用归档（21 文件，无 `test-control.js`） | `client/out/p2.1-a-c3r3-release/TraceDesk-win32-x64/resources/app.asar` | `D707116D631B94370B355428D86793CFEEE6E6DEED25CFEFA257A04C99EC6B15` |
-| P2.1-A 候选 #3 rev 3 测试专用可执行文件（含命名管道桥） | `client/out/p2.1-a-c3r3-test-build/TraceDesk-win32-x64/TraceDesk.exe` | `07389D5219B3CB2F848CA76E894A4744FCB0EF43AD4CB87D22A3DA0A29E7082B` |
-| P2.1-A 候选 #3 rev 3 测试专用应用归档（22 文件） | `client/out/p2.1-a-c3r3-test-build/TraceDesk-win32-x64/resources/app.asar` | `ECA8AC0AAA5F6628F87B7DF0F96E910073B761AC70671779D4E21B5898FBE7F4` |
-| P2.1-A 候选 #3 rev 2 正式发布可执行文件（原包零改动保留，对应 `38c0a4e`） | `client/out/p2.1-a-c3-release/TraceDesk-win32-x64/TraceDesk.exe` | `D0EE3D9E820C880D987150A04ED11236FC5C47FA2921A39AC2663124A064CFE1` |
-| P2.1-A 候选 #3 rev 2 正式发布应用归档（原包零改动保留，对应 `38c0a4e`） | `client/out/p2.1-a-c3-release/TraceDesk-win32-x64/resources/app.asar` | `8EE7D2F02974C90ADBD9067EB4425DABAED96A17607324AD5E23C4C496B69F06` |
-| P2.1-A 候选 #3 rev 2 测试专用可执行文件（原包零改动保留，对应 `38c0a4e`） | `client/out/p2.1-a-c3-test-build/TraceDesk-win32-x64/TraceDesk.exe` | `54269EAE178425E4B177B37E3BAFBC5E79BC1073B901A64BE8F004D2E57DF654` |
-| P2.1-A 候选 #3 rev 2 测试专用应用归档（原包零改动保留，对应 `38c0a4e`） | `client/out/p2.1-a-c3-test-build/TraceDesk-win32-x64/resources/app.asar` | `43B24788FBB3ED6F067B8F3AE322CC2A40A09A60BD2EC42F448ABC3EE56B1538` |
-| P2.1-A 候选 #2 正式发布可执行文件（原包零改动保留，对应 `f746bc5`） | `client/out/p2.1-a-release/TraceDesk-win32-x64/TraceDesk.exe` | `7CDA0F27134998CEAE9CFBDE06EE205391A764D70F82FC1E922192793B7A429A` |
-| P2.1-A 候选 #2 正式发布应用归档（原包零改动保留，对应 `f746bc5`） | `client/out/p2.1-a-release/TraceDesk-win32-x64/resources/app.asar` | `BD1F426081AF20C02BD0C92600D4ACE7367751C8AF1383DAF1ABB65180795C18` |
-| P2.1-A 候选 #2 测试专用可执行文件（原包零改动保留，对应 `f746bc5`） | `client/out/p2.1-a-test-build/TraceDesk-win32-x64/TraceDesk.exe` | `05EBB36F691F060395101B1B44347AE995D8128087C697A3459D399852F8D01D` |
-| P2.1-A 候选 #2 测试专用应用归档（原包零改动保留，对应 `f746bc5`） | `client/out/p2.1-a-test-build/TraceDesk-win32-x64/resources/app.asar` | `0B56BFCB0559389CABDF9408CC7DB2D4B56AD71C43ABDB87C182E8CEEC4080E3` |
-| 已归档 P1 正式发布可执行文件（零改动保留，对应 `8eb7e6b`） | `client/out/release/TraceDesk-win32-x64/TraceDesk.exe` | `044FF662E15531A6A854AD02310753C0EF6051CC79132A081B31955ACF81BCA3` |
-| 已归档 P1 正式发布应用归档（零改动保留，对应 `8eb7e6b`） | `client/out/release/TraceDesk-win32-x64/resources/app.asar` | `F6A09DCE5E1AA2043B2A0BFB1BE485B584EEC990E51F844007F1AEAA7625A94F` |
-
-## 依据与核对（严格区分开发自测、独立复验、正式包可见路径、测试包自动化与未验项）
-
-- **仓库身份与主线整合**：开发分支 `t3/hi-1` 自 P1 归档基线 `35ba83a` 起保留完整候选历史：`e78d4b1`（候选 #1）→ `f746bc5`（候选 #2 代码）→ `3630eff`（候选 #2 交接）→ `5f00b5f`（候选 #3 rev 1）→ `38c0a4e`（候选 #3 rev 2）→ `e07dd03`（候选 #3 rev 2 交接）→ **`39aa927`（候选 #3 rev 3 冻结代码）** → **`729712f`（合并当时的 `main` `e5cabc7`，仅带入 `AGENTS.md` +19 行，`client/` 树 `040733cc282dec93687aea98828436f27ff467a2` 零变更）** → `8390759`（独立复验后的交接）。上述三个版本的 `client/` 目录树一致。
-- **开发自测（整合后状态 `729712f`，对应 `p2.1-a-c3r3-*`）**：
-  - `examples/` P0 回归：**31/31 PASS**；
-  - `npm --prefix client run typecheck`（双 TS 配置）：**PASS**；
-  - `npm --prefix client test`（`core.test.mjs`、`storage.test.mjs`、`project-adapters.test.mjs`，含 `P2A-01`–`P2A-16`）：**24/24 PASS**；
-  - `client/test/packaged-p2.test.mjs`（`TRACEDESK_P2_*` → `p2.1-a-c3r3-*`，含 `P2PKG-01`–`P2PKG-03` 及真实 C2→C3r3 与 C3r2→C3r3 升库实测）：**3/3 PASS**；
-  - `client/test/packaged.test.mjs`（`TRACEDESK_*` → `p2.1-a-c3r3-*`）：**7/7 PASS**。
-- **独立复验（全新独立复验者，未参与修复，只读实跑 `729712f` 与冻结 `p2.1-a-c3r3-*`，零重编）**：结论 **`ACCEPT`**（独立探针 **49/49 PASS** + 5 条探索压力边界透明披露，仓库全量 5 套测试 **65/65 PASS + `typecheck` PASS**）。
-  - **14 份二进制/ASAR 身份与正式发布包可见路径**：前后 14 份 SHA-256 精确一致（P1、C2 与 C3 rev 2 全部 10 份旧包零覆盖）；`p2.1-a-c3r3-release app.asar` 21 文件（20/20 `dist/*` 逐字节一致，无 `dist/main/test-control.js`）；Electron 熔丝 V1 全开（`RunAsNode=false`、`EnableCookieEncryption=true`、`EnableNodeOptionsEnvironmentVariable=false`、`EnableNodeCliInspectArguments=false`、`OnlyLoadAppFromAsar=true`）；`--test-pipe`、`ELECTRON_RUN_AS_NODE=1`、`NODE_OPTIONS` 均被拦截；真实 Windows 桌面启动正式版 `TraceDesk.exe`（`probe_2b_prod_gui_lifecycle.ps1`）——可见窗口打开（`TraceDesk · 独立工程复核客户端 (P2.1-A)`）→ `WM_CLOSE` 销毁窗口并驻留托盘 → 第二实例单实例锁重唤窗口 → 优雅退出 0 残留进程，SQLite `integrity_check = ok`、`journal_mode = delete`、`schema_version = 2`、`project_evaluator_version = p2.1a-eval-v3`。
-  - **真实 `e07dd03` 与同号修订正反冲突/非冲突对照（15/15 PASS）**：`e07dd03` 提取副本与精确 Git 分离头检出及 DOM 均准确识别 `P2.1-A 候选 #3 rev 2`（`38c0a4e`）、`P1` 已归档（`35ba83a`，代码 `8eb7e6b`），历史退回在 `stage.summary` 与 `gaps` 中一致归属为 `P2.1-A 候选 #1 (e78d4b1)`、`P2.1-A 候选 #2 (f746bc5)`、`P2.1-A 候选 #3 rev 1 (5f00b5f)`（零 `P1` 误标，保留 `rev 1`），`b4cc808` 仅属 P1 #2 长测（L45）；正向仅改 H1 `rev 2→1` 及反向 8 类正文/说明行/下一步/产物标题修订变体全部阻断（无 `rev 1 + 38c0a4e` 错拼，返回 `ambiguous` 与人工核对提示）；4 类非冲突对照（原文、H1 省略 rev、L67 省略 rev、历史提及旧 rev）均无误报。
-  - **四版顺序对照与真实旧库升级（3/3 PASS）**：`f340507 → 35ba83a → 3630eff → e07dd03` 独立导入、顺序切换、刷新与冷重启全通过；真实冻结 **C2（`p2.1-a-test-build`）→ C3 rev 3**（`3630eff`）与真实冻结 **C3 rev 2（`p2.1-a-c3-test-build`）→ C3 rev 3**（`e07dd03`，含活跃/撤权/备份恢复 `reauthRequired` 三类工作区）均保留旧快照原文与旧判断、仅追加 1 条 `p2.1a-eval-v3` 纠偏快照（同 `fingerprint`）、连续刷新与冷重启不重复、撤权与待重授权工作区保持拦截不重评。
-  - **对抗探针与既有全量回归（20/20 PASS + 65/65 PASS）**：关闭 `E6`（裸短语 `负责人裁决退回`/`负责人决定退回`/`负责人退回`）与 `E4`（分节 `### 候选 #2 历史退回` 置于 `### 候选 #3` 之上）、保留全部 7 项首轮修复及 TraceDesk 撤权 `VACUUM` 原始 SQLite 字节零残留；直接复跑仓库 5 套测试全部通过。
-- **最终交接复核（`8390759`，6/6 通过）**　冻结测试包在分离头检出、五版顺序切换、刷新与冷重启后都能定位候选 #3 rev 3 的代码 `39aa927`，四条历史退回均归属 P2.1-A。同号修订的正反冲突均被阻断。回执还核对了当时的提交范围、文件摘要、链接和锚点。
-- **历史性能结果（仅属 P1 候选 #2 `b4cc808`，不归入 P1 候选 #3 或 P2.1-A 各候选）**：P1 候选 #2 曾在本机完成 30 分钟空闲长测（私有内存 145–153 MiB，平均 CPU 0.2%），P2.1-A 未执行长测。
-- **当前未验项与透明披露的已知边界（不外推）**：
-  1. 未对 P2.1-A 候选 #3 rev 1（已退回的临时产物）建立独立冻结二进制升库测试（已通过真实冻结 C2 `p2.1a-eval-v1` 与真实冻结 C3 rev 2 `p2.1a-eval-v2` 覆盖两条升库路径；rev 1 与 rev 2 共享同一评估器版本号 `p2.1a-eval-v2`，未声称另行实跑 rev 1 旧二进制）；
-  2. 未在 P2.1-A 候选 #3 rev 3 上执行 30 分钟长测、系统休眠唤醒、物理断电、网络盘/UNC 共享、超长路径、客户端在线远端同步及私人项目实测。未人工点击原生 Windows 托盘菜单与文件夹选择系统弹窗。
-  3. 保留五项探索性边界。`EXP-E6-4` 的裸短语“负责人裁决补验”可能只提示待核。`EXP-BYPASS-05B` 的同号多修订并列时可能把较早的修订归入历史。`EXP-BYPASS-06` 在标题和正文都省略修订时可能漏掉说明行与产物标题的差异。`EXP-BYPASS-07` 单改末尾文件身份标题的修订号不会阻断。`EXP-BYPASS-12` 非标准子标题中的其他阶段名可能改变历史条目归属。遇到这些格式须人工核对原文和实际提交。
-
-以下回归命令供独立构建目录使用。`test:packaged:p2` 会重新打包，核验已归档产物时应直接使用冻结包和隔离数据。
-
-```powershell
-node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
-npm --prefix client run typecheck
-npm --prefix client test
-npm --prefix client run test:packaged:p2
-git diff --check
-git status -sb --untracked-files=all
-```
-
-## 已归档历史基线（P1 候选 #3 rev 2 · `35ba83a`）
-
-2026-12-20 负责人已接受 P1 候选 #3 rev 2（代码 `8eb7e6b`，独立复验 `ACCEPT`），验收范围限定为 Windows 本地单用户、合成工程环境下的独立桌面客户端，并已合入 `main` 推送 GitHub（`35ba83a`）。本地保留 P1 正式打包产物于 `client/out/release/TraceDesk-win32-x64/`，暂不发布二进制 Release。历次 P1 退回与修复记录完整保留于 Git 历史（`git show 35ba83a:docs/CURRENT_HANDOFF.md`）与 [长期记忆](PROJECT_MEMORY.md)。
+| 本机正式包可执行文件（无测试桥） | `client/out/p2.1-b-local-fixes/verify-b044604/release/TraceDesk.exe` | `C4014708B58AC97AFBF80F0ED910BA95F200FEF316AE961961437EAB03EFA9C5` |
+| 本机正式包应用归档 | `client/out/p2.1-b-local-fixes/verify-b044604/release/resources/app.asar` | `36E36555387CDDF8B99752ADCCFBBD3C3910644F7BBA4B553E26EA7979BC1418` |
+| 测试包可执行文件（含测试桥） | `client/out/p2.1-b-local-fixes/verify-b044604/test-build/TraceDesk.exe` | `8F98C8368E57140A56523E2D8E6FC179141EA009F2282A718826DA0A381B764D` |
+| 测试包应用归档 | `client/out/p2.1-b-local-fixes/verify-b044604/test-build/resources/app.asar` | `38AA54A2890BA49582C147840BC0B9EED18E7542F31BFCF435C69895BE03A862` |
 
 ## 下一项操作与停点
 
-1. **P2.1-A 已验收归档**　候选 #3 rev 3 的负责人决定已记录。保留原始交接、反例、未验范围和旧包复核依据。
-2. **P2.1-B 前置停点（暂不启动功能开发）**　后续工作等待负责人另行指示。不启动其他阶段，不发布二进制 Release，不清理分支或工作树。
+1. 核对本地 `main` 与本次交接版本，等待负责人另行安排候选冻结与整包独立复验。
+2. 不推送远端，不发布 Release，保留任务分支和工作树。
 
-<a id="本轮文件身份"></a>
+## 已归档历史基线（P2.1-A 候选 #3 rev 3 · `95d83c4`）
 
-## P2.1-A 候选 #3 rev 3 文件身份（精确校验，对应冻结代码 `39aa927` / 整合 `729712f`）
+负责人已按限定范围接受 P2.1-A，代码提交 `39aa927`，主线整合 `729712f`，已验交接 `8390759`。Windows 单用户离线验收范围、五项格式边界、未验环境、产物摘要和文件身份见[归档原件](https://github.com/bliss-fox/TraceDesk/blob/95d83c442ab3a3fc71dc42b7c3e93f3c51a6178f/docs/CURRENT_HANDOFF.md)，离线可用 `git show 95d83c4:docs/CURRENT_HANDOFF.md` 查回。
 
-下表列出归档时的 42 个 Git 文件对象。`client/` 的 34 份文件沿用冻结代码 `39aa927` 与整合提交 `729712f` 的目录树 `040733cc282dec93687aea98828436f27ff467a2`。`AGENTS.md` 沿用 `e5cabc7`。蓝图和项目记忆对应归档后的文档。验收时的原清单保留在 `8390759`。本页自身以 Git 提交定位，构建目录和依赖不入库。
+## 已归档历史基线（P1 候选 #3 rev 2 · `35ba83a`）
 
-| 材料 | Git blob |
-| --- | --- |
-| [忽略规则](../.gitignore) | `5ee4ad09aaf67501358b424b938c9ef7d92f035f` |
-| [跨 Agent 接手与维护约定（整合自 `main` `e5cabc7`）](../AGENTS.md) | `90dbe5922681d567c3edb4cd22a81cc9a1cb5f2a` |
-| [双语蓝图](../README.md) | `6e65f0a91c979c03edd6bf4fe4bd43ac3d923763` |
-| [项目愿景](PROJECT_VISION.md) | `bc96bf445b8600044ba991df74a19bb202aaf13f` |
-| [产品蓝图](product-form.md) | `d631e000fe1c6ee0b8dd737283383901a1123736` |
-| [系统设计](design.md) | `25488b9de325c3341d3fbbb80071d4edd6dc6d0a` |
-| [调研与实施](client-study.md) | `1b9b0e6286b5cefd28b0bac534085f5634980036` |
-| [长期记忆](PROJECT_MEMORY.md) | `8c92efa3fff9c2bb1bbd62f4dff13ed87e03f97c` |
-| [依赖锁文件](../client/package-lock.json) | `adb917eb9759b9a0d6178a8ba442fd14527835d1` |
-| [客户端清单](../client/package.json) | `cd2e88f4e55807c3ef37b74625b8b12468a218fe` |
-| [P1 基准与 30 分钟长测脚本](../client/scripts/bench-p1.mjs) | `8dfeebe0c275b099b03cef749b166307be6be8d6` |
-| [构建脚本](../client/scripts/build.mjs) | `7ff5aa48ccfa26827ebf3822c4925d43bd89eb02` |
-| [离线打包与正式发布剥离脚本](../client/scripts/package.mjs) | `a5bcd465e961b45506997b1ba8b428bf0cb43b33` |
-| [P1 确定性复核与差异](../client/src/core/domain.ts) | `f82aaba2e2fbf7b1dfabb76facd10e39a4f10c8d` |
-| [P1 隔离合成样例](../client/src/core/fixture.ts) | `d57bc32a2070c353eb8c29746ae45e8a555c9876` |
-| [P2.1-A 结构化 Markdown 解析器](../client/src/core/markdown.ts) | `74273ff6b819f39790eff6ca45c27e944d0c0616` |
-| [P2.1-A 项目识别适配器与快照差异](../client/src/core/project-adapters.ts) | `e596615c80738102ac9e9639c4a3791fd977bb33` |
-| [P2.1-A 只读范围预览与双读核对](../client/src/core/project-scope.ts) | `2003ace9db76d57f214f4b8ca200ba5fb430145a` |
-| [监听、非锁根文件轮询与定时对账](../client/src/core/reconciler.ts) | `6a4642ec29df1567bbf96527b2d87774df2cd167` |
-| [只读边界与加固 Git 核验](../client/src/core/scope.ts) | `35a771b7307c20b4ce89315ca55607c53c88c662` |
-| [SQLite v2 持久化、版本化依据、撤权台账与恢复](../client/src/core/store.ts) | `d17a038054b18b00c47b4250ae79f4b2fe13c56b` |
-| [共享领域与 P2.1-A 协议类型](../client/src/core/types.ts) | `6156ecb8c83426c12a5569107f432495e844b695` |
-| [Electron 托盘主进程](../client/src/main/index.ts) | `5ed963c83b9fbe927814635507ae0e4707d2a037` |
-| [受限 IPC 与一次性目录预览令牌](../client/src/main/ipc.ts) | `62c7de5a87f6b535fb210892680adff38c51838b` |
-| [测试专用命名管道桥（正式包已剥离）](../client/src/main/test-control.ts) | `5a8be5b6cc7bcfe78fe4f2cb2de1cfd76e8bfd15` |
-| [托盘图标生成](../client/src/main/tray-icon.ts) | `2ae609cd0c5b21dbd03adda3b681476092101258` |
-| [工作进程串行监督与降级恢复](../client/src/main/worker-host.ts) | `bdf880380a57537194df4c963ad12e68f14ff76d` |
-| [沙箱预加载脚本](../client/src/preload/index.ts) | `2e5c043a5d396a086ab080ac60be26107bf5e93a` |
-| [桌面样式 CSS](../client/src/renderer/app.css) | `81e6e2c6d76cb2b5246ecba3badcc6a26a2aefa0` |
-| [桌面主交互逻辑](../client/src/renderer/app.ts) | `7b3372ad9b7653c29f3b08bcbf727432a7414e7e` |
-| [桌面视图 HTML](../client/src/renderer/index.html) | `4c3669b15ff1d245fe6199b7ebb48aee49bb0d69` |
-| [P2.1-A 项目概况、依据抽屉与手动映射视图](../client/src/renderer/project-view.ts) | `506cde5f1e97ac1d451ce1d08ec93c0ad81bf492` |
-| [独立单写入者工作进程](../client/src/worker/index.ts) | `4293dc3a7151e8914b6762bf2174357bed433792` |
-| [工作进程 RPC 协议](../client/src/worker/protocol.ts) | `40da4f3b4ebb90d752212b79793da5be84b7ee36` |
-| [P1 核心与安全单测](../client/test/core.test.mjs) | `f6af58930229ab773497d261999a333698470e05` |
-| [P2.1-A 期望规范与最小合成对照样本](../client/test/p2-expectations.mjs) | `112f79bf1dc8502467e7c32484312d8d327b622f` |
-| [P2.1-A 离线打包端到端与正式包剥离测试](../client/test/packaged-p2.test.mjs) | `9cba089fbbb3ddc9d0f3f7db8a28355f8f3818be` |
-| [P1 离线打包端到端回归测试](../client/test/packaged.test.mjs) | `82000c4aeb4b60827d105f614fbc890aee06adfd` |
-| [P2.1-A 适配、安全、撤权与公开副本对照单测](../client/test/project-adapters.test.mjs) | `fdd18c60d719bc46a642446289a3b27dd6c0c58d` |
-| [P1 持久化、撤权与恢复对照单测](../client/test/storage.test.mjs) | `4e65830d8fd6be3e2cad65ed72aad273c92de7ff` |
-| [主/工作进程 TS 配置](../client/tsconfig.json) | `05868e189bf9d4204e8108be3ca0af59edd81b67` |
-| [渲染器 TS 配置](../client/tsconfig.renderer.json) | `069c632ed41df16965743318ad61836a45af4d0b` |
+负责人已按 Windows 本地单用户、合成工程环境接受 P1，代码提交 `8eb7e6b`。30 分钟空闲长测只适用于 P1 候选 #2（`b4cc808`）。历史原件可用 `git show 35ba83a:docs/CURRENT_HANDOFF.md` 查回。
 
 <a id="update"></a>
 
