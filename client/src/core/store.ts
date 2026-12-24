@@ -21,6 +21,7 @@ import {
   type ProjectReadBatch,
 } from './project-scope.js';
 import { readBoundedFileInScope, sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
+import { runEvidenceKey } from './delivery-verify.js';
 import { defaultWorktreeConfig } from './worktree-domain.js';
 import { clampHistoryLimit, isSafeGitRefInput, validateSiblingWorktreeCandidate } from './worktree-git.js';
 import {
@@ -3657,6 +3658,14 @@ export class TraceDeskStore {
       const nextRound = input.roundLabel?.trim() || existing.roundLabel;
       const nextStatus = input.status ?? existing.status;
 
+      // A handoff supersedes prior writing locations, not the task's other evidence.
+      if (nextStopped || input.newWriterWorktreeKey !== undefined || nextRound !== existing.roundLabel) {
+        this.db.prepare(
+          `UPDATE project_task_bindings SET active = 0, updated_at = ?
+           WHERE workspace_id = ? AND task_id = ? AND active = 1 AND action = 'track_round_here'`,
+        ).run(now, workspaceId, input.taskId);
+      }
+
       this.db
         .prepare(
           `UPDATE project_tasks
@@ -3968,7 +3977,8 @@ export class TraceDeskStore {
           )
           .all(workspaceId, projectNs, sourceNs, runId, batchId) as Record<string, unknown>[];
 
-        const exactMatch = sameIdRows.find((r) => String(r.content_sha256) === contentSha);
+        const evidence = runEvidenceKey({ contentSha256: contentSha, verdict: input.verdict, loadedArtifacts: loaded });
+        const exactMatch = sameIdRows.find((r) => runEvidenceKey(this.mapDeliveryRun(r)) === evidence);
         if (exactMatch) {
           const prevForwarders = parseJson<string[]>(exactMatch.forwarded_by_json);
           const mergedForwarders = [...new Set([...prevForwarders, ...forwarders])];
@@ -3984,10 +3994,10 @@ export class TraceDeskStore {
           return this.mapDeliveryRun(updated);
         }
 
-        // Same identity, DIFFERENT content => quarantine conflict on existing rows AND new row!
+        // Preserve all conflicting evidence, including contradictory verdicts for a stated digest.
         const hasIdentityCollision = sameIdRows.length > 0;
         const conflictDetail = hasIdentityCollision
-          ? `同身份运行 (${projectNs}/${sourceNs}/${runId}/${batchId}) 出现不同内容摘要，已隔离双方。`
+          ? `同身份运行 (${projectNs}/${sourceNs}/${runId}/${batchId}) 的内容摘要、运行结论或加载记录冲突，已隔离。`
           : null;
         if (hasIdentityCollision) {
           this.db

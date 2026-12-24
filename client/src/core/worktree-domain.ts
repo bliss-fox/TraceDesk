@@ -1,10 +1,10 @@
 import { basename } from 'node:path';
 import {
-  aggregateDeliveryRuns,
+  collectDeliveryRuns,
+  evaluateOwnerDecision,
   evaluateRemoteVerification,
   loadDeliverySourcesFromWorktree,
-  missingCrossTreePermission,
-  parseHandoffArtifactTable,
+  MAX_DELIVERY_MANIFEST_BYTES,
   type ParsedDeliverySource,
   verifyDeliveryArtifacts,
   type VerifyWorktreeTarget,
@@ -128,6 +128,64 @@ function chooseCompareSubpaths(ws: WorkspaceRecord): string[] {
   return [];
 }
 
+function primaryGitDirs(ws: WorkspaceRecord): ResolvedGitDirs {
+  if (ws.projectScope?.permissions.allowGit && !ws.revoked && !ws.reauthRequired) {
+    return resolveSafeGitDirs(ws.realRootPath);
+  }
+  return {
+    isGitRepo: false, gitAvailable: false, worktreeRoot: null, gitDir: null, commonDir: null,
+    repoInstanceId: null, adminId: null, isMainWorktree: false, overrideArgs: [], error: 'git_not_authorized',
+  };
+}
+
+function deliveryPaths(ws: WorkspaceRecord, config: ProjectWorktreeConfig, entry: AuthorizedWorktreeEntry) {
+  if (ws.revoked || ws.reauthRequired || entry.reauthRequired) return [];
+  const paths = new Set(config.allowDeliveryFiles && entry.allowDeliveryFiles ? config.deliveryManifestPaths : []);
+  const handoff = 'docs/CURRENT_HANDOFF.md';
+  if (entry.allowContentRead && ws.projectScope?.allowedPaths.includes(handoff)) paths.add(handoff);
+  return [...paths];
+}
+
+function readDeliveryBasis(ws: WorkspaceRecord, config: ProjectWorktreeConfig, basis?: AuthorizedWorktreeEntry) {
+  if (!basis) return { sources: [], errors: [{ path: '正式依据', reason: '所选工作树不可用，请重新核对授权。' }] };
+  return loadDeliverySourcesFromWorktree(basis.rootPath, basis.realRootPath, deliveryPaths(ws, config, basis));
+}
+
+function inspectEntry(
+  ws: WorkspaceRecord, config: ProjectWorktreeConfig, dirs: ResolvedGitDirs, entry: AuthorizedWorktreeEntry,
+  mainlineOid: string | null = null, compareSubpaths?: string[],
+) {
+  return inspectAuthorizedWorktree({
+    entry, allowGit: Boolean(ws.projectScope?.permissions.allowGit),
+    primaryRepoInstanceId: dirs.repoInstanceId, primaryRootPath: ws.realRootPath,
+    primaryOverrideArgs: dirs.overrideArgs, mainlineRef: config.mainlineRef || 'main', mainlineOid,
+    isPrimaryWorkspace: entry.worktreeKey === 'primary', compareSubpaths,
+  });
+}
+
+// Reverse lookup reads the file at the requested location and the catalog at
+// the formal basis. Check the current authorization of both before reading.
+export function deliveryLookupContext(ws: WorkspaceRecord, config: ProjectWorktreeConfig, fileKey: string) {
+  const dirs = primaryGitDirs(ws);
+  const primary = buildPrimaryEntry(ws, dirs, config);
+  const entryFor = (key: string) => key === 'primary' ? primary
+    : config.authorizedWorktrees.find((entry) => entry.worktreeKey === key);
+  const file = entryFor(fileKey);
+  if (!file) throw new Error('authorized_worktree_not_found');
+  const sample = inspectEntry(ws, config, dirs, file);
+  const target: VerifyWorktreeTarget = {
+    ...file, authorizationState: sample.authorizationState, headOid: sample.headOid,
+  };
+  if (sample.authorizationState !== 'authorized' || !config.allowDeliveryFiles || !file.allowDeliveryFiles) {
+    return { target, sources: [] };
+  }
+  const basis = entryFor(config.formalBasisWorktreeKey ?? 'primary');
+  if (!basis || (basis !== file && inspectEntry(ws, config, dirs, basis).authorizationState !== 'authorized')) {
+    throw new Error('formal_basis_unavailable');
+  }
+  return { target, sources: readDeliveryBasis(ws, config, basis).sources };
+}
+
 function snapshotConsistencyToken(
   ws: WorkspaceRecord,
   config: ProjectWorktreeConfig,
@@ -148,28 +206,18 @@ function snapshotConsistencyToken(
       parts.push(`wt:${e.worktreeKey}:reauth`);
       continue;
     }
-    const sample = inspectAuthorizedWorktree({
-      entry: e,
-      allowGit: Boolean(ws.projectScope?.permissions.allowGit),
-      primaryRepoInstanceId: primaryDirs.repoInstanceId,
-      primaryRootPath: ws.realRootPath,
-      primaryOverrideArgs: primaryDirs.overrideArgs,
-      mainlineRef: config.mainlineRef,
-      mainlineOid: null,
-      isPrimaryWorkspace: e.worktreeKey === 'primary',
-    });
+    const sample = inspectEntry(ws, config, primaryDirs, e);
     parts.push(
       `wt:${e.worktreeKey}:${sample.authorizationState}:${sample.headOid ?? 'none'}:${sample.workingCopy.statusDigest ?? 'unknown'}`,
     );
-  }
-
-  // Also digest configured delivery manifests in primary root
-  for (const rel of config.allowDeliveryFiles ? config.deliveryManifestPaths : []) {
-    try {
-      const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, rel, 512 * 1024);
-      parts.push(`mf:${rel}:${sha256(buf)}`);
-    } catch {
-      parts.push(`mf:${rel}:missing`);
+    if (sample.authorizationState !== 'authorized' || e.worktreeKey !== (config.formalBasisWorktreeKey ?? 'primary')) continue;
+    for (const rel of deliveryPaths(ws, config, e)) {
+      try {
+        const buf = readBoundedFileInScope(e.rootPath, e.realRootPath, rel, MAX_DELIVERY_MANIFEST_BYTES);
+        parts.push(`mf:${rel}:${sha256(buf)}`);
+      } catch {
+        parts.push(`mf:${rel}:missing`);
+      }
     }
   }
 
@@ -218,10 +266,6 @@ function selectDelivery(input: EvaluateWorktreeInput, sources: ParsedDeliverySou
   return { activeTasks, primaryTask, latestCandidate, primaryManifest, delivery, selectionGap };
 }
 
-function runKey(r: DeliveryRunRecord) {
-  return JSON.stringify([r.projectNs, r.sourceNs, r.runId, r.batchId, r.contentSha256]);
-}
-
 export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   overview: ProjectWorktreeOverview;
   fingerprint: string;
@@ -233,22 +277,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const allowedPaths = ws.projectScope?.allowedPaths ?? [];
   const compareSubpaths = chooseCompareSubpaths(ws);
 
-  const primaryDirs: ResolvedGitDirs =
-    allowGit && !ws.reauthRequired && !ws.revoked
-      ? resolveSafeGitDirs(ws.realRootPath)
-      : {
-          isGitRepo: false,
-          gitAvailable: allowGit,
-          worktreeRoot: null,
-          gitDir: null,
-          commonDir: null,
-          repoInstanceId: null,
-          adminId: null,
-          isMainWorktree: false,
-          overrideArgs: [],
-          error: allowGit ? null : 'git_not_authorized',
-        };
-
+  const primaryDirs = primaryGitDirs(ws);
   const repoInstanceId = primaryDirs.repoInstanceId;
   const mainlineRef = config.mainlineRef || 'main';
   let mainlineOid: string | null = null;
@@ -274,17 +303,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const verifyTargets: VerifyWorktreeTarget[] = [];
 
   for (const entry of authorizedEntries) {
-    const sample = inspectAuthorizedWorktree({
-      entry,
-      allowGit,
-      primaryRepoInstanceId: repoInstanceId,
-      primaryRootPath: ws.realRootPath,
-      primaryOverrideArgs: primaryDirs.overrideArgs,
-      mainlineRef,
-      mainlineOid,
-      isPrimaryWorkspace: entry.worktreeKey === 'primary',
-      compareSubpaths,
-    });
+    const sample = inspectEntry(ws, config, primaryDirs, entry, mainlineOid, compareSubpaths);
     worktrees.push(sample);
     verifyTargets.push({
       worktreeKey: entry.worktreeKey,
@@ -369,63 +388,20 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     worktrees.some((w) => w.worktreeKey === config.viewingWorktreeKey && w.authorizationState === 'authorized')
       ? config.viewingWorktreeKey!
       : 'primary';
-  const formalBasisWorktreeKey =
-    worktrees.some((w) => w.worktreeKey === config.formalBasisWorktreeKey && w.authorizationState === 'authorized')
-      ? config.formalBasisWorktreeKey!
-      : 'primary';
-
-  const formalBasisEntry =
-    authorizedEntries.find((e) => e.worktreeKey === formalBasisWorktreeKey) ?? primaryEntry;
+  const formalBasisWorktreeKey = config.formalBasisWorktreeKey ?? 'primary';
+  const formalBasisEntry = authorizedEntries.find((entry) => entry.worktreeKey === formalBasisWorktreeKey &&
+    worktrees.some((w) => w.worktreeKey === entry.worktreeKey && w.authorizationState === 'authorized'));
   const viewingSample = worktrees.find((w) => w.worktreeKey === viewingWorktreeKey) ?? worktrees[0];
 
-  // 4. Load delivery manifests + existing handoff artifact tables + manual delivery files
-  const parsedSources: ParsedDeliverySource[] = [];
+  // 4. Load only the approved delivery catalog at the requested basis.
+  const { sources: parsedSources, errors } = readDeliveryBasis(ws, config, formalBasisEntry);
   const gaps: ProjectWorktreeOverview['gaps'] = [];
-
-  if (!ws.reauthRequired && !ws.revoked) {
-    const manifestPathsToRead = config.allowDeliveryFiles && formalBasisEntry.allowDeliveryFiles
-      ? [...new Set(config.deliveryManifestPaths)] : [];
-    if (manifestPathsToRead.length > 0) {
-      const loaded = loadDeliverySourcesFromWorktree(
-        formalBasisEntry.rootPath,
-        formalBasisEntry.realRootPath,
-        manifestPathsToRead,
-      );
-      parsedSources.push(...loaded.sources);
-      for (const err of loaded.errors) {
-        gaps.push({
-          id: `manifest-error:${err.path}`,
-          severity: 'warn',
-          title: `交付清单读取或解析失败：${err.path}`,
-          reason: err.reason,
-          epistemic: 'unknown',
-          minimalAction: `检查 ${err.path} 路径与格式（需 schemaVersion=1 JSON 或标准交接产物表）。`,
-        });
-      }
-    }
-
-    // Automatically extract artifact tables from already-authorized `docs/CURRENT_HANDOFF.md` (if not already in manifestPaths)
-    if (
-      allowedPaths.includes('docs/CURRENT_HANDOFF.md') &&
-      !manifestPathsToRead.includes('docs/CURRENT_HANDOFF.md')
-    ) {
-      try {
-        const handoffBuf = readBoundedFileInScope(
-          formalBasisEntry.rootPath,
-          formalBasisEntry.realRootPath,
-          'docs/CURRENT_HANDOFF.md',
-          512 * 1024,
-        );
-        if (!handoffBuf.includes(0)) {
-          const parsedHandoff = parseHandoffArtifactTable('docs/CURRENT_HANDOFF.md', handoffBuf.toString('utf8'));
-          if (parsedHandoff) {
-            parsedSources.push(parsedHandoff);
-          }
-        }
-      } catch {
-        // non-fatal; A snapshot already reports missing handoff
-      }
-    }
+  for (const err of errors) {
+    gaps.push({
+      id: `manifest-error:${err.path}`, severity: 'warn', epistemic: 'unknown',
+      title: `交付清单读取或解析失败：${err.path}`, reason: err.reason,
+      minimalAction: `检查 ${err.path} 的授权、路径与格式。`,
+    });
   }
 
   const { activeTasks, primaryTask, latestCandidate, primaryManifest, delivery, selectionGap } =
@@ -438,11 +414,8 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     });
   }
 
-  // Merge runs from DB + parsed manifest runs (keeping DB runs authoritative for imports & conflicts)
-  const storedRunKeys = new Set(runs.map(runKey));
-  const manifestSyntheticRuns: DeliveryRunRecord[] = [];
-  const runsByManifest = new Map<ParsedDeliverySource, DeliveryRunRecord[]>();
-  let synthRunId = -1;
+  const { aggregatedRuns, byManifest, byCandidate, usable } =
+    collectDeliveryRuns(ws.workspaceId, runs, parsedSources, sampledAt);
   for (const src of parsedSources) {
     if (src.warnings.length) {
       gaps.push({
@@ -451,42 +424,19 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
         reason: src.warnings.join(' '), minimalAction: '按清单行号核对产物路径和 SHA-256。',
       });
     }
-    const records = src.runs.map((r): DeliveryRunRecord => ({
-      ...r, id: synthRunId--, workspaceId: ws.workspaceId, candidateId: null,
-      importCount: 1, conflictFlag: false, conflictDetail: null, createdAt: sampledAt, updatedAt: sampledAt,
-    }));
-    runsByManifest.set(src, records);
-    for (const record of records) {
-      if (!storedRunKeys.has(runKey(record))) manifestSyntheticRuns.push(record);
-    }
   }
-
-  const aggregatedRuns = aggregateDeliveryRuns([...runs, ...manifestSyntheticRuns]);
 
   const targetCodeCommit = delivery || selectionGap
     ? delivery?.frozenCodeCommit ?? null
-    : latestProjectSnapshot?.overview.versionContext.identities.find((i) => i.role === 'tested_commit')?.value ??
-      viewingSample?.headOid ?? null;
+    : latestProjectSnapshot?.overview.versionContext.identities.find((i) => i.role === 'tested_commit')?.value ?? null;
+  const resolvedTargetCode = targetCodeCommit && allowGit && primaryDirs.isGitRepo && !primaryDirs.error
+    ? resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, targetCodeCommit)
+    : null;
+  const recommendedVerifyCodeOid = resolvedTargetCode?.ok ? resolvedTargetCode.oid : null;
+  const commitAuthorIso = recommendedVerifyCodeOid
+    ? getCommitAuthorIso(ws.realRootPath, primaryDirs.overrideArgs, recommendedVerifyCodeOid)
+    : null;
 
-  let commitAuthorIso: string | null = null;
-  if (allowGit && primaryDirs.isGitRepo && !primaryDirs.error && targetCodeCommit) {
-    const resolved = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, targetCodeCommit);
-    if (resolved.ok) {
-      commitAuthorIso = getCommitAuthorIso(ws.realRootPath, primaryDirs.overrideArgs, resolved.oid);
-    }
-  }
-
-  // Resolve run conflicts globally, but only use a source's own runs to
-  // establish what was loaded. An identical binary can belong to two tasks.
-  const eligibleRunKeys = new Set(aggregatedRuns.normalized
-    .filter((r) => r.runId && r.batchId && !r.conflictFlag)
-    .map(runKey));
-  const runsByCandidate = new Map<string | null, DeliveryRunRecord[]>();
-  for (const run of runs) {
-    const group = runsByCandidate.get(run.candidateId) ?? [];
-    group.push(run);
-    runsByCandidate.set(run.candidateId, group);
-  }
   const seenArtKey = new Set<string>();
   function verifyGroup(
     artifacts: DeliveryArtifactSpec[], sourceOrigin: string, buildInputs: DeliveryBuildInputs | null,
@@ -502,7 +452,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     return verifyDeliveryArtifacts({
       items, worktreeTargets: verifyTargets, registryOnlyCount,
       allowDeliveryFilesGlobal: config.allowDeliveryFiles,
-      runs: sourceRuns.filter((r) => eligibleRunKeys.has(runKey(r)) && !missingCrossTreePermission(r)),
+      runs: sourceRuns.filter(usable),
       commitAuthorIso: current ? commitAuthorIso : null,
     });
   }
@@ -517,13 +467,13 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     const current = src === delivery;
     const files = 'candidateId' in src
       ? verifyGroup(src.artifacts, `frozen:${src.candidateLabel} ${src.revisionLabel}`, src.buildInputs,
-          runsByCandidate.get(src.candidateId) ?? [], current)
-      : verifyGroup(src.artifacts, src.sourcePath, src.buildInputs, runsByManifest.get(src) ?? [], current);
+          byCandidate.get(src.candidateId) ?? [], current)
+      : verifyGroup(src.artifacts, src.sourcePath, src.buildInputs, byManifest.get(src) ?? [], current);
     deliveries.push(...files);
     if (current) currentFiles.push(...files.filter((d) => !d.artifact.historicalRetained));
   }
   const manual = verifyGroup(config.manualDeliveryFiles, 'manual_selection', null,
-    runsByCandidate.get(null) ?? [], !delivery && !selectionGap);
+    byCandidate.get(null) ?? [], !delivery && !selectionGap);
   deliveries.push(...manual);
   if (!delivery && !selectionGap) currentFiles.push(...manual);
 
@@ -548,8 +498,9 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
 
   // Check EVERY active task individually for contradictory simultaneous formal writer claims!
   for (const task of activeTasks) {
+    if (task.formalWriterStopped) continue;
     const taskWriters = new Set<string>();
-    if (task.formalWriterWorktreeKey && !task.formalWriterStopped) {
+    if (task.formalWriterWorktreeKey) {
       taskWriters.add(task.formalWriterWorktreeKey);
     }
     const activeTrackBindings = bindings.filter(
@@ -573,7 +524,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   if (primaryTask && primaryTask.formalWriterWorktreeKey && !primaryTask.formalWriterStopped) {
     declaredWriterKeys.add(primaryTask.formalWriterWorktreeKey);
   }
-  if (primaryTask) {
+  if (primaryTask && !primaryTask.formalWriterStopped) {
     for (const b of bindings.filter(
       (x) => x.active && x.taskId === primaryTask.taskId && x.action === 'track_round_here' && x.worktreeKey,
     )) {
@@ -736,70 +687,47 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     ...parsedSources.flatMap((s) => s.remoteReceipts),
   ];
 
-  // Determine focus comparison for mainline inclusion
+  // Keep the writer/viewing tree comparison separate from the frozen delivery.
   const focusWt =
     worktrees.find((w) => w.worktreeKey === (formalWriterWorktreeKey ?? viewingWorktreeKey)) ?? viewingSample;
-  let focusVsMain: CommitComparison | null = focusWt?.vsMainline ?? null;
-  if (!focusVsMain && targetCodeCommit && mainlineOid && repoInstanceId && allowGit && !primaryDirs.error) {
-    focusVsMain = compareCommitsInRepo({
-      realRootPath: ws.realRootPath,
-      overrideArgs: primaryDirs.overrideArgs,
-      repoInstanceId,
-      baseLabel: `主线(${mainlineRef})`,
-      baseRef: mainlineOid,
-      targetLabel: '目标提交',
-      targetRef: targetCodeCommit,
-      subpaths: compareSubpaths,
-    });
-  }
-
+  const focusVsMain = focusWt?.vsMainline;
+  const targetVsMain = recommendedVerifyCodeOid && mainlineOid && repoInstanceId
+    ? compareCommitsInRepo({
+        realRootPath: ws.realRootPath, overrideArgs: primaryDirs.overrideArgs, repoInstanceId,
+        baseLabel: `主线(${mainlineRef})`, baseRef: mainlineOid,
+        targetLabel: '目标提交', targetRef: recommendedVerifyCodeOid,
+      })
+    : null;
   let mainlineInclusion: DeliveryStatusAxes['mainlineInclusion'];
-  if (!focusVsMain || focusVsMain.error) {
-    mainlineInclusion = {
-      status: 'unknown',
-      detail: allowGit
-        ? `无法核实主线包含关系（${focusVsMain?.error ?? '缺少主线引用或未授权 Git'}）。`
-        : '未授权 Git，无法核实主线包含关系。',
-      epistemic: 'unknown',
-    };
-  } else if (focusVsMain.mainContainsTarget === true) {
-    mainlineInclusion = {
-      status: 'included_in_main',
-      detail: `本地主线 ${mainlineRef} (${focusVsMain.baseOid?.slice(0, 7)}) 历史已包含目标提交 ${focusVsMain.targetOid?.slice(0, 7)}（${focusVsMain.directionSummary}）。`,
-      epistemic: 'machine_measured',
-    };
-  } else if (focusVsMain.sameTreeAsBase === true) {
-    mainlineInclusion = {
-      status: 'same_tree_different_commit',
-      detail: `本地主线 ${mainlineRef} 未包含目标提交对象，但整树内容一致（可能经挑拣、变基、压缩合入或回退；${focusVsMain.directionSummary}）。`,
-      epistemic: 'machine_measured',
-    };
+  const shallowUnknown = targetVsMain?.shallowHistory && !targetVsMain.mainContainsTarget;
+  if (!targetVsMain || targetVsMain.error || targetVsMain.mainContainsTarget === null || shallowUnknown) {
+    const reason = !allowGit ? '未授权 Git' : !targetCodeCommit ? '未指定复验提交'
+      : !recommendedVerifyCodeOid ? '无法解析复验提交' : shallowUnknown ? '浅克隆历史不完整'
+      : targetVsMain?.error ?? '主线引用或提交历史不可用';
+    mainlineInclusion = { status: 'unknown', detail: `无法核实主线包含关系（${reason}）。`, epistemic: 'unknown' };
   } else {
+    const included = targetVsMain.mainContainsTarget;
+    const sameTree = targetVsMain.sameTreeAsBase;
+    const result = included ? '已包含' : '未包含';
+    const note = !included && sameTree ? '，整树内容一致但提交对象不同' : '';
     mainlineInclusion = {
-      status: 'not_in_main',
-      detail: `本地主线 ${mainlineRef} 尚未包含目标提交（${focusVsMain.directionSummary}${
-        focusVsMain.targetContainsMain ? '；注意：目标分支吸收主线不代表主线已包含任务，仅拓扑可快进' : ''
-      }）。`,
+      status: included ? 'included_in_main' : sameTree ? 'same_tree_different_commit' : 'not_in_main',
+      detail: `本地主线 ${mainlineRef} (${mainlineOid?.slice(0, 7)}) ${result}目标提交 ${recommendedVerifyCodeOid?.slice(0, 12)}${note}（${targetVsMain.directionSummary}）。`,
       epistemic: 'machine_measured',
     };
   }
 
   // Stage progress, test verdicts and decisions on other candidates cannot
   // establish the owner's decision for this delivery.
-  const decision = delivery?.ownerDecision;
-  const ownerDecisionAxis: DeliveryStatusAxes['ownerDecision'] = decision ? {
-    status: decision.status,
-    detail: [
-      decision.status, `责任人 ${decision.owner ?? '未署名'}`,
-      decision.decidedAt, decision.scopeNote && `范围：${decision.scopeNote}`,
-      decision.expiresAt && `有效期至 ${decision.expiresAt}`,
-    ].filter(Boolean).join(' · '),
-    epistemic: 'project_record',
-  } : {
-    status: 'undecided',
-    detail: '未见当前交付对象的明确负责人裁决，请核对本轮候选或清单。',
-    epistemic: 'unknown',
-  };
+  const ownerDecisionAxis = evaluateOwnerDecision(delivery?.ownerDecision, sampledAt);
+  const expiryIssue = ownerDecisionAxis.status === 'expired' ? '负责人接受决定已到期'
+    : ownerDecisionAxis.status === 'invalid_expiry' ? '负责人接受决定的有效期无法解析' : null;
+  if (expiryIssue) {
+    gaps.push({
+      id: 'delivery:decision-expiry', severity: 'warn', epistemic: 'project_record',
+      title: expiryIssue, reason: ownerDecisionAxis.detail, minimalAction: '请负责人重新确认适用范围和期限。',
+    });
+  }
 
   // Remote verification axis
   const remoteTargetOid = mainlineOid ?? viewingSample?.headOid ?? null;
@@ -889,7 +817,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       id: 'runs:identity-content-conflict',
       severity: 'blocker',
       title: `运行记录存在 ${aggregatedRuns.conflictCount} 组同身份异文冲突`,
-      reason: '同一 (项目/来源/运行ID/批次) 出现不同内容摘要，已隔离双方阻止无提示覆盖。',
+      reason: '同一 (项目/来源/运行ID/批次) 存在内容摘要、运行结论或加载记录冲突，已隔离。',
       epistemic: 'conflict',
       minimalAction: '人工核对冲突运行原件并查明来源，不要自动以最后写入覆盖前者。',
     });
@@ -1053,12 +981,6 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   }
 
   // 11. Sanitized previewable handoff locator (ZERO private paths, ZERO prose bodies, ZERO credentials!)
-  const resolvedTargetCode =
-    targetCodeCommit && allowGit && primaryDirs.isGitRepo && !primaryDirs.error
-      ? resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, targetCodeCommit)
-      : null;
-  const recommendedVerifyCodeOid = resolvedTargetCode?.ok ? resolvedTargetCode.oid : null;
-
   const verifiedDigests: SanitizedHandoffLocator['verifiedDigests'] = [];
   for (const d of currentFiles) {
     if (!d.artifact.expectedSha256 || !d.matchedWorktreeKeys.length) continue;
@@ -1129,6 +1051,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   // 12. 30-second first-screen summary!
   const minimalGaps = [...new Set([...gaps.map((g) => g.title), ...recPkgGaps])].slice(0, 8);
   const nextUserDecisions: string[] = [];
+  if (expiryIssue) nextUserDecisions.push('请负责人重新确认接受决定的适用范围和期限。');
   if (selectionGap) nextUserDecisions.push('核对当前任务的轮次及对应候选，确认交付来源。');
   if (formalWriterConflict) {
     nextUserDecisions.push('解决双正式写入者冲突（停写其一或纠正任务关联）。');
@@ -1193,9 +1116,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       },
       uncommittedWithoutBackupCount: dirtyAuthorized.length,
       uncommittedSummary,
-      relativeToMainlineSummary: focusVsMain
-        ? `${focusVsMain.directionSummary} · ${mainlineInclusion.status === 'included_in_main' ? '主线已包含' : mainlineInclusion.status === 'same_tree_different_commit' ? '同树异提交' : '主线未包含'}`
-        : '未比较主线（未授权 Git 或主线引用不可解析）',
+      relativeToMainlineSummary: focusVsMain?.directionSummary ?? '未比较主线（未授权 Git 或主线引用不可解析）',
       latestDeliverySummary,
       minimalGaps,
       nextUserDecisions,
@@ -1250,8 +1171,9 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       m: w.vsMainline?.directionSummary ?? null,
     })),
     // Include stable source records, not sampling times or synthetic run timestamps.
-    parsedSources,
+    parsedSources, errors,
     targetCodeCommit,
+    mainlineInclusion,
     handoffLocator,
     ownerDecisionAxis,
     recommended: overview.primarySummary.recommendedVerifyPackage,
@@ -1285,26 +1207,13 @@ export function evaluateProjectWorktreeDoubleCheck(
   if (ws.revoked) return { ok: false, reason: 'workspace_revoked' };
   if (ws.reauthRequired) return { ok: false, reason: 'reauth_required' };
 
-  const allowGit = Boolean(ws.projectScope?.permissions.allowGit);
-  const dirsA = allowGit ? resolveSafeGitDirs(ws.realRootPath) : {
-    isGitRepo: false,
-    gitAvailable: false,
-    worktreeRoot: null,
-    gitDir: null,
-    commonDir: null,
-    repoInstanceId: null,
-    adminId: null,
-    isMainWorktree: false,
-    overrideArgs: [],
-    error: 'git_not_authorized',
-  };
-
+  const dirsA = primaryGitDirs(ws);
   const before = snapshotConsistencyToken(ws, config, dirsA);
   if (!before.ok) return before;
 
   const evaluated = evaluateProjectWorktreeOverview(input);
 
-  const dirsB = allowGit ? resolveSafeGitDirs(ws.realRootPath) : dirsA;
+  const dirsB = primaryGitDirs(ws);
   const after = snapshotConsistencyToken(ws, config, dirsB);
   if (!after.ok) return after;
 

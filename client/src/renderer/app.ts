@@ -1647,6 +1647,13 @@
             await refreshAppState();
           });
         },
+        freezeCandidate: async (payload: Record<string, unknown>) => {
+          await runAction(async () => {
+            await api.freezeCandidate(payload);
+            showBanner('ok', '已记录代码候选，请在对应任务下核对修订和提交号。');
+            await refreshAppState();
+          });
+        },
         saveBinding: async (payload: Record<string, unknown>) => {
           await runAction(async () => {
             await api.saveTaskBinding(payload);
@@ -1664,6 +1671,7 @@
         reverseLookup: async (wsId: string, worktreeKey: string, relativePath: string) => {
           await runAction(async () => {
             const r = await api.reverseLookupDeliveryFile({ workspaceId: wsId, worktreeKey, relativePath });
+            if (selectedWorkspaceId !== wsId) return;
             wv.setReverseLookup(r);
             renderMainTabs();
           });
@@ -1671,7 +1679,7 @@
         pickReverseLookup: async (wsId: string, worktreeKey: string) => {
           await runAction(async () => {
             const res = await api.pickAndReverseLookupDeliveryFile(wsId, worktreeKey);
-            if (!res.canceled && res.result) {
+            if (selectedWorkspaceId === wsId && !res.canceled && res.result) {
               wv.setReverseLookup(res.result);
               renderMainTabs();
             }

@@ -40,7 +40,7 @@ import { previewProjectScope, readProjectScopeDoubleCheck } from '../dist/core/p
 import { WorkspaceReconciler } from '../dist/core/reconciler.js';
 import { TraceDeskStore } from '../dist/core/store.js';
 import { PROJECT_EVALUATOR_VERSION, SCHEMA_VERSION, WORKTREE_EVALUATOR_VERSION } from '../dist/core/types.js';
-import { evaluateProjectWorktreeDoubleCheck } from '../dist/core/worktree-domain.js';
+import { deliveryLookupContext, evaluateProjectWorktreeDoubleCheck } from '../dist/core/worktree-domain.js';
 import {
   compareCommitsInRepo,
   detectProjectWorkflowMode,
@@ -179,6 +179,44 @@ test('P2B-01 · Scenario A：TraceDesk 真实历史回放（同交接异代码�
     assert.ok(ov2.gaps.some((g) => g.reason.includes('b4cc808')), 'P1 #2 soak scope must stay preserved');
   } finally {
     tmp.dispose();
+  }
+});
+
+test('交接自识别 · 负责人安排下一步时不派开发任务，归档排版不改变阶段顺序', (t) => {
+  const tmp = createTempWorkspaceRoot('td-owner-action-');
+  t.after(() => tmp.dispose());
+  const path = 'docs/CURRENT_HANDOFF.md';
+  const archived = (phase) => '## 已归档历史基线（' + phase + ' 候选 #3 rev 2 · `35ba83a`）\n\n已归档。\n';
+  function evaluate(action, order) {
+    writeFiles(tmp.base, { [path]: [
+      '# TraceDesk 当前交接｜P2.1-B 开发中', '## 当前状态', '- 当前状态：P2.1-B 开发中。',
+      '## 下一项操作与停点', action, ...order.map(archived),
+    ].join('\n\n') });
+    const read = readProjectScopeDoubleCheck(tmp.base, tmp.base, {
+      profile: 'tracedesk', allowedPaths: [path], manualMappings: [], directoryHint: 'sample',
+      permissions: { allowRead: true, allowRetainHistory: true, allowGit: false, allowNetwork: false, allowOutbound: false },
+    });
+    assert.equal(read.ok, true);
+    return evaluateProjectBatch(read.batch, 'sample', 'synthetic_sample');
+  }
+  for (const order of [['P2.1-A', 'P1'], ['P1', 'P2.1-A']]) {
+    for (const action of ['1. 复核本地主线版本与下列待办，等待负责人安排阶段验收。', '下一责任角色为项目负责人。暂停开发，待负责人决定是否冻结候选。']) {
+      const ov = evaluate(action, order);
+      assert.equal(ov.stage.status, 'in_progress');
+      assert.equal(ov.nextOwnerRole.value, '项目负责人');
+      assert.equal(ov.nextSteps[0].responsibleRole, ov.nextOwnerRole.value);
+      assert.match(ov.nextSteps[0].minimumAction, /负责人/);
+      assert.equal(ov.currentTasks.length, 0);
+      assert.match(ov.noActiveTaskReason, /负责人/);
+      assert.deepEqual(ov.stage.stages.map((s) => [s.stageId, s.prerequisite]),
+        [['P1', 'P0'], ['P2.1-A', 'P1'], ['P2.1-B', 'P2.1-A']]);
+    }
+  }
+  for (const action of ['由唯一开发写入者继续实现交付核对。', '无需等待负责人安排，继续开发。',
+    '下一责任角色为唯一开发写入者。继续修复，完成后等待负责人安排验收。']) {
+    const active = evaluate('1. ' + action, []);
+    assert.equal(active.nextOwnerRole.value, '唯一开发写入者');
+    assert.equal(active.currentTasks.length, 1);
   }
 });
 
@@ -520,6 +558,162 @@ function makeDecisionFixture(t) {
   return { id, store, check, write, artifact };
 }
 
+test('主线包含 · 独立核对冻结对象，查看树切换不能改变结论', (t) => {
+  const { store, reconciler } = makeStoreEnv(t);
+  const tmp = createTempWorkspaceRoot('td-frozen-main-');
+  t.after(() => tmp.dispose());
+  const root = join(tmp.base, 'main');
+  const impl = join(tmp.base, 'impl');
+  writeFiles(root, { 'STATUS.md': '# status' });
+  gitRun(root, 'init', '-b', 'main');
+  gitRun(root, 'add', 'STATUS.md');
+  gitRun(root, 'commit', '-qm', 'base');
+  const a = gitRun(root, 'rev-parse', 'HEAD');
+  gitRun(root, 'worktree', 'add', '-b', 'impl', impl, 'HEAD');
+  gitRun(impl, 'commit', '--allow-empty', '-qm', 'same tree');
+  const same = gitRun(impl, 'rev-parse', 'HEAD');
+  writeFiles(impl, { 'feature.txt': 'feature' });
+  gitRun(impl, 'add', 'feature.txt');
+  gitRun(impl, 'commit', '-qm', 'only on impl');
+  const b = gitRun(impl, 'rev-parse', 'HEAD');
+  const { workspaceId: id } = store.authorizeProjectWorkspace({
+    rootPath: root, label: 'Primary', sourceClass: 'synthetic_sample', profile: 'generic',
+    allowedPaths: ['STATUS.md'], permissions: { allowGit: true, allowRetainHistory: true },
+  });
+  store.saveWorktreeConfig(id, { allowDeliveryFiles: true, deliveryManifestPaths: ['b.json'] });
+  const { worktreeKey } = store.addAuthorizedWorktree(id, {
+    rootPath: impl, alias: 'Implementation', roleHint: 'other',
+    primaryRepoInstanceId: resolveSafeGitDirs(root).repoInstanceId,
+  }).added;
+  for (const [oid, status] of [[b, 'not_in_main'], [a, 'included_in_main'],
+    [same, 'same_tree_different_commit'], ['a'.repeat(40), 'unknown'], [null, 'unknown']]) {
+    writeFiles(root, { 'b.json': JSON.stringify({ kind: 'tracedesk-delivery-manifest', schemaVersion: 1,
+      taskId: 'B', round: 'R1', frozenCodeCommit: oid, artifacts: [] }) });
+    for (const viewingWorktreeKey of ['primary', worktreeKey]) {
+      store.saveWorktreeConfig(id, { viewingWorktreeKey });
+      const { overview } = reconciler.reconcileWorktreeNow(id, 'manual').snapshot;
+      const axis = overview.statusAxes.mainlineInclusion;
+      assert.equal(axis.status, status, axis.detail);
+      assert.equal(overview.primarySummary.recommendedVerifyCodeOid, status === 'unknown' ? null : oid);
+      if (status !== 'unknown') assert.ok(axis.detail.includes(oid.slice(0, 7)));
+      const viewing = overview.worktrees.find((w) => w.worktreeKey === viewingWorktreeKey);
+      assert.equal(overview.statusAxes.versionComparison.status, viewing.vsMainline.directionSummary);
+    }
+  }
+});
+
+test('文件反查 · 正式依据、历史记录、跨树许可和到期信息与总览一致', (t) => {
+  const { store, id, write, check, artifact } = makeDecisionFixture(t);
+  const run = { runId: 'r1', batchId: 'batch', verdict: 'fail', loadedArtifacts: [artifact.expectedSha256] };
+  const ownerDecision = { status: 'accepted_limited', scopeNote: 'sample', expiresAt: '2020-01-01T12:00:00Z' };
+  const lookup = () => {
+    const cfg = store.getWorktreeConfig(id);
+    const { target, sources } = deliveryLookupContext(store.getWorkspace(id), cfg, 'primary');
+    return reverseLookupDeliveryFile({ worktree: target, relativePath: artifact.relativePath,
+      allowDeliveryFilesGlobal: cfg.allowDeliveryFiles, sources, candidates: [], runs: [], remoteReceipts: [] });
+  };
+  write({ ownerDecision, runs: [run] });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'expired');
+  const hit = lookup().matches[0];
+  assert.match(hit.runsSummary, /r1:fail.*本来源/);
+  assert.match(hit.decisionSummary, /已到期.*accepted_limited.*sample.*2020/);
+  write({ runs: [{ ...run, scopeNote: '跨树' }] });
+  assert.match(lookup().matches[0].runsSummary, /仅历史命中/);
+  write({ runs: [run, { ...run, verdict: 'pass' }] });
+  assert.match(lookup().matches[0].runsSummary, /内容冲突/);
+  store.saveWorktreeConfig(id, { allowDeliveryFiles: false });
+  assert.equal(lookup().readable, false);
+});
+
+test('加载记录 · 摘要命中与运行裁决分开，失败反证和未验不能变成通过', (t) => {
+  const { check, write, artifact } = makeDecisionFixture(t);
+  const run = (verdict, loadedArtifacts = [artifact.expectedSha256]) =>
+    ({ runId: verdict, batchId: 'batch', verdict, loadedArtifacts });
+  for (const verdict of ['pass', 'blocked', 'unverified', 'fail']) {
+    for (const [hashes, expected] of [[[artifact.expectedSha256], verdict === 'pass' ? 'verified' : 'matched'],
+      [[sha256Hex('other')], 'mismatch'], [[], 'unrecorded']]) {
+      write({ runs: [run(verdict, hashes)] });
+      const file = check().overview.deliveries[0];
+      assert.equal(file.reviewStatus, 'verified');
+      assert.equal(file.loadedRecordStatus, expected, file.loadedRecordDetail);
+      if (expected === 'matched') assert.ok(file.loadedRecordDetail.includes(verdict));
+    }
+  }
+  write({ runs: [run('pass'), run('fail')] });
+  const mixed = check().overview.deliveries[0];
+  assert.equal(mixed.loadedRecordStatus, 'matched');
+  assert.match(mixed.loadedRecordDetail, /失败/);
+  assert.ok(mixed.gaps.some((g) => g.includes('失败')));
+});
+
+test('限定接受 · 同一原件跨过有效期只重评一次，保留原裁决与无期限对照', (t) => {
+  const deadline = '2030-01-01T12:00:00Z';
+  const now = Date.parse(deadline);
+  t.mock.timers.enable({ apis: ['Date'], now: now - 1000 });
+  const { id, store, check, write } = makeDecisionFixture(t);
+  const ownerDecision = { status: 'accepted_limited', scopeNote: 'sample', expiresAt: deadline };
+  write({ ownerDecision });
+  const before = check();
+  assert.equal(before.overview.statusAxes.ownerDecision.status, 'accepted_limited');
+  t.mock.timers.setTime(now);
+  const expired = check();
+  assert.equal(expired.overview.statusAxes.ownerDecision.status, 'expired');
+  assert.match(expired.overview.statusAxes.ownerDecision.detail, /accepted_limited.*sample/);
+  assert.ok(expired.overview.gaps.some((g) => g.title.includes('到期')));
+  t.mock.timers.setTime(now + 60000);
+  assert.equal(check().id, expired.id);
+  assert.deepEqual(store.listWorktreeSnapshots(id).map((s) => s.overview.statusAxes.ownerDecision.status),
+    ['accepted_limited', 'expired']);
+  write({ ownerDecision: { ...ownerDecision, status: 'accepted', expiresAt: '2030-01-01T20:00:00+08:00' } });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'expired');
+  for (const expiresAt of ['invalid', '2030-02-30T12:00:00Z']) {
+    write({ ownerDecision: { ...ownerDecision, expiresAt } });
+    assert.equal(check().overview.statusAxes.ownerDecision.status, 'invalid_expiry');
+  }
+  write({ ownerDecision: { ...ownerDecision, expiresAt: null } });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'accepted_limited');
+  write({ ownerDecision: { ...ownerDecision, status: 'rejected' } });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'rejected');
+});
+
+test('跨树许可 · 已入库的同一运行在清单转交时仍能提醒，不增加导入次数', (t) => {
+  const { id, store, check, write, artifact } = makeDecisionFixture(t);
+  const run = { projectNs: 'sample', sourceNs: 'lab', runId: 'r1', batchId: 'batch',
+    contentSha256: sha256Hex('run'), loadedArtifacts: [artifact.expectedSha256], method: 'direct_run',
+    verdict: 'pass', forwardedBy: [], worktreeReusePermitted: false, scopeNote: 'local' };
+  store.recordDeliveryRun(id, run);
+  for (const cross of [false, true]) {
+    write({ runs: [{ ...run, project: run.projectNs, sourceNamespace: run.sourceNs,
+      scopeNote: cross ? 'cross-worktree' : 'local' }] });
+    const { overview } = check();
+    assert.equal(overview.runsSummary.uniqueRunCount, 1);
+    assert.equal(overview.runsSummary.runs[0].importCount, 1);
+    assert.equal(overview.runsSummary.unpermittedCrossTreeCount, cross ? 1 : 0);
+    assert.equal(overview.deliveries[0].loadedRecordStatus, cross ? 'unrecorded' : 'verified');
+  }
+});
+
+test('运行冲突 · 重复声明只保留一份，摘要相同但加载或结论矛盾都需隔离', (t) => {
+  const { store, id, check, write, artifact } = makeDecisionFixture(t);
+  const run = { projectNs: 'sample', sourceNs: 'lab', runId: 'r1', batchId: 'b1',
+    contentSha256: sha256Hex('input'), loadedArtifacts: [artifact.expectedSha256], method: 'direct_run',
+    verdict: 'pass', forwardedBy: [], worktreeReusePermitted: true, scopeNote: '' };
+  store.recordDeliveryRun(id, run);
+  const copy = { ...run, project: run.projectNs, sourceNamespace: run.sourceNs };
+  for (const patch of [{ contentSha256: sha256Hex('other') }, { verdict: 'fail' }, { loadedArtifacts: [] }]) {
+    write({ runs: [copy, { ...copy, ...patch }] });
+    const { overview } = check();
+    assert.equal(overview.runsSummary.conflictCount, 1);
+    assert.equal(overview.runsSummary.runs.length, 2);
+    assert.ok(overview.runsSummary.runs.every((r) => r.conflictFlag));
+    assert.equal(overview.deliveries[0].loadedRecordStatus, 'unrecorded');
+  }
+  write({ runs: [copy] });
+  store.recordDeliveryRun(id, { ...run, verdict: 'fail' });
+  assert.equal(store.listDeliveryRuns(id).length, 2);
+  assert.equal(check().overview.runsSummary.conflictCount, 1);
+});
+
 test('裁决快照 · 只改决定、范围或修订也要追加，重复刷新不增加记录', (t) => {
   const { id, store, check, write } = makeDecisionFixture(t);
   const statuses = ['accepted', 'rejected', 'rejected', 'rejected', 'undecided'];
@@ -644,9 +838,9 @@ test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保�
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(`
-      UPDATE project_snapshots SET evaluator_version = 'p2.1b-eval-v1',
+      UPDATE project_snapshots SET evaluator_version = 'p2.1b-eval-v2',
         overview_json = json_set(overview_json, '$.stage.summary', '旧判断');
-      UPDATE project_worktree_snapshots SET evaluator_version = 'p2.1b-wt-v2',
+      UPDATE project_worktree_snapshots SET evaluator_version = 'p2.1b-wt-v3',
         overview_json = json_set(overview_json, '$.primarySummary.recommendedVerifyPackage.label', '旧推荐');
     `);
   } finally {
@@ -656,8 +850,8 @@ test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保�
   reconciler.reconcileNow(workspaceId, 'manual');
   const project = store.listProjectSnapshots(workspaceId);
   const trees = store.listWorktreeSnapshots(workspaceId);
-  assert.deepEqual(project.map((s) => s.evaluatorVersion), ['p2.1b-eval-v1', PROJECT_EVALUATOR_VERSION]);
-  assert.deepEqual(trees.map((s) => s.evaluatorVersion), ['p2.1b-wt-v2', WORKTREE_EVALUATOR_VERSION]);
+  assert.deepEqual(project.map((s) => s.evaluatorVersion), ['p2.1b-eval-v2', PROJECT_EVALUATOR_VERSION]);
+  assert.deepEqual(trees.map((s) => s.evaluatorVersion), ['p2.1b-wt-v3', WORKTREE_EVALUATOR_VERSION]);
   assert.equal(project[0].overview.stage.summary, '旧判断');
   assert.equal(project[1].overview.stage.status, 'in_progress');
   assert.equal(trees[0].overview.primarySummary.recommendedVerifyPackage.label, '旧推荐');
@@ -993,8 +1187,7 @@ test('P2B-06 · Scenario E2：同树多任务、双正式写入者冲突与停�
   const snapConflict = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot;
   assert.ok(snapConflict.overview.primarySummary.formalWriterConflict, 'Dual formal writers MUST trigger conflict');
 
-  // Resolve conflict by undoing conflicting binding + formal handoff (stop Codex -> hand off to Antigravity on implKey, keeping same task!)
-  store.undoTaskBinding(ws.workspaceId, badBind.id);
+  // Stopping the writer must retire stale track bindings even without manual undo.
   store.handoffTaskWriter(ws.workspaceId, {
     taskId: t1.taskId,
     stopCurrentWriter: true,
@@ -1002,6 +1195,8 @@ test('P2B-06 · Scenario E2：同树多任务、双正式写入者冲突与停�
   const snapStopped = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot;
   assert.equal(snapStopped.overview.primarySummary.formalWriterConflict, null);
   assert.match(snapStopped.overview.primarySummary.formalWriterLabel, /已停写/);
+  assert.equal(snapStopped.overview.primarySummary.formalWriterWorktreeKey, null);
+  assert.equal(snapStopped.overview.bindings.find((b) => b.id === badBind.id).active, false);
 
   store.handoffTaskWriter(ws.workspaceId, {
     taskId: t1.taskId,
@@ -1009,6 +1204,8 @@ test('P2B-06 · Scenario E2：同树多任务、双正式写入者冲突与停�
     newWriterTool: 'Antigravity',
   });
   const snapHandedOff = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot;
+  assert.equal(snapHandedOff.overview.primarySummary.formalWriterConflict, null);
+  assert.equal(snapHandedOff.overview.primarySummary.formalWriterWorktreeKey, implKey);
   assert.equal(snapHandedOff.overview.tasks.find((x) => x.taskId === t1.taskId).formalWriterTool, 'Antigravity');
 
   // Exercise remaining binding actions (discussion_only, defer_binding, bind_commit_only, correct_binding)

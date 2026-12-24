@@ -2166,6 +2166,10 @@ function evaluateTraceDeskProject(
       }
       for (const p of sub.paragraphs) {
         const clean = stripMarkdownFormatting(p.text);
+        if ((!nextFirstRulingBullet || p.lineStart < nextFirstRulingBullet.line) &&
+            /下一责任角色|等待(?:项目)?负责人|待(?:项目)?负责人决定/.test(clean)) {
+          nextFirstRulingBullet = { text: clean, line: p.lineStart };
+        }
         recordActiveLineSignals(clean, p.lineStart, null, 'normal', true);
       }
     }
@@ -2658,7 +2662,9 @@ function evaluateTraceDeskProject(
   ): StageRowSummary[] => {
     const rows: StageRowSummary[] = [];
     let prevPhase: string | null = 'P0';
-    for (const hist of historicalArchives) {
+    // Archive sections may be printed newest first. Prerequisites follow the project phases.
+    const phases = [...historicalArchives].sort((a, b) => a.phase.localeCompare(b.phase, 'en', { numeric: true }));
+    for (const hist of phases) {
       if (hist.phase === currentPhase) continue;
       const histLabel = tdFormatSubject(hist.phase, hist.candidateNum, hist.rev) ?? hist.phase;
       rows.push({
@@ -2953,7 +2959,16 @@ function evaluateTraceDeskProject(
     };
     const itemStatus = statusMap[currentState];
     const wording = wordingMap[currentState];
-    const role = roleMap[currentState];
+    // An implementation phase can be waiting for the owner to schedule review.
+    // This neither starts another development task nor implies acceptance.
+    const action = nextFirstRulingBullet?.text ?? '';
+    const explicitRole = action.match(/下一责任角色\s*(?:为|[：:])\s*((?:项目)?负责人|唯一开发写入者|独立复验者)/)?.[1];
+    const ownerTurn = currentState === 'in_progress' && (explicitRole
+      ? explicitRole.endsWith('负责人')
+      : /(?:^|[，。；]\s*)(?:等待|待)(?:项目)?负责人(?:另行)?(?:安排|决定|确认)/.test(action));
+    const role = ownerTurn ? '项目负责人'
+      : currentState === 'in_progress' && explicitRole ? explicitRole : roleMap[currentState];
+    const developing = currentState === 'in_progress' && role === '唯一开发写入者';
     const actionLine = nextFirstRulingBullet?.line ?? nextSec?.lineStart ?? h1Line;
 
     nextSteps.push({
@@ -2986,7 +3001,7 @@ function evaluateTraceDeskProject(
         citations: [makeCitation(handoffFile, handoffDoc, `docs/CURRENT_HANDOFF.md · L${h1Line}`, h1Line, Math.min(h1Line + 4, handoffDoc.lines.length), 'project_record')],
       },
       currentTasks:
-        currentState === 'in_progress'
+        developing
           ? [
               {
                 id: `tracedesk:task:${currentPhase}`,
@@ -3001,7 +3016,7 @@ function evaluateTraceDeskProject(
             ]
           : [],
       noActiveTaskReason:
-        currentState === 'in_progress' ? null : `${label} 当前状态为「${wording}」，等待 ${role} 处理。`,
+        developing ? null : `${label} 当前状态为「${wording}」，等待 ${role} 处理。`,
       nextOwnerRole: {
         value: role,
         display: role,

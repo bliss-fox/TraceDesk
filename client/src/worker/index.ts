@@ -1,9 +1,10 @@
 import { buildSanitizedHandoffRequest, diffSnapshots } from '../core/domain.js';
-import { loadDeliverySourcesFromWorktree, parseHandoffArtifactTable, reverseLookupDeliveryFile } from '../core/delivery-verify.js';
+import { deliveryLookupContext } from '../core/worktree-domain.js';
+import { reverseLookupDeliveryFile } from '../core/delivery-verify.js';
 import { diffProjectSnapshots } from '../core/project-adapters.js';
 import { previewProjectScope } from '../core/project-scope.js';
 import { WorkspaceReconciler } from '../core/reconciler.js';
-import { readAuthorizedEvidencePreview, readBoundedFileInScope } from '../core/scope.js';
+import { readAuthorizedEvidencePreview } from '../core/scope.js';
 import { TraceDeskStore } from '../core/store.js';
 import {
   compareCommitsInRepo,
@@ -684,47 +685,7 @@ function dispatch<M extends WorkerMethod>(
       if (ws.revoked) throw new Error('workspace_revoked');
       if (ws.reauthRequired) throw new Error('reauth_required');
       const cfg = s.getWorktreeConfig(p.workspaceId);
-      const isPrimary = p.worktreeKey === 'primary';
-      const sib = cfg.authorizedWorktrees.find((a) => a.worktreeKey === p.worktreeKey);
-      if (!isPrimary && !sib) throw new Error('authorized_worktree_not_found');
-      const target = isPrimary
-        ? {
-            worktreeKey: 'primary',
-            alias: `主工作树 (${ws.label})`,
-            rootPath: ws.rootPath,
-            realRootPath: ws.realRootPath,
-            allowDeliveryFiles: cfg.allowDeliveryFiles,
-            authorizationState: 'authorized' as const,
-            headOid: ws.lastWorktree?.head ?? null,
-          }
-        : {
-            worktreeKey: sib!.worktreeKey,
-            alias: sib!.alias,
-            rootPath: sib!.rootPath,
-            realRootPath: sib!.realRootPath,
-            allowDeliveryFiles: sib!.allowDeliveryFiles,
-            authorizationState: (sib!.reauthRequired ? 'reauth_required' : 'authorized') as 'authorized' | 'reauth_required',
-            headOid: null,
-          };
-
-      const sources = loadDeliverySourcesFromWorktree(
-        ws.rootPath,
-        ws.realRootPath,
-        cfg.allowDeliveryFiles ? cfg.deliveryManifestPaths : [],
-      ).sources;
-      if (
-        ws.projectScope?.allowedPaths.includes('docs/CURRENT_HANDOFF.md') &&
-        !cfg.deliveryManifestPaths.includes('docs/CURRENT_HANDOFF.md')
-      ) {
-        try {
-          const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, 'docs/CURRENT_HANDOFF.md', 512 * 1024);
-          const ph = parseHandoffArtifactTable('docs/CURRENT_HANDOFF.md', buf.toString('utf8'));
-          if (ph) sources.push(ph);
-        } catch {
-          // ignore
-        }
-      }
-
+      const { target, sources } = deliveryLookupContext(ws, cfg, p.worktreeKey);
       const candidates = s.listCandidates(p.workspaceId);
       const runs = s.listDeliveryRuns(p.workspaceId);
       const receipts = [...cfg.remoteReceipts, ...sources.flatMap((x) => x.remoteReceipts)];

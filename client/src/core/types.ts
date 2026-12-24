@@ -1,7 +1,7 @@
 export const SCHEMA_VERSION = 3;
 export const EVALUATOR_VERSION = 'p1-eval-v1';
-export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v2';
-export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v3';
+export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v3';
+export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v4';
 export const SCOPE_VERSION = 'p1-scope-v1';
 export const PROJECT_SCOPE_VERSION = 'p2.1a-scope-v1';
 
@@ -1014,7 +1014,7 @@ export type DeliveryArtifactVerification = {
   diskChecks: DeliveryArtifactDiskCheck[];
   matchedWorktreeKeys: string[];
   coverageNote: string;
-  loadedRecordStatus: 'verified' | 'mismatch' | 'unrecorded';
+  loadedRecordStatus: 'verified' | 'matched' | 'mismatch' | 'unrecorded';
   loadedRecordDetail: string;
   reviewStatus: 'verified' | 'mismatch' | 'missing_in_authorized_trees' | 'unverified_gap';
   gaps: string[];
@@ -1023,7 +1023,7 @@ export type DeliveryArtifactVerification = {
 export type DeliveryStatusAxes = {
   versionComparison: { status: string; detail: string; epistemic: EpistemicLevel };
   ownerDecision: {
-    status: 'undecided' | 'accepted_limited' | 'accepted' | 'reverify' | 'rejected';
+    status: DeliveryOwnerDecision['status'] | 'expired' | 'invalid_expiry';
     detail: string;
     epistemic: EpistemicLevel;
   };

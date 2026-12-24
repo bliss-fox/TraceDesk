@@ -244,7 +244,7 @@
                 </td>
                 <td>${checksHtml}<div class="small muted mt-sm">${esc(d.coverageNote)}</div></td>
                 <td>
-                  <span class="pill ${d.loadedRecordStatus === 'verified' ? 'green' : d.loadedRecordStatus === 'mismatch' ? 'red' : 'gray'}">${esc(d.loadedRecordStatus)}</span>
+                  <span class="pill ${d.loadedRecordStatus === 'verified' ? 'green' : d.loadedRecordStatus === 'mismatch' ? 'red' : d.loadedRecordStatus === 'matched' ? 'amber' : 'gray'}">${esc(d.loadedRecordStatus)}</span>
                   <div class="small muted mt-sm">${esc(d.loadedRecordDetail)}</div>
                 </td>
                 <td>
@@ -327,6 +327,14 @@
       : '';
 
     const disabled = Boolean(ws.revoked || ws.reauthRequired || workerDown);
+    const latestCodeCandidate = (task: any) => {
+      const candidate = ov?.candidates.find((c: any) => c.taskId === task.taskId && c.roundLabel === task.roundLabel);
+      return candidate
+        ? `<div class="small mt-sm">本轮最新候选　${esc(candidate.candidateLabel)} · ${esc(candidate.revisionLabel)}
+             <div class="mono">${esc(candidate.frozenCodeCommit ?? '未记录提交')}</div></div>`
+        : '';
+    };
+    const freezeTasks = (ov?.tasks ?? []).filter((task: any) => !task.archived && task.status !== 'discussion_only');
 
     el.innerHTML = `
       ${
@@ -502,6 +510,7 @@
                       (t) => `<div class="item-card">
                         <div class="line"><strong>${esc(t.projectTaskKey)} · ${esc(t.title)}</strong><span class="pill blue">${esc(t.status)} · ${esc(t.roundLabel)}</span></div>
                         <p class="small mt-sm">${esc(t.deliveryGoal)}</p>
+                        ${latestCodeCandidate(t)}
                         <div class="small muted mt-sm">正式写入：${esc(t.formalWriterWorktreeKey ?? '未指定')}${t.formalWriterTool ? ` (${esc(t.formalWriterTool)})` : ''}${t.formalWriterStopped ? ' · 已停写' : ''}</div>
                         <div class="btn-row">
                           <button type="button" class="btn quiet" data-stop-writer="${esc(t.taskId)}" ${disabled || t.formalWriterStopped ? 'disabled' : ''}>停写当前写入者</button>
@@ -522,7 +531,7 @@
           </div>
 
           <div>
-            <h3>关联操作与冻结候选</h3>
+            <h3>关联操作</h3>
             <form id="bindingForm" class="form-grid mt-sm">
               <div class="field">
                 <label>关联动作</label>
@@ -553,6 +562,22 @@
                     .join('')}</div>`
                 : ''
             }
+
+            <h3 class="mt-lg">冻结代码候选</h3>
+            <p class="small muted">仅记录本地任务本轮的提交，不含未提交改动。冻结后优先使用该候选，不从其他清单沿用交付包、运行或负责人裁决。</p>
+            ${freezeTasks.length ? `
+              <form id="freezeCandidateForm" class="form-grid mt-sm">
+                <div class="field full"><label for="fcTask">任务与轮次</label>
+                  <select id="fcTask" required><option value="">请选择本地任务</option>${freezeTasks.map((t: any) =>
+                    `<option value="${esc(t.taskId)}">${esc(t.projectTaskKey)} · ${esc(t.title)} · ${esc(t.roundLabel)}</option>`).join('')}</select>
+                </div>
+                <div class="field"><label for="fcLabel">候选名称</label><input id="fcLabel" required maxlength="120" placeholder="候选 #1"></div>
+                <div class="field"><label for="fcRevision">修订</label><input id="fcRevision" required maxlength="64" placeholder="rev 1"></div>
+                <div class="field full"><label for="fcCommit">代码提交号（完整 40 位）</label>
+                  <input id="fcCommit" required pattern="[0-9a-fA-F]{40}" spellcheck="false" placeholder="粘贴完整 Git 提交号">
+                </div>
+                <div class="field full"><button type="submit" class="btn primary" ${disabled ? 'disabled' : ''}>冻结代码候选</button></div>
+              </form>` : '<p class="small muted mt-sm">请先新建或选择可交付的本地任务。</p>'}
 
             <h3 class="mt-lg">可预览的脱敏定位信息（默认无私人路径、无正文、不代发）</h3>
             <pre class="code-box" id="handoffLocatorBox">${esc(ov?.handoffLocator?.previewText ?? '尚无定位摘要')}</pre>
@@ -676,6 +701,20 @@
       });
     });
 
+    el.querySelector('#freezeCandidateForm')?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const taskId = (el.querySelector('#fcTask') as HTMLSelectElement).value;
+      const task = freezeTasks.find((t: any) => t.taskId === taskId);
+      const candidateLabel = (el.querySelector('#fcLabel') as HTMLInputElement).value.trim();
+      const revisionLabel = (el.querySelector('#fcRevision') as HTMLInputElement).value.trim();
+      const frozenCodeCommit = (el.querySelector('#fcCommit') as HTMLInputElement).value.trim();
+      if (disabled || !task || !candidateLabel || !revisionLabel || !/^[0-9a-f]{40}$/i.test(frozenCodeCommit)) return;
+      void deps.freezeCandidate({
+        workspaceId: wsId, taskId, roundLabel: task.roundLabel, candidateLabel, revisionLabel,
+        frozenCodeCommit, workingCopyScope: '仅冻结提交，未包含工作区改动',
+      });
+    });
+
     el.querySelector('#reverseLookupForm')?.addEventListener('submit', (ev) => {
       ev.preventDefault();
       const worktreeKey = (el.querySelector('#rlTree') as HTMLSelectElement).value;
@@ -724,6 +763,8 @@
       commitCompareCache = null;
     },
     setData: (cfg: Record<string, unknown> | null, snaps: Record<string, unknown>[]) => {
+      if (wtConfigCache?.workspaceId !== cfg?.workspaceId || wtConfigCache?.updatedAt !== cfg?.updatedAt ||
+          wtSnapshotsCache.at(-1)?.id !== snaps.at(-1)?.id) reverseLookupCache = null;
       wtConfigCache = cfg;
       wtSnapshotsCache = snaps;
     },

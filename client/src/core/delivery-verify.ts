@@ -21,6 +21,7 @@ import type {
   DeliveryPackageType,
   DeliveryRunInput,
   DeliveryRunRecord,
+  DeliveryStatusAxes,
   ManualDeliveryFileSpec,
   ProjectCandidateRecord,
   RemoteVerificationReceipt,
@@ -467,7 +468,7 @@ export function parseDeliveryManifestJson(
       owner: typeof d.owner === 'string' ? d.owner : null,
       decidedAt: typeof d.decidedAt === 'string' ? d.decidedAt : null,
       scopeNote: typeof d.scopeNote === 'string' ? d.scopeNote : null,
-      expiresAt: typeof d.expiresAt === 'string' ? d.expiresAt : null,
+      expiresAt: d.expiresAt == null ? null : typeof d.expiresAt === 'string' ? d.expiresAt : '',
     };
   }
 
@@ -666,9 +667,45 @@ export function loadDeliverySourcesFromWorktree(
   return { sources, errors };
 }
 
+// A decision is a historical record. Only its applicability changes with time.
+export function evaluateOwnerDecision(
+  decision: DeliveryOwnerDecision | null | undefined, sampledAt: string,
+): DeliveryStatusAxes['ownerDecision'] {
+  if (!decision) return {
+    status: 'undecided', epistemic: 'unknown',
+    detail: '未见当前交付对象的明确负责人裁决，请核对本轮候选或清单。',
+  };
+  const { expiresAt, scopeNote, owner, decidedAt } = decision;
+  let status: DeliveryStatusAxes['ownerDecision']['status'] = decision.status;
+  if ((status === 'accepted' || status === 'accepted_limited') && expiresAt != null) {
+    // Date.parse normalizes impossible dates such as February 30.
+    const deadline = Date.parse(expiresAt);
+    const day = String(expiresAt).slice(0, 10);
+    const calendarDay = new Date(day + 'T00:00:00Z');
+    if (!Number.isFinite(deadline) || !Number.isFinite(calendarDay.getTime()) ||
+        calendarDay.toISOString().slice(0, 10) !== day) status = 'invalid_expiry';
+    else if (deadline <= Date.parse(sampledAt)) status = 'expired';
+  }
+  return {
+    status, epistemic: 'project_record',
+    detail: [
+      status === 'expired' ? '已到期，需重新确认' : status === 'invalid_expiry' ? '期限无效，需重新确认' : null,
+      decision.status, `责任人 ${owner ?? '未署名'}`, decidedAt, scopeNote && `范围：${scopeNote}`,
+      expiresAt && `有效期至 ${expiresAt}`,
+    ].filter(Boolean).join(' · '),
+  };
+}
+
+// Multiple copies may have different transport metadata. A changed verdict
+// or set of loaded digests is different evidence even with the same stated hash.
+export function runEvidenceKey(run: Pick<DeliveryRunInput, 'contentSha256' | 'verdict' | 'loadedArtifacts'>) {
+  const hashes = [...new Set(run.loadedArtifacts.map((hash) => hash.toLowerCase()))].sort();
+  return JSON.stringify([run.contentSha256.toLowerCase(), run.verdict, hashes]);
+}
+
 /**
  * Normalizes delivery runs according to `docs/review-contract.md`:
- * - Same (projectNs, sourceNs, runId, batchId) + same contentSha256 => 1 unique run, accumulates forwardedBy & importCount!
+ * - Same identity and evidence => 1 unique run with all forwarders.
  * - Same (projectNs, sourceNs, runId, batchId) + different contentSha256 => QUARANTINES BOTH with conflictFlag=true!
  * - Different runId with identical output => separate unique runs!
  * - Missing runId or batchId => marked pending/missingIdentity, never guessed from path!
@@ -705,41 +742,33 @@ export function aggregateDeliveryRuns(runs: DeliveryRunRecord[]): {
   let uniqueRunCount = 0;
   let totalForwardCount = 0;
 
-  for (const [, group] of byIdentity.entries()) {
-    const distinctHashes = new Set(group.map((g) => g.contentSha256));
-    const hasConflict = distinctHashes.size > 1;
-    if (hasConflict) {
+  for (const group of byIdentity.values()) {
+    const versions = new Map<string, DeliveryRunRecord>();
+    for (const item of group) {
+      const key = runEvidenceKey(item);
+      const version = versions.get(key);
+      if (version) {
+        version.importCount += item.importCount;
+        version.forwardedBy = [...new Set([...version.forwardedBy, ...item.forwardedBy])];
+      } else {
+        versions.set(key, { ...item });
+      }
+    }
+    if (group.some(missingCrossTreePermission)) unpermittedCrossTreeCount += 1;
+    if (versions.size > 1 || group.some((r) => r.conflictFlag)) {
       conflictCount += 1;
-      for (const item of group) {
+      for (const item of versions.values()) {
         normalized.push({
-          ...item,
-          conflictFlag: true,
-          conflictDetail: `同身份运行 (${item.projectNs}/${item.sourceNs}/${item.runId}/${item.batchId}) 存在 ${distinctHashes.size} 份不同内容摘要，已隔离双方并阻止无提示覆盖。`,
+          ...item, conflictFlag: true,
+          conflictDetail: `同身份运行 (${item.projectNs}/${item.sourceNs}/${item.runId}/${item.batchId}) 的内容摘要、运行结论或加载记录冲突，已隔离。`,
         });
       }
-      continue;
+    } else {
+      const [run] = versions.values();
+      uniqueRunCount += 1;
+      totalForwardCount += Math.max(run.forwardedBy.length, run.importCount);
+      normalized.push(run);
     }
-
-    // Deduplicate identical identity + contentSha256 into 1 logical run, summing forwards!
-    const first = group[0];
-    const forwarders = new Set<string>();
-    let imports = 0;
-    for (const item of group) {
-      for (const f of item.forwardedBy) forwarders.add(f);
-      imports += Math.max(1, item.importCount);
-    }
-    uniqueRunCount += 1;
-    totalForwardCount += Math.max(forwarders.size, imports);
-    if (group.some(missingCrossTreePermission)) {
-      unpermittedCrossTreeCount += 1;
-    }
-    normalized.push({
-      ...first,
-      forwardedBy: [...forwarders],
-      importCount: imports,
-      conflictFlag: false,
-      conflictDetail: null,
-    });
   }
 
   return {
@@ -750,6 +779,43 @@ export function aggregateDeliveryRuns(runs: DeliveryRunRecord[]): {
     unpermittedCrossTreeCount,
     normalized,
   };
+}
+
+function runKey(r: DeliveryRunRecord) {
+  return JSON.stringify([r.projectNs, r.sourceNs, r.runId, r.batchId, runEvidenceKey(r)]);
+}
+
+// Count one logical run while preserving the permission on each declaration.
+// A manifest copy of a persisted run is not another database import.
+export function collectDeliveryRuns(
+  workspaceId: string, stored: DeliveryRunRecord[], sources: ParsedDeliverySource[], sampledAt: string,
+) {
+  const storedKeys = new Set(stored.map(runKey));
+  const byManifest = new Map<ParsedDeliverySource, DeliveryRunRecord[]>();
+  const byCandidate = new Map<string | null, DeliveryRunRecord[]>();
+  const records = [...stored];
+  for (const r of stored) {
+    const group = byCandidate.get(r.candidateId) ?? [];
+    group.push(r);
+    byCandidate.set(r.candidateId, group);
+  }
+  let id = -1;
+  for (const source of sources) {
+    const entries = source.runs.map((run): DeliveryRunRecord => ({
+      ...run, id: id--, workspaceId, candidateId: null, importCount: 1, conflictFlag: false,
+      conflictDetail: null, createdAt: sampledAt, updatedAt: sampledAt,
+    }));
+    byManifest.set(source, entries);
+    for (const entry of entries) {
+      if (storedKeys.has(runKey(entry))) entry.importCount = 0;
+      records.push(entry);
+    }
+  }
+  const aggregatedRuns = aggregateDeliveryRuns(records);
+  const eligibleKeys = new Set(aggregatedRuns.normalized
+    .filter((r) => r.runId && r.batchId && !r.conflictFlag).map(runKey));
+  const usable = (r: DeliveryRunRecord) => eligibleKeys.has(runKey(r)) && !missingCrossTreePermission(r);
+  return { aggregatedRuns, byManifest, byCandidate, usable };
 }
 
 export function missingCrossTreePermission(run: DeliveryRunRecord): boolean {
@@ -784,14 +850,15 @@ export function verifyDeliveryArtifacts(input: {
   const { items, worktreeTargets, registryOnlyCount, allowDeliveryFilesGlobal, runs, commitAuthorIso } = input;
   const sampledAt = nowIso();
 
-  // Collect all SHA-256 hashes observed as loaded in passing runs
-  const loadedHashes = new Set<string>();
-  const failingLoadedHashes = new Set<string>();
-  for (const r of runs) {
-    if (r.conflictFlag) continue;
-    for (const h of r.loadedArtifacts) {
-      if (r.verdict === 'pass') loadedHashes.add(h.toLowerCase());
-      else if (r.verdict === 'fail') failingLoadedHashes.add(h.toLowerCase());
+  // A run can identify the loaded binary even when it could not finish.
+  const loaded = new Map<string, Set<DeliveryRunRecord['verdict']>>();
+  for (const run of runs) {
+    if (run.conflictFlag || missingCrossTreePermission(run)) continue;
+    for (const hash of run.loadedArtifacts) {
+      const key = hash.toLowerCase();
+      const verdicts = loaded.get(key) ?? new Set<DeliveryRunRecord['verdict']>();
+      verdicts.add(run.verdict);
+      loaded.set(key, verdicts);
     }
   }
 
@@ -910,14 +977,17 @@ export function verifyDeliveryArtifacts(input: {
     let loadedRecordDetail = '未见包含该产物 SHA-256 的进程实际加载记录（磁盘存在不能证明测试进程实际加载了它）。';
     if (artifact.expectedSha256) {
       const exp = artifact.expectedSha256.toLowerCase();
-      if (failingLoadedHashes.has(exp)) {
-        loadedRecordStatus = 'mismatch';
-        loadedRecordDetail = '存在记录到该产物加载的失败/异常运行，须保留反证。';
-        gaps.push('加载该产物的运行存在失败记录。');
-      } else if (loadedHashes.has(exp)) {
-        loadedRecordStatus = 'verified';
-        loadedRecordDetail = `独立/记录运行中已登记实际加载摘要 ${exp.slice(0, 12)}…。`;
-      } else if (runs.length > 0 && runs.some((r) => r.loadedArtifacts.length > 0)) {
+      const verdicts = loaded.get(exp);
+      if (verdicts) {
+        const passed = verdicts.size === 1 && verdicts.has('pass');
+        loadedRecordStatus = passed ? 'verified' : 'matched';
+        loadedRecordDetail = `已记录加载摘要 ${exp.slice(0, 12)}…，运行结论 ${[...verdicts].join('、')}。`;
+        if (verdicts.has('fail')) {
+          loadedRecordDetail += '存在失败运行，须保留反证。';
+          gaps.push('加载该产物的运行存在失败记录。');
+        }
+        if (!verdicts.has('pass') && !verdicts.has('fail')) gaps.push('已记录加载该产物，运行阻断或未验。');
+      } else if (loaded.size > 0) {
         loadedRecordStatus = 'mismatch';
         loadedRecordDetail =
           '已有运行记录了实际加载产物摘要，但不包含此文件摘要（可能加载了不同版本的库或归档）。';
@@ -1081,18 +1151,25 @@ export function reverseLookupDeliveryFile(input: {
   const citations = new Map<DeliveryArtifactSpec, string[]>();
   const repeated = new Set<DeliveryArtifactSpec>();
 
+  const sampledAt = nowIso();
+  const history = collectDeliveryRuns(runs[0]?.workspaceId ?? '', runs, sources, sampledAt);
+  const matchedRuns = history.aggregatedRuns.normalized.filter((r) => r.loadedArtifacts.includes(actualSha));
   const checkCatalog = (
     sourceLabel: string,
     candLabel: string,
     artifacts: DeliveryArtifactSpec[],
     decisionText: string,
     codeCommit: string | null,
+    sourceRuns: DeliveryRunRecord[],
   ) => {
-    const matchedRuns = runs.filter((r) => r.loadedArtifacts.includes(actualSha));
-    const runsSummary =
-      matchedRuns.length > 0
-        ? `命中 ${matchedRuns.length} 条历史运行（${matchedRuns.map((r) => `${r.runId ?? '缺ID'}:${r.verdict}`).join('、')}）`
-        : '无记录加载该摘要的历史运行';
+    const usable = new Set(sourceRuns.filter(history.usable).map(runKey));
+    const runsSummary = matchedRuns.length
+      ? `命中 ${matchedRuns.length} 条历史运行（${matchedRuns.map((r) => {
+          const scope = r.conflictFlag ? '内容冲突' : !r.runId || !r.batchId ? '标识待核'
+            : usable.has(runKey(r)) ? '本来源' : '仅历史命中，未用于本来源';
+          return `${r.runId ?? '缺ID'}:${r.verdict} · ${scope}`;
+        }).join('、')}）`
+      : '无记录加载该摘要的历史运行';
     const matchedReceipts = codeCommit
       ? remoteReceipts.filter((rc) => rc.fullOid.startsWith(codeCommit))
       : [];
@@ -1152,18 +1229,16 @@ export function reverseLookupDeliveryFile(input: {
   }
   for (const src of sources) {
     const candLbl = [src.taskId, src.candidateLabel, src.revisionLabel].filter(Boolean).join(' ') || src.sourcePath;
-    const decTxt = src.ownerDecision
-      ? `${src.ownerDecision.status}${src.ownerDecision.scopeNote ? `（${src.ownerDecision.scopeNote}）` : ''}`
-      : '来源未记录负责人决定';
-    checkCatalog(src.sourcePath, candLbl, src.artifacts, decTxt, src.frozenCodeCommit);
+    const decTxt = evaluateOwnerDecision(src.ownerDecision, sampledAt).detail;
+    checkCatalog(src.sourcePath, candLbl, src.artifacts, decTxt, src.frozenCodeCommit,
+      history.byManifest.get(src) ?? []);
   }
 
   for (const cand of candidates) {
     const candLbl = `${cand.candidateLabel}${cand.revisionLabel ? ' ' + cand.revisionLabel : ''} (${cand.roundLabel})`;
-    const decTxt = cand.ownerDecision
-      ? `${cand.ownerDecision.status}${cand.ownerDecision.scopeNote ? `（${cand.ownerDecision.scopeNote}）` : ''}`
-      : '未记录负责人决定';
-    checkCatalog(`frozen:${cand.candidateId}`, candLbl, cand.artifacts, decTxt, cand.frozenCodeCommit);
+    const decTxt = evaluateOwnerDecision(cand.ownerDecision, sampledAt).detail;
+    checkCatalog(`frozen:${cand.candidateId}`, candLbl, cand.artifacts, decTxt, cand.frozenCodeCommit,
+      history.byCandidate.get(cand.candidateId) ?? []);
   }
 
   return {

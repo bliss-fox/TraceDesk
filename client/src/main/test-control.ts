@@ -126,6 +126,27 @@ async function handleCmd(
       return { open: false };
     }
 
+    case 'submitSampleCandidate': {
+      const oid = String(p.oid);
+      if (!/^[a-f0-9]{40}$/.test(oid)) throw new Error('invalid_sample_commit');
+      const win = await ctx.openWindow();
+      return win.webContents.executeJavaScript(`(async () => {
+        const { workspaces } = await window.tracedesk.getState();
+        if (workspaces.length !== 1 || workspaces[0].workspace.sourceClass !== 'synthetic_sample') return false;
+        document.querySelector('[data-ptab="worktrees"]').click();
+        const form = document.getElementById('freezeCandidateForm');
+        const task = document.getElementById('fcTask');
+        if (!form || task.options.length !== 2) return false;
+        task.selectedIndex = 1;
+        document.getElementById('fcLabel').value = 'Sample candidate';
+        document.getElementById('fcRevision').value = 'rev 2';
+        document.getElementById('fcCommit').value = '${oid}';
+        if (!form.checkValidity()) return false;
+        form.requestSubmit();
+        return true;
+      })()`, true);
+    }
+
     case 'inspectRenderer': {
       const win = await ctx.openWindow();
       const info = await win.webContents.executeJavaScript(

@@ -205,6 +205,86 @@ test('P2BPKG-04 · 建议不代签，清单退回立即更新，跨任务不能�
   assert.deepEqual(overview.handoffLocator.verifiedDigests, []);
 });
 
+test('P2BPKG-05 · 固定交付目标，切换查看树与正式依据，反查和窗口结论一致', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'td-p2bpkg-05-'));
+  const primary = join(tmp, 'primary');
+  const impl = join(tmp, 'impl');
+  let app = new PackagedP2BHarness(join(tmp, 'data'));
+  t.after(async () => {
+    await app.quitAndWait();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
+  });
+  writeFiles(primary, { 'STATUS.md': '# sample' });
+  gitRun(primary, 'init', '-b', 'main');
+  gitRun(primary, 'add', 'STATUS.md');
+  gitRun(primary, 'commit', '-qm', 'base');
+  gitRun(primary, 'worktree', 'add', '-b', 'impl', impl, 'HEAD');
+  writeFiles(impl, { 'pkg.bin': 'sample' });
+  gitRun(impl, 'add', 'pkg.bin');
+  gitRun(impl, 'commit', '-qm', 'candidate');
+  const oid = gitRun(impl, 'rev-parse', 'HEAD');
+  const digest = sha256Hex('sample');
+  const path = 'manifest.json';
+  writeFiles(impl, { [path]: JSON.stringify({
+    kind: 'tracedesk-delivery-manifest', schemaVersion: 1, taskId: 'B', round: 'R1',
+    candidate: 'C-B', revision: 'rev1', frozenCodeCommit: oid,
+    ownerDecision: { status: 'accepted_limited', expiresAt: '2020-01-01T12:00:00Z' },
+    artifacts: [{ packageType: 'test_build', relativePath: 'pkg.bin', expectedSha256: digest }],
+    runs: [{ runId: 'r1', batchId: 'b1', loadedArtifacts: [digest], verdict: 'blocked' }],
+  }) });
+  await app.start();
+  const auth = await app.call('authorizeProjectWorkspace', {
+    rootPath: primary, label: 'Sample', sourceClass: 'synthetic_sample', profile: 'generic',
+    allowedPaths: ['STATUS.md'], permissions: { allowGit: true, allowRetainHistory: true },
+  });
+  const workspaceId = auth.workspace.workspaceId;
+  await app.call('saveWorktreeConfig', { workspaceId, allowWorktreeRegistry: true,
+    allowDeliveryFiles: true, deliveryManifestPaths: [path] });
+  const { added } = await app.call('addAuthorizedWorktree', { workspaceId, rootPath: impl, alias: 'Impl',
+    roleHint: 'other', allowContentRead: true, allowDeliveryFiles: true });
+  const key = added.worktreeKey;
+  const lookup = () => app.call('reverseLookupDeliveryFile', { workspaceId, worktreeKey: key, relativePath: 'pkg.bin' });
+  assert.equal((await lookup()).matches.length, 0);
+  for (const viewingWorktreeKey of ['primary', key]) {
+    await app.call('saveWorktreeConfig', { workspaceId, formalBasisWorktreeKey: key, viewingWorktreeKey });
+    const { overview } = await app.call('reconcileWorktrees', { workspaceId });
+    assert.equal(overview.primarySummary.recommendedVerifyCodeOid, oid);
+    assert.equal(overview.statusAxes.mainlineInclusion.status, 'not_in_main');
+    assert.equal(overview.deliveries[0].loadedRecordStatus, 'matched');
+    const hit = (await lookup()).matches[0];
+    assert.match(hit.runsSummary, /r1:blocked/);
+    assert.match(hit.decisionSummary, /已到期/);
+    await waitUntil(async () => {
+      const ui = await app.call('inspectRenderer');
+      return ui.bodyTextSample.includes('负责人：expired') && ui.bodyTextSample.includes('主线：not_in_main');
+    });
+  }
+
+  await app.quitAndWait();
+  app = new PackagedP2BHarness(join(tmp, 'data'));
+  await app.start();
+  const restored = (await app.call('listWorktreeSnapshots', { workspaceId })).at(-1).overview;
+  assert.equal(restored.statusAxes.ownerDecision.status, 'expired');
+  assert.match((await lookup()).matches[0].runsSummary, /r1:blocked/);
+  const { task } = await app.call('createTask', { workspaceId, projectTaskKey: 'B',
+    title: 'Sample', deliveryGoal: 'Freeze code', roundLabel: 'R1', formalWriterWorktreeKey: key });
+  await waitUntil(() => app.call('submitSampleCandidate', { oid }));
+  await waitUntil(async () => {
+    const snaps = await app.call('listWorktreeSnapshots', { workspaceId });
+    return snaps.at(-1).overview.candidates.length > 0;
+  });
+  const last = (await app.call('listWorktreeSnapshots', { workspaceId })).at(-1).overview;
+  assert.equal(last.candidates.length, 1);
+  const [candidate] = last.candidates;
+  assert.equal(candidate.taskId, task.taskId);
+  assert.equal(candidate.roundLabel, 'R1');
+  assert.equal(candidate.candidateLabel, 'Sample candidate');
+  assert.equal(candidate.revisionLabel, 'rev 2');
+  assert.equal(candidate.frozenCodeCommit, oid);
+  assert.equal(last.statusAxes.ownerDecision.status, 'undecided');
+  assert.equal(last.handoffLocator.packageType, 'code_only');
+});
+
 test('P2BPKG-01 · 离线打包端到端：主树找实施树测试包、正式/测试分列、SHA-256 反查、双写入冲突与换手、30秒界面与冷重启', async (t) => {
   assert.ok(existsSync(packagedExe), `missing P2.1-B test build at ${packagedExe}`);
   const dataDir = mkdtempSync(join(tmpdir(), 'td-p2bpkg-01-'));
@@ -279,6 +359,7 @@ test('P2BPKG-01 · 离线打包端到端：主树找实施树测试包、正式/
   assert.equal(rev.actualSha256, fx.hashes.testAsarSha);
   assert.equal(rev.matches.length, 1);
   assert.equal(rev.matches[0].packageType, 'test_build');
+  assert.match(rev.matches[0].runsSummary, /run-c3r3-01:pass/);
 
   // 5. Open real sandboxed Chromium window and verify 30-second summary strip & P2.1-B APIs!
   const ui = await app.call('inspectRenderer');
