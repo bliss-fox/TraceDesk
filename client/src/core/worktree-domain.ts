@@ -3,6 +3,7 @@ import {
   aggregateDeliveryRuns,
   evaluateRemoteVerification,
   loadDeliverySourcesFromWorktree,
+  missingCrossTreePermission,
   parseHandoffArtifactTable,
   type ParsedDeliverySource,
   verifyDeliveryArtifacts,
@@ -185,6 +186,41 @@ export type EvaluateWorktreeInput = {
   runs: DeliveryRunRecord[];
   backupStatus: BackupStatus;
 };
+
+// A local candidate refers to the internal task ID. Imported manifests normally
+// carry the project task key. Neither identifies a delivery without its round.
+function selectDelivery(input: EvaluateWorktreeInput, sources: ParsedDeliverySource[]) {
+  const { tasks, bindings, candidates } = input;
+  const activeTasks = tasks.filter((t) => !t.archived && t.status !== 'discussion_only');
+  const primaryTask =
+    activeTasks.find((t) => t.formalWriterWorktreeKey && !t.formalWriterStopped) ??
+    activeTasks.find((t) => bindings.some((b) => b.active && b.taskId === t.taskId)) ??
+    activeTasks[0] ?? null;
+  const latestCandidate = candidates.find((c) => primaryTask
+    ? c.taskId === primaryTask.taskId && c.roundLabel === primaryTask.roundLabel
+    : c.taskId === null) ?? null;
+  const matching = sources.filter((s) => {
+    if (!primaryTask) return true;
+    if (s.roundLabel !== primaryTask.roundLabel) return false;
+    if (s.taskId === primaryTask.taskId) return true;
+    return s.taskId === primaryTask.projectTaskKey && !activeTasks.some((other) =>
+      other !== primaryTask && other.projectTaskKey === s.taskId && other.roundLabel === s.roundLabel);
+  });
+  const manifests = matching.filter((s) => s.format === 'json_manifest_v1');
+  const choices = manifests.length ? manifests : matching;
+  // A frozen candidate owns its entire record, including missing fields.
+  const primaryManifest = !latestCandidate && choices.length === 1 ? choices[0] : null;
+  const delivery = latestCandidate ?? primaryManifest;
+  const selectionGap = delivery ? null
+    : choices.length > 1 ? '匹配到多份交付清单，需明确本轮复验对象。'
+    : primaryTask ? `任务 ${primaryTask.projectTaskKey}（${primaryTask.roundLabel}）未找到对应的候选或交付清单。`
+    : null;
+  return { activeTasks, primaryTask, latestCandidate, primaryManifest, delivery, selectionGap };
+}
+
+function runKey(r: DeliveryRunRecord) {
+  return JSON.stringify([r.projectNs, r.sourceNs, r.runId, r.batchId, r.contentSha256]);
+}
 
 export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   overview: ProjectWorktreeOverview;
@@ -392,8 +428,20 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     }
   }
 
+  const { activeTasks, primaryTask, latestCandidate, primaryManifest, delivery, selectionGap } =
+    selectDelivery(input, parsedSources);
+  if (selectionGap) {
+    gaps.push({
+      id: 'delivery:unmatched', severity: 'warn', epistemic: 'unknown', title: selectionGap,
+      reason: '无法将现有交付材料唯一关联到当前任务和轮次，未沿用其他候选的包或裁决。',
+      minimalAction: '核对任务编号和轮次，指定本轮交付清单或冻结候选。',
+    });
+  }
+
   // Merge runs from DB + parsed manifest runs (keeping DB runs authoritative for imports & conflicts)
+  const storedRunKeys = new Set(runs.map(runKey));
   const manifestSyntheticRuns: DeliveryRunRecord[] = [];
+  const runsByManifest = new Map<ParsedDeliverySource, DeliveryRunRecord[]>();
   let synthRunId = -1;
   for (const src of parsedSources) {
     if (src.warnings.length) {
@@ -403,99 +451,22 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
         reason: src.warnings.join(' '), minimalAction: '按清单行号核对产物路径和 SHA-256。',
       });
     }
-    for (const r of src.runs) {
-      // Avoid duplicating if an identical run is already persisted in SQLite
-      const existsInDb = runs.some(
-        (dbR) =>
-          dbR.projectNs === r.projectNs &&
-          dbR.sourceNs === r.sourceNs &&
-          dbR.runId === r.runId &&
-          dbR.batchId === r.batchId &&
-          dbR.contentSha256 === r.contentSha256,
-      );
-      if (existsInDb) continue;
-      manifestSyntheticRuns.push({
-        id: synthRunId--,
-        workspaceId: ws.workspaceId,
-        candidateId: null,
-        projectNs: r.projectNs,
-        sourceNs: r.sourceNs,
-        runId: r.runId,
-        batchId: r.batchId,
-        contentSha256: r.contentSha256,
-        loadedArtifacts: r.loadedArtifacts,
-        verdict: r.verdict,
-        method: r.method,
-        forwardedBy: r.forwardedBy,
-        importCount: 1,
-        worktreeReusePermitted: r.worktreeReusePermitted,
-        scopeNote: r.scopeNote,
-        conflictFlag: false,
-        conflictDetail: null,
-        createdAt: sampledAt,
-        updatedAt: sampledAt,
-      });
+    const records = src.runs.map((r): DeliveryRunRecord => ({
+      ...r, id: synthRunId--, workspaceId: ws.workspaceId, candidateId: null,
+      importCount: 1, conflictFlag: false, conflictDetail: null, createdAt: sampledAt, updatedAt: sampledAt,
+    }));
+    runsByManifest.set(src, records);
+    for (const record of records) {
+      if (!storedRunKeys.has(runKey(record))) manifestSyntheticRuns.push(record);
     }
   }
 
   const aggregatedRuns = aggregateDeliveryRuns([...runs, ...manifestSyntheticRuns]);
 
-  // Hash repeated declarations once, but select the recommendation from one source.
-  const artifactItems: {
-    artifact: DeliveryArtifactSpec;
-    sourceOrigin: string;
-    buildInputs: DeliveryBuildInputs | null;
-  }[] = [];
-  const seenArtKey = new Set<string>();
-
-  const pushArtifact = (
-    artifact: DeliveryArtifactSpec,
-    sourceOrigin: string,
-    buildInputs: DeliveryBuildInputs | null,
-  ) => {
-    const key = artifactKey(artifact);
-    if (seenArtKey.has(key)) return;
-    seenArtKey.add(key);
-    artifactItems.push({ artifact, sourceOrigin, buildInputs });
-  };
-
-  // Prefer JSON manifests first (they carry richer buildInputs & loadedBy), then frozen candidates, then handoff tables, then manual files
-  for (const src of parsedSources.filter((s) => s.format === 'json_manifest_v1')) {
-    for (const art of src.artifacts) pushArtifact(art, src.sourcePath, src.buildInputs);
-  }
-  for (const cand of candidates) {
-    for (const art of cand.artifacts) {
-      pushArtifact(art, `frozen:${cand.candidateLabel}${cand.revisionLabel ? ' ' + cand.revisionLabel : ''}`, cand.buildInputs);
-    }
-  }
-  for (const src of parsedSources.filter((s) => s.format === 'handoff_markdown_table')) {
-    for (const art of src.artifacts) pushArtifact(art, src.sourcePath, src.buildInputs);
-  }
-  for (const mf of config.manualDeliveryFiles) {
-    pushArtifact(
-      {
-        id: mf.id,
-        label: mf.label,
-        role: mf.role,
-        packageType: mf.packageType,
-        relativePath: mf.relativePath,
-        expectedSha256: mf.expectedSha256 ? mf.expectedSha256.toLowerCase() : null,
-        notes: mf.notes,
-      },
-      'manual_selection',
-      null,
-    );
-  }
-
-  // Primary frozen commit timestamp (for detecting `build_earlier_than_commit`!)
-  const latestCandidate = candidates[0] ?? null;
-  const primaryManifest = parsedSources.find((s) => s.format === 'json_manifest_v1') ?? parsedSources[0] ?? null;
-  const targetCodeCommit =
-    latestCandidate?.frozenCodeCommit ??
-    primaryManifest?.frozenCodeCommit ??
-    latestProjectSnapshot?.overview.versionContext.identities.find((i) => i.role === 'tested_commit')?.value ??
-    viewingSample?.headOid ??
-    null;
+  const targetCodeCommit = delivery || selectionGap
+    ? delivery?.frozenCodeCommit ?? null
+    : latestProjectSnapshot?.overview.versionContext.identities.find((i) => i.role === 'tested_commit')?.value ??
+      viewingSample?.headOid ?? null;
 
   let commitAuthorIso: string | null = null;
   if (allowGit && primaryDirs.isGitRepo && !primaryDirs.error && targetCodeCommit) {
@@ -505,14 +476,56 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     }
   }
 
-  const deliveries = verifyDeliveryArtifacts({
-    items: artifactItems,
-    worktreeTargets: verifyTargets,
-    registryOnlyCount,
-    allowDeliveryFilesGlobal: config.allowDeliveryFiles,
-    runs: aggregatedRuns.normalized,
-    commitAuthorIso,
-  });
+  // Resolve run conflicts globally, but only use a source's own runs to
+  // establish what was loaded. An identical binary can belong to two tasks.
+  const eligibleRunKeys = new Set(aggregatedRuns.normalized
+    .filter((r) => r.runId && r.batchId && !r.conflictFlag)
+    .map(runKey));
+  const runsByCandidate = new Map<string | null, DeliveryRunRecord[]>();
+  for (const run of runs) {
+    const group = runsByCandidate.get(run.candidateId) ?? [];
+    group.push(run);
+    runsByCandidate.set(run.candidateId, group);
+  }
+  const seenArtKey = new Set<string>();
+  function verifyGroup(
+    artifacts: DeliveryArtifactSpec[], sourceOrigin: string, buildInputs: DeliveryBuildInputs | null,
+    sourceRuns: DeliveryRunRecord[], current: boolean,
+  ) {
+    const items = artifacts.filter((art) => {
+      const key = artifactKey(art);
+      if (seenArtKey.has(key)) return false;
+      seenArtKey.add(key);
+      return true;
+    }).map((artifact) => ({ artifact, sourceOrigin, buildInputs }));
+    if (!items.length) return [];
+    return verifyDeliveryArtifacts({
+      items, worktreeTargets: verifyTargets, registryOnlyCount,
+      allowDeliveryFilesGlobal: config.allowDeliveryFiles,
+      runs: sourceRuns.filter((r) => eligibleRunKeys.has(runKey(r)) && !missingCrossTreePermission(r)),
+      commitAuthorIso: current ? commitAuthorIso : null,
+    });
+  }
+
+  // Prefer the selected declaration when a path and digest recur. Keep the
+  // remaining files visible without copying their metadata into the locator.
+  const deliveries: DeliveryArtifactVerification[] = [];
+  const currentFiles: DeliveryArtifactVerification[] = [];
+  const sources = [...parsedSources, ...candidates];
+  if (delivery) sources.unshift(delivery);
+  for (const src of new Set(sources)) {
+    const current = src === delivery;
+    const files = 'candidateId' in src
+      ? verifyGroup(src.artifacts, `frozen:${src.candidateLabel} ${src.revisionLabel}`, src.buildInputs,
+          runsByCandidate.get(src.candidateId) ?? [], current)
+      : verifyGroup(src.artifacts, src.sourcePath, src.buildInputs, runsByManifest.get(src) ?? [], current);
+    deliveries.push(...files);
+    if (current) currentFiles.push(...files.filter((d) => !d.artifact.historicalRetained));
+  }
+  const manual = verifyGroup(config.manualDeliveryFiles, 'manual_selection', null,
+    runsByCandidate.get(null) ?? [], !delivery && !selectionGap);
+  deliveries.push(...manual);
+  if (!delivery && !selectionGap) currentFiles.push(...manual);
 
   const activeDeliveries = deliveries.filter((d) => !d.artifact.historicalRetained);
   const deliveryByPackageType = {
@@ -520,27 +533,12 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     testBuild: deliveries.filter((d) => d.artifact.packageType === 'test_build'),
     other: deliveries.filter((d) => d.artifact.packageType !== 'release' && d.artifact.packageType !== 'test_build'),
   };
-
-  // The recommendation and its locator must use the same candidate as targetCodeCommit.
-  // Other manifests and historical candidates remain visible in the file details.
-  const declared = latestCandidate?.artifacts ?? primaryManifest?.artifacts;
-  const declaredKeys = declared && new Set(declared.map(artifactKey));
-  const currentFiles = activeDeliveries.filter((d) =>
-    declaredKeys ? declaredKeys.has(artifactKey(d.artifact)) : d.sourceOrigin === 'manual_selection');
-  const rejected = latestCandidate ? [] : primaryManifest?.rejectedArtifactTypes ?? [];
+  const rejected = primaryManifest?.rejectedArtifactTypes ?? [];
   const testPackage = locatePackage(currentFiles, 'test_build', rejected);
   const releasePackage = locatePackage(currentFiles, 'release', rejected);
   const preferred = testPackage.files.length || testPackage.gap ? testPackage : releasePackage;
 
   // 5. Formal Writer determination + Dual Formal Writer conflict detection across ALL active tasks!
-  const activeTasks = tasks.filter((t) => !t.archived && t.status !== 'discussion_only');
-  const primaryTask =
-    activeTasks.find((t) => Boolean(t.formalWriterWorktreeKey) && !t.formalWriterStopped) ??
-    activeTasks.find((t) => bindings.some((b) => b.active && b.taskId === t.taskId)) ??
-    activeTasks[0] ??
-    tasks[0] ??
-    null;
-
   let formalWriterWorktreeKey: string | null = null;
   let formalWriterLabel = '未指定正式写入位置';
   let formalWriterConflict: string | null = null;
@@ -624,8 +622,8 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const recPkgWorktreeAlias = preferred.alias;
   const hasDeclaration = currentFiles.length > 0 || rejected.length > 0;
   const recPkgType: DeliveryPackageType | 'none' = preferred.key
-    ? preferred.type : hasDeclaration ? 'none' : 'code_only';
-  const recPkgGaps: string[] = [];
+    ? preferred.type : hasDeclaration || selectionGap ? 'none' : 'code_only';
+  const recPkgGaps: string[] = selectionGap ? [selectionGap] : [];
   for (const pkg of [testPackage, releasePackage]) {
     if (!pkg.gap) continue;
     recPkgGaps.push(pkg.gap);
@@ -638,8 +636,9 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   for (const file of currentFiles) {
     for (const gap of file.gaps) if (!recPkgGaps.includes(gap)) recPkgGaps.push(gap);
   }
-  let recPkgLabel = '纯代码复核（未声明交付包文件）';
-  let recPkgBasis = '本项目/任务未指定打包产物清单，允许仅核对冻结提交与源码树。';
+  let recPkgLabel = selectionGap ?? '纯代码复核（未声明交付包文件）';
+  let recPkgBasis = selectionGap ? '请先核对任务、轮次和交付来源。'
+    : '本项目/任务未指定打包产物清单，允许仅核对冻结提交与源码树。';
   if (hasDeclaration) {
     const count = preferred.files.length;
     recPkgLabel = preferred.key
@@ -656,12 +655,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
 
   // 7. Delivered vs Now comparison (including history rewrite check!)
   let deliveredVsNow: DeliveredVsNowComparison | null = null;
-  const deliveredOidRaw =
-    latestCandidate?.handoffCommit ??
-    latestCandidate?.frozenCodeCommit ??
-    primaryManifest?.handoffCommit ??
-    primaryManifest?.frozenCodeCommit ??
-    null;
+  const deliveredOidRaw = delivery?.handoffCommit ?? delivery?.frozenCodeCommit ?? null;
 
   if (deliveredOidRaw && allowGit && primaryDirs.isGitRepo && !primaryDirs.error && repoInstanceId) {
     const resolvedDel = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, deliveredOidRaw);
@@ -689,7 +683,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       );
       const historyRewritten = stillAncestor === false;
       const codeSub = cmp.scopedTrees.find((s) => s.subpath === 'client' || s.subpath === 'experiments');
-      const driftCount = activeDeliveries.filter(
+      const driftCount = currentFiles.filter(
         (d) => d.reviewStatus === 'mismatch' || d.reviewStatus === 'missing_in_authorized_trees',
       ).length;
 
@@ -790,43 +784,22 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     };
   }
 
-  // Owner decision axis
-  const manifestDec = latestCandidate?.ownerDecision ?? primaryManifest?.ownerDecision ?? null;
-  const aStage = latestProjectSnapshot?.overview.stage;
-  let ownerDecisionAxis: DeliveryStatusAxes['ownerDecision'];
-  if (manifestDec) {
-    ownerDecisionAxis = {
-      status: manifestDec.status,
-      detail: `${manifestDec.status} · 责任人 ${manifestDec.owner ?? '未署名'}${manifestDec.decidedAt ? ` (${manifestDec.decidedAt})` : ''}${manifestDec.scopeNote ? ` · 范围：${manifestDec.scopeNote}` : ''}`,
-      epistemic: 'project_record',
-    };
-  } else if (aStage?.status === 'limited_scope') {
-    ownerDecisionAxis = {
-      status: 'accepted_limited',
-      detail: `依据项目交接：${aStage.title}（${aStage.projectWording}）。`,
-      epistemic: 'project_record',
-    };
-  } else if (aStage?.status === 'passed') {
-    ownerDecisionAxis = {
-      status: 'accepted',
-      detail: `依据项目权威记录：${aStage.title}（${aStage.projectWording}）。`,
-      epistemic: 'project_record',
-    };
-  } else if (aStage?.status === 'rejected') {
-    ownerDecisionAxis = {
-      status: 'rejected',
-      detail: `依据项目交接：${aStage.title}（已退回）。`,
-      epistemic: 'project_record',
-    };
-  } else {
-    ownerDecisionAxis = {
-      status: 'undecided',
-      detail: aStage
-        ? `当前阶段「${aStage.title}」尚未完成负责人最终接受（不自动代签）。`
-        : '尚无负责人接受依据（不自动代签）。',
-      epistemic: 'project_record',
-    };
-  }
+  // Stage progress, test verdicts and decisions on other candidates cannot
+  // establish the owner's decision for this delivery.
+  const decision = delivery?.ownerDecision;
+  const ownerDecisionAxis: DeliveryStatusAxes['ownerDecision'] = decision ? {
+    status: decision.status,
+    detail: [
+      decision.status, `责任人 ${decision.owner ?? '未署名'}`,
+      decision.decidedAt, decision.scopeNote && `范围：${decision.scopeNote}`,
+      decision.expiresAt && `有效期至 ${decision.expiresAt}`,
+    ].filter(Boolean).join(' · '),
+    epistemic: 'project_record',
+  } : {
+    status: 'undecided',
+    detail: '未见当前交付对象的明确负责人裁决，请核对本轮候选或清单。',
+    epistemic: 'unknown',
+  };
 
   // Remote verification axis
   const remoteTargetOid = mainlineOid ?? viewingSample?.headOid ?? null;
@@ -961,7 +934,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       minimalAction: '在「采集审计与备份」中创建并校验一次本机一致性备份。',
     });
   }
-  for (const d of activeDeliveries) {
+  for (const d of currentFiles) {
     if (d.reviewStatus === 'mismatch') {
       gaps.push({
         id: `artifact-mismatch:${d.artifact.id}`,
@@ -1084,10 +1057,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     targetCodeCommit && allowGit && primaryDirs.isGitRepo && !primaryDirs.error
       ? resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, targetCodeCommit)
       : null;
-  const recommendedVerifyCodeOid =
-    (resolvedTargetCode && resolvedTargetCode.ok ? resolvedTargetCode.oid : null) ??
-    viewingSample?.headOid ??
-    null;
+  const recommendedVerifyCodeOid = resolvedTargetCode?.ok ? resolvedTargetCode.oid : null;
 
   const verifiedDigests: SanitizedHandoffLocator['verifiedDigests'] = [];
   for (const d of currentFiles) {
@@ -1105,10 +1075,11 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   }
 
   const locatorGaps = [...new Set([...recPkgGaps, ...gaps.filter((g) => g.severity !== 'info').map((g) => g.title)])].slice(0, 6);
-  const taskKey = primaryTask?.projectTaskKey ?? primaryManifest?.taskId ?? latestProjectSnapshot?.overview.stage.stageId ?? null;
-  const roundLabel = primaryTask?.roundLabel ?? latestCandidate?.roundLabel ?? primaryManifest?.roundLabel ?? null;
-  const candLabel = latestCandidate?.candidateLabel ?? primaryManifest?.candidateLabel ?? null;
-  const revLabel = latestCandidate?.revisionLabel ?? primaryManifest?.revisionLabel ?? null;
+  const taskKey = primaryTask?.projectTaskKey ?? primaryManifest?.taskId ??
+    (delivery || selectionGap ? null : latestProjectSnapshot?.overview.stage.stageId ?? null);
+  const roundLabel = primaryTask?.roundLabel ?? delivery?.roundLabel ?? null;
+  const candLabel = delivery?.candidateLabel ?? null;
+  const revLabel = delivery?.revisionLabel ?? null;
   const locatorAlias = recPkgType === 'none' ? null : scrubPrivatePaths(
     recPkgWorktreeAlias ??
       worktrees.find((w) => w.worktreeKey === (formalWriterWorktreeKey ?? viewingWorktreeKey))?.alias ??
@@ -1158,6 +1129,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   // 12. 30-second first-screen summary!
   const minimalGaps = [...new Set([...gaps.map((g) => g.title), ...recPkgGaps])].slice(0, 8);
   const nextUserDecisions: string[] = [];
+  if (selectionGap) nextUserDecisions.push('核对当前任务的轮次及对应候选，确认交付来源。');
   if (formalWriterConflict) {
     nextUserDecisions.push('解决双正式写入者冲突（停写其一或纠正任务关联）。');
   }
@@ -1191,7 +1163,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     ? `${latestCandidate.candidateLabel}${latestCandidate.revisionLabel ? ' ' + latestCandidate.revisionLabel : ''} · 冻结代码 ${latestCandidate.frozenCodeCommit?.slice(0, 7) ?? '未记'} · ${deliveredVsNow?.summary ?? '待对比'}`
     : primaryManifest
       ? `${[primaryManifest.taskId, primaryManifest.candidateLabel, primaryManifest.revisionLabel].filter(Boolean).join(' ') || primaryManifest.sourcePath} · 代码 ${primaryManifest.frozenCodeCommit?.slice(0, 7) ?? '未记'}`
-      : '尚未冻结候选或加载交付清单（可在下方冻结候选或指定清单）。';
+      : selectionGap ?? '尚未冻结候选或加载交付清单。';
 
   const overview: ProjectWorktreeOverview = {
     sampledAt,
@@ -1277,8 +1249,12 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       d: w.workingCopy.statusDigest,
       m: w.vsMainline?.directionSummary ?? null,
     })),
+    // Include stable source records, not sampling times or synthetic run timestamps.
+    parsedSources,
+    targetCodeCommit,
+    handoffLocator,
+    ownerDecisionAxis,
     recommended: overview.primarySummary.recommendedVerifyPackage,
-    manifestWarnings: parsedSources.filter((s) => s.warnings.length).map((s) => [s.sourcePath, s.warnings]),
     currentFiles: currentFiles.map((d) => artifactKey(d.artifact)),
     deliveries: deliveries.map((d) => ({
       identity: artifactKey(d.artifact),
@@ -1286,11 +1262,8 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       r: d.reviewStatus,
       c: d.diskChecks.map((x) => [x.worktreeKey, x.status, x.actualSha256]),
     })),
-    tasks: tasks.map((t) => [t.taskId, t.status, t.formalWriterWorktreeKey, t.formalWriterStopped, t.updatedAt]),
-    bindings: bindings.map((b) => [b.id, b.active, b.action, b.worktreeKey, b.commitOid]),
-    candidates: candidates.map((c) => [c.candidateId, c.frozenCodeCommit, c.handoffCommit, c.updatedAt]),
-    runs: aggregatedRuns.normalized.map((r) => [r.runId, r.batchId, r.contentSha256, r.importCount, r.conflictFlag]),
-    receipts: allReceipts.map((r) => [r.id, r.targetRef, r.fullOid]),
+    tasks, bindings, candidates, runs,
+    receipts: allReceipts,
     perms: overview.permissionsSnapshot,
   };
   const fingerprint = sha256(JSON.stringify(fpPayload));

@@ -3828,7 +3828,7 @@ export class TraceDeskStore {
 
   listCandidates(workspaceId: string): ProjectCandidateRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM project_candidates WHERE workspace_id = ? ORDER BY created_at DESC')
+      .prepare('SELECT * FROM project_candidates WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC')
       .all(workspaceId) as Record<string, unknown>[];
     return rows.map((r) => this.mapCandidate(r));
   }

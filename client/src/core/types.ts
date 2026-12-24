@@ -1,7 +1,7 @@
 export const SCHEMA_VERSION = 3;
 export const EVALUATOR_VERSION = 'p1-eval-v1';
 export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v2';
-export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v2';
+export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v3';
 export const SCOPE_VERSION = 'p1-scope-v1';
 export const PROJECT_SCOPE_VERSION = 'p2.1a-scope-v1';
 

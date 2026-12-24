@@ -730,7 +730,7 @@ export function aggregateDeliveryRuns(runs: DeliveryRunRecord[]): {
     }
     uniqueRunCount += 1;
     totalForwardCount += Math.max(forwarders.size, imports);
-    if (!first.worktreeReusePermitted && /跨树|cross-worktree/i.test(first.scopeNote)) {
+    if (group.some(missingCrossTreePermission)) {
       unpermittedCrossTreeCount += 1;
     }
     normalized.push({
@@ -750,6 +750,10 @@ export function aggregateDeliveryRuns(runs: DeliveryRunRecord[]): {
     unpermittedCrossTreeCount,
     normalized,
   };
+}
+
+export function missingCrossTreePermission(run: DeliveryRunRecord): boolean {
+  return !run.worktreeReusePermitted && /跨树|cross-worktree/i.test(run.scopeNote);
 }
 
 export type VerifyWorktreeTarget = {

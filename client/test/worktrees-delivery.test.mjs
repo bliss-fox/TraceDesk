@@ -500,6 +500,134 @@ test('项目约定 · 纯文件模式的工作树核对不打开未授权的 Git
   assert.equal(result.worktrees[0].branch, null);
 });
 
+function makeDecisionFixture(t) {
+  const { store, reconciler } = makeStoreEnv(t);
+  const tmp = createTempWorkspaceRoot('td-decision-');
+  t.after(() => tmp.dispose());
+  writeFiles(tmp.base, { 'STATUS.md': '# Status', 'pkg.bin': 'sample' });
+  const { workspaceId: id } = store.authorizeProjectWorkspace({
+    rootPath: tmp.base, label: 'Decision', sourceClass: 'synthetic_sample', profile: 'generic',
+    allowedPaths: ['STATUS.md'], permissions: { allowRetainHistory: true, allowGit: false },
+  });
+  const check = () => reconciler.reconcileWorktreeNow(id, 'manual').snapshot;
+  const artifact = { id: 'pkg', label: 'B only', role: 'binary', packageType: 'test_build',
+    relativePath: 'pkg.bin', expectedSha256: sha256Hex('sample') };
+  const write = (patch, path = 'b.json') => writeFiles(tmp.base, { [path]: JSON.stringify({
+    kind: 'tracedesk-delivery-manifest', schemaVersion: 1, taskId: 'B', round: 'R1',
+    candidate: 'C-B', revision: 'rev1', artifacts: [artifact], ...patch,
+  }) });
+  store.saveWorktreeConfig(id, { allowDeliveryFiles: true, deliveryManifestPaths: ['b.json'] });
+  return { id, store, check, write, artifact };
+}
+
+test('裁决快照 · 只改决定、范围或修订也要追加，重复刷新不增加记录', (t) => {
+  const { id, store, check, write } = makeDecisionFixture(t);
+  const statuses = ['accepted', 'rejected', 'rejected', 'rejected', 'undecided'];
+  for (const [i, status] of statuses.entries()) {
+    const revision = i >= 3 ? 'rev2' : 'rev1';
+    const scopeNote = i >= 2 ? 'current scope' : 'old scope';
+    write({ revision, ownerDecision: i === 4 ? null : { status, scopeNote } });
+    const result = check();
+    assert.equal(result.overview.statusAxes.ownerDecision.status, status);
+    if (i !== 4) assert.ok(result.overview.statusAxes.ownerDecision.detail.includes(scopeNote));
+    assert.equal(result.overview.handoffLocator.revisionLabel, revision);
+    assert.equal(check().id, result.id);
+  }
+  assert.deepEqual(store.listWorktreeSnapshots(id).map((s) => s.overview.statusAxes.ownerDecision.status), statuses);
+});
+
+test('裁决归属 · 只采用当前任务本轮清单，未匹配的包与运行保留在历史明细', (t) => {
+  const { store, id, check, write, artifact } = makeDecisionFixture(t);
+  write({ ownerDecision: { status: 'accepted' }, runs: [{
+    runId: 'run-b', batchId: 'batch-b', loadedArtifacts: [artifact.expectedSha256], verdict: 'pass',
+  }] });
+  const current = store.createTask(id, {
+    projectTaskKey: 'A', title: 'A', deliveryGoal: 'A only', roundLabel: 'R2', formalWriterWorktreeKey: 'primary',
+  });
+  const unmatched = check().overview;
+  assert.equal(unmatched.handoffLocator.taskKey, 'A');
+  assert.equal(unmatched.handoffLocator.roundLabel, 'R2');
+  assert.equal(unmatched.handoffLocator.candidateLabel, null);
+  assert.equal(unmatched.handoffLocator.packageType, 'none');
+  assert.deepEqual(unmatched.handoffLocator.verifiedDigests, []);
+  assert.equal(unmatched.statusAxes.ownerDecision.status, 'undecided');
+  assert.equal(unmatched.deliveries.length, 1);
+  assert.equal(unmatched.runsSummary.uniqueRunCount, 1);
+  assert.ok(unmatched.gaps.some((g) => g.id === 'delivery:unmatched'));
+
+  store.saveWorktreeConfig(id, { deliveryManifestPaths: ['b.json', 'a.json'] });
+  const patch = { taskId: 'A', candidate: 'C-A', artifacts: [{ ...artifact, label: 'A only' }],
+    ownerDecision: { status: 'accepted_limited', scopeNote: 'Windows only' } };
+  for (const round of [null, 'R1']) {
+    write({ ...patch, round }, 'a.json');
+    assert.equal(check().overview.handoffLocator.candidateLabel, null);
+  }
+  write({ ...patch, round: 'R2' }, 'a.json');
+  const matched = check().overview;
+  assert.equal(matched.statusAxes.ownerDecision.status, 'accepted_limited');
+  assert.match(matched.statusAxes.ownerDecision.detail, /Windows only/);
+  assert.equal(matched.handoffLocator.candidateLabel, 'C-A');
+  assert.equal(matched.handoffLocator.verifiedDigests[0].label, 'A only');
+  assert.equal(matched.deliveries[0].loadedRecordStatus, 'unrecorded');
+  assert.equal(matched.runsSummary.uniqueRunCount, 1);
+
+  const frozen = { taskId: current.taskId, roundLabel: 'R2', candidateLabel: 'frozen-A', revisionLabel: 'rev3' };
+  store.freezeCandidate(id, frozen);
+  const other = store.createTask(id, { projectTaskKey: 'B', title: 'B', deliveryGoal: 'B only', roundLabel: 'R1' });
+  store.freezeCandidate(id, { ...frozen, taskId: other.taskId, roundLabel: 'R1', candidateLabel: 'other-task',
+    artifacts: [artifact], ownerDecision: { status: 'accepted' } });
+  store.freezeCandidate(id, { ...frozen, roundLabel: 'R1', candidateLabel: 'old-round', artifacts: [artifact] });
+  const selected = check().overview;
+  assert.equal(selected.handoffLocator.candidateLabel, 'frozen-A');
+  assert.equal(selected.handoffLocator.revisionLabel, 'rev3');
+  assert.equal(selected.handoffLocator.packageType, 'code_only');
+  assert.equal(selected.statusAxes.ownerDecision.status, 'undecided');
+  assert.equal(selected.deliveries.length, 1);
+
+  store.freezeCandidate(id, { ...frozen, revisionLabel: 'rev4', artifacts: [{ ...artifact, label: 'A rev4' }],
+    ownerDecision: { status: 'reverify', scopeNote: 'recheck A rev4' } });
+  const revised = check().overview;
+  assert.equal(revised.handoffLocator.revisionLabel, 'rev4');
+  assert.equal(revised.handoffLocator.verifiedDigests[0].label, 'A rev4');
+  assert.equal(revised.statusAxes.ownerDecision.status, 'reverify');
+  assert.equal(revised.deliveries[0].loadedRecordStatus, 'unrecorded');
+});
+
+test('裁决归属 · 同一运行被两份清单转交时，按当前清单核对跨树复用许可', (t) => {
+  const { store, id, check, write, artifact } = makeDecisionFixture(t);
+  store.createTask(id, { projectTaskKey: 'A', title: 'A', roundLabel: 'R2', deliveryGoal: 'A' });
+  const run = { runId: 'run', batchId: 'batch', contentSha256: sha256Hex('one run'),
+    loadedArtifacts: [artifact.expectedSha256], verdict: 'pass' };
+  write({ runs: [run] });
+  for (const allowed of [false, true]) {
+    write({ taskId: 'A', round: 'R2', candidate: 'C-A',
+      runs: [{ ...run, scopeNote: '跨树', worktreeReusePermitted: allowed }] }, 'a.json');
+    for (const deliveryManifestPaths of [['b.json', 'a.json'], ['a.json', 'b.json']]) {
+      store.saveWorktreeConfig(id, { deliveryManifestPaths });
+      const { overview } = check();
+      assert.equal(overview.runsSummary.uniqueRunCount, 1);
+      assert.equal(overview.runsSummary.unpermittedCrossTreeCount, allowed ? 0 : 1);
+      assert.equal(overview.deliveries[0].loadedRecordStatus, allowed ? 'verified' : 'unrecorded');
+    }
+  }
+});
+
+test('裁决归属 · 无法唯一关联的清单不按文件顺序或同名任务猜测', (t) => {
+  const { store, id, check, write } = makeDecisionFixture(t);
+  const task = { projectTaskKey: 'B', title: 'B', roundLabel: 'R1', deliveryGoal: 'same name' };
+  const first = store.createTask(id, { ...task, formalWriterWorktreeKey: 'primary' });
+  write({ ownerDecision: { status: 'accepted' } });
+  write({ revision: 'rev2', ownerDecision: { status: 'rejected' } }, 'second.json');
+  store.saveWorktreeConfig(id, { deliveryManifestPaths: ['b.json', 'second.json'] });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'undecided');
+  store.saveWorktreeConfig(id, { deliveryManifestPaths: ['b.json'] });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'accepted');
+  store.createTask(id, task);
+  assert.equal(check().overview.handoffLocator.packageType, 'none');
+  write({ taskId: first.taskId, ownerDecision: { status: 'rejected' } });
+  assert.equal(check().overview.statusAxes.ownerDecision.status, 'rejected');
+});
+
 test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保留原记录', (t) => {
   const { store, dbPath, reconciler } = makeStoreEnv(t);
   const tmp = createTempWorkspaceRoot('td-b-upgrade-');
@@ -518,7 +646,7 @@ test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保�
     db.exec(`
       UPDATE project_snapshots SET evaluator_version = 'p2.1b-eval-v1',
         overview_json = json_set(overview_json, '$.stage.summary', '旧判断');
-      UPDATE project_worktree_snapshots SET evaluator_version = 'p2.1b-wt-v1',
+      UPDATE project_worktree_snapshots SET evaluator_version = 'p2.1b-wt-v2',
         overview_json = json_set(overview_json, '$.primarySummary.recommendedVerifyPackage.label', '旧推荐');
     `);
   } finally {
@@ -529,7 +657,7 @@ test('升级修复前的 B 快照 · 材料不变也各追加一次重评，保�
   const project = store.listProjectSnapshots(workspaceId);
   const trees = store.listWorktreeSnapshots(workspaceId);
   assert.deepEqual(project.map((s) => s.evaluatorVersion), ['p2.1b-eval-v1', PROJECT_EVALUATOR_VERSION]);
-  assert.deepEqual(trees.map((s) => s.evaluatorVersion), ['p2.1b-wt-v1', WORKTREE_EVALUATOR_VERSION]);
+  assert.deepEqual(trees.map((s) => s.evaluatorVersion), ['p2.1b-wt-v2', WORKTREE_EVALUATOR_VERSION]);
   assert.equal(project[0].overview.stage.summary, '旧判断');
   assert.equal(project[1].overview.stage.status, 'in_progress');
   assert.equal(trees[0].overview.primarySummary.recommendedVerifyPackage.label, '旧推荐');
@@ -625,6 +753,8 @@ test('P2B-04 · Scenario D（ReplayDelta 一树形态）：三版同 experiments
   const aSnap = store.listProjectSnapshots(ws.workspaceId).at(-1);
   assert.equal(aSnap.overview.currentTasks.length, 0);
   assert.equal(aSnap.overview.nextSteps[0].kind, 'optional_suggestion');
+  assert.equal(snap.overview.statusAxes.ownerDecision.status, 'undecided');
+  assert.equal(snap.overview.statusAxes.ownerDecision.epistemic, 'unknown');
 
   // Positive control: once user explicitly starts a single task with multiple contrasts, it tracks cleanly!
   const started = store.createTask(ws.workspaceId, {

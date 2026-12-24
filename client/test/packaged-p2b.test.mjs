@@ -24,6 +24,7 @@ import {
   writeFiles,
 } from './p2b-expectations.mjs';
 import { PROJECT_EVALUATOR_VERSION } from '../dist/core/types.js';
+import { buildSyntheticReplayDeltaFiles } from './p2-expectations.mjs';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const packagedExe =
@@ -147,6 +148,62 @@ class PackagedP2BHarness {
     }
   }
 }
+
+test('P2BPKG-04 · 建议不代签，清单退回立即更新，跨任务不能沿用旧包', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'td-p2bpkg-04-'));
+  const rootPath = join(tmp, 'sample');
+  const dataDir = join(tmp, 'data');
+  let app = new PackagedP2BHarness(dataDir);
+  t.after(async () => {
+    await app.quitAndWait();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
+  });
+  writeFiles(rootPath, { ...buildSyntheticReplayDeltaFiles(), 'pkg.bin': 'sample' });
+  await app.start();
+  const preview = await app.call('previewProjectScope', { rootPath });
+  const auth = await app.call('authorizeProjectWorkspace', {
+    rootPath, label: 'Decision', sourceClass: 'synthetic_sample', profile: 'replaydelta',
+    allowedPaths: preview.proposedAllowedPaths, permissions: { allowGit: false, allowRetainHistory: true },
+  });
+  const workspaceId = auth.workspace.workspaceId;
+  const check = () => app.call('reconcileWorktrees', { workspaceId });
+  const expectDecision = async (status) => {
+    const snap = await check();
+    assert.equal(snap.overview.statusAxes.ownerDecision.status, status);
+    await waitUntil(async () => (await app.call('inspectRenderer')).bodyTextSample.includes(`负责人：${status}`));
+    return snap;
+  };
+  await expectDecision('undecided');
+  const setDecision = (status) => writeFiles(rootPath, { 'manifest.json': JSON.stringify({
+    kind: 'tracedesk-delivery-manifest', schemaVersion: 1, taskId: 'B', round: 'R1',
+    candidate: 'C-B', revision: 'rev1', ownerDecision: { status, owner: 'sample' },
+    artifacts: [{ packageType: 'test_build', relativePath: 'pkg.bin', expectedSha256: sha256Hex('sample') }],
+  }) });
+  setDecision('accepted');
+  await app.call('saveWorktreeConfig', {
+    workspaceId, allowDeliveryFiles: true, deliveryManifestPaths: ['manifest.json'],
+  });
+  const accepted = await expectDecision('accepted');
+  setDecision('rejected');
+  const rejected = await expectDecision('rejected');
+  assert.notEqual(rejected.id, accepted.id);
+  await app.quitAndWait();
+  app = new PackagedP2BHarness(dataDir);
+  await app.start();
+  assert.equal((await expectDecision('rejected')).id, rejected.id);
+  const snaps = await app.call('listWorktreeSnapshots', { workspaceId });
+  assert.equal(snaps.find((s) => s.id === accepted.id).overview.statusAxes.ownerDecision.status, 'accepted');
+
+  await app.call('createTask', {
+    workspaceId, projectTaskKey: 'A', title: 'A', deliveryGoal: 'A only',
+    roundLabel: 'R2', formalWriterWorktreeKey: 'primary',
+  });
+  const { overview } = await expectDecision('undecided');
+  assert.equal(overview.handoffLocator.taskKey, 'A');
+  assert.equal(overview.handoffLocator.candidateLabel, null);
+  assert.equal(overview.handoffLocator.packageType, 'none');
+  assert.deepEqual(overview.handoffLocator.verifiedDigests, []);
+});
 
 test('P2BPKG-01 · 离线打包端到端：主树找实施树测试包、正式/测试分列、SHA-256 反查、双写入冲突与换手、30秒界面与冷重启', async (t) => {
   assert.ok(existsSync(packagedExe), `missing P2.1-B test build at ${packagedExe}`);
