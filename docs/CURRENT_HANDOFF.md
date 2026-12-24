@@ -4,32 +4,30 @@
 
 ## 当前状态
 
-- 当前状态：P2.1-B 开发中。本轮修复负责人裁决刷新、任务与交付归属、阶段建议误作裁决三项问题。负责人尚未作阶段验收决定。
-- 本地修复分支 `codex/p2-1-b-decision-scope` 基于 `main` 的 `e67b8c426acf0c23dfe5d89b26f9e91225946b08`。开工核对时本地、远端主线均为这个提交。上轮代码 `b044604` 和原有实测包见[上轮交接](https://github.com/bliss-fox/TraceDesk/blob/e67b8c426acf0c23dfe5d89b26f9e91225946b08/docs/CURRENT_HANDOFF.md)。
-- 负责人授权验证并提交到本地 `main`。本次交接与长期记忆在代码提交后另行提交。隔离副本、下列代码提交与交接版本的 `client/` 目录 Git 树均为 `d7b366f18794131f09358005c85efd4de14bcabf`。
+- 当前状态：P2.1-B 开发中。负责人尚未作阶段验收决定。
+- 本地任务分支 `codex/p2-1-b-delivery-review` 从主线 `cdfe907d7fb6c4b25619dccddbf13333c6ff6768` 开始。[上轮交接](https://github.com/bliss-fox/TraceDesk/blob/cdfe907d7fb6c4b25619dccddbf13333c6ff6768/docs/CURRENT_HANDOFF.md)保留上轮代码与实测包身份。
+- 负责人授权验证并提交到本地 `main`。代码提交和交接文档分开记录。隔离副本与代码提交的 `client/` 目录 Git 树均为 `0b9af0e022631a4831c07e4fdb706f06754ad3ff`。下列产物与测试记录仅在本机忽略目录 `client/out/p2.1-b-local-fixes/verify-tree-0b9af0e0/` 留存。
 
-## 依据与核对（对应代码 `1da73a94306d875d754bf9467648ef7a710a3b7b`）
+## 依据与核对（对应代码 `6d3b56542dbb0017fdf76d954f392858f45a0f5e`）
 
-- [工作树回归](../client/test/worktrees-delivery.test.mjs)先复现清单退回仍显示接受、当前任务借用其他任务候选和建议误作限定接受。工作树评估器升至 `p2.1b-wt-v3`，项目评估器仍为 `p2.1b-eval-v2`。保留旧快照，清单裁决、适用范围或修订变化后追加重评。
-- 按任务和轮次选取候选或唯一匹配清单。候选缺项时不借用其他来源填补。运行全局去重，实际加载证据按本次来源的复用许可核对。同一运行在两份清单中许可不同时，交换清单顺序不改变本轮核对结论。
-- [打包回归](../client/test/packaged-p2b.test.mjs)核对窗口文字、刷新、历史和冷启动。工作树页只在当前候选或清单有明确裁决时显示该决定。另用上轮真实测试包建立合成旧库，复现建议被显示为 `accepted_limited`。新包重开后为 `undecided`，旧记录仍可查，重复刷新和第二次重启均未新增重复记录。
-- 开发者在 Windows 隔离副本使用 Node.js 24.20.0 和 Electron 45.8.2 运行。两套类型检查通过。示例 31 项、客户端 43 项、打包测试 14 项通过，零跳过。包含公开固定版本和 P2.1-A 两套旧库升级。整包独立验收、原生交互、长测和私人项目未验。
-- 两包各 73 份文件，已逐项核对实测包与本机副本的 SHA-256。包与 `typecheck.log`、`examples.log`、`client.log`、`packages.log`、`upgrade.log` 仅在本机修复工作树的忽略目录 `client/out/p2.1-b-local-fixes/verify-tree-21d8820/` 保留。
+- [工作树回归](../client/test/worktrees-delivery.test.mjs)固定候选，分别以两棵工作树查看。主线是否已包含交付目标按冻结提交判定。工作树自身相对主线的差异另列。缺少提交对象时保持未知。
+- 加载摘要命中与运行裁决分别记录。阻断、未验和失败保留原结论。总览与反查使用同一正式依据和运行来源。重复转交保留各来源许可，内容、加载摘要或结论冲突时隔离。负责人接受决定到期后保留原文，提示重新确认。
+- 停写或移交时终止旧写入关联。项目交接按当前操作识别责任人，归档段落倒序不改变阶段关系。工作树评估器为 `p2.1b-wt-v4`，项目评估器为 `p2.1b-eval-v3`，旧快照保留并追加重评。
+- [打包回归](../client/test/packaged-p2b.test.mjs)通过测试桥在合成工作区操作实际窗口，核对反查、到期、冷启动和候选冻结。普通界面在“工作树与交付”中选择本地任务与轮次，输入候选名称、修订和完整提交号。这里只记录代码候选，包、运行和裁决须单独核对。
+- 开发者在 Windows 隔离副本用 Node.js 24.20.0 与 Electron 45.8.2 核对。两套类型检查通过。示例 31 项、客户端 50 项、打包测试 15 项通过，零跳过。两包各 73 份文件，已逐项核对本机副本与实测包的 SHA-256。合入前按相同检出方式重新构建，正式包和测试包归档中分别有 24 和 25 个应用文件与构建结果逐字节一致。未做整包独立验收、人工原生交互、长测或私人项目试用。
 
 | 产物 | 路径 | SHA-256 |
 | --- | --- | --- |
-| 本机正式包可执行文件（无测试桥） | `client/out/p2.1-b-local-fixes/verify-tree-21d8820/release/TraceDesk.exe` | `B0C2A3B6ED3F45D4A112623103AA8456DF166FA22FE38DF0E8439254FA1969A5` |
-| 本机正式包应用归档 | `client/out/p2.1-b-local-fixes/verify-tree-21d8820/release/resources/app.asar` | `7E4E639F63477F124F4EB1D3CB565D82B74D0104C6CBF69202A8411CCA38F02C` |
-| 测试包可执行文件（含测试桥） | `client/out/p2.1-b-local-fixes/verify-tree-21d8820/test-build/TraceDesk.exe` | `C4CDBA524C44FD04815E3C2BE65FE4FDCF460E98712D7B155E1975ECD7ED3565` |
-| 测试包应用归档 | `client/out/p2.1-b-local-fixes/verify-tree-21d8820/test-build/resources/app.asar` | `A8DC3D798610E2C02337212D93F8FBD1A69B183A73B422C7899210EAA041E13D` |
+| 本机正式包可执行文件（无测试桥） | `client/out/p2.1-b-local-fixes/verify-tree-0b9af0e0/release/TraceDesk.exe` | `91C3768B2034A8F2B70233D53D8819CDFFD65D65B59E6EAEE708B7ACD1A025C3` |
+| 本机正式包应用归档 | `client/out/p2.1-b-local-fixes/verify-tree-0b9af0e0/release/resources/app.asar` | `8545E4A7DEAAD4F72ADAC96C06C8D72CA81C9DA04F20A7CB893FA272BA3F1852` |
+| 测试包可执行文件（含测试桥） | `client/out/p2.1-b-local-fixes/verify-tree-0b9af0e0/test-build/TraceDesk.exe` | `54FC51450738E23F27E9D83E988E0A8D581E171E95F4008A8BC72FCAEC6EB6AD` |
+| 测试包应用归档 | `client/out/p2.1-b-local-fixes/verify-tree-0b9af0e0/test-build/resources/app.asar` | `2106ED486801448BC2FE55CF61DD1297DFAB92F01ECBE5B48A0E4D1EFC5EBF4B` |
 
 ## 下一项操作与停点
 
-1. 复核本地主线版本与下列待办，等待负责人安排阶段验收。
-2. 另行跟进正式依据切换后的反查、停写关联、交接自识别和普通界面的冻结候选入口。本轮未处理这四项。
-3. 补查跨树许可提醒计数。合成复验中，先把一条本树运行存入 SQLite，再从清单转交同一运行并标明跨树且未获复用许可。加载核对已排除这条证据，但全局缺许可计数仍为 0。两份清单之间的转交用例已覆盖，数据库与清单组合的提醒漏计仍待修复。
-4. 不推送远端或发布，保留任务分支和工作树。
-
+1. 下一责任角色为项目负责人。复核交付范围，决定何时冻结候选并安排独立复验。
+2. 交接中的代码提交号、目录树和本机实测包分别核对。合入本地主线不代表阶段验收或发布。
+3. 本次授权止于本地 `main`。保留任务分支和实测包，远端推送与发布另行安排。
 
 ## 已归档历史基线（P2.1-A 候选 #3 rev 3 · `95d83c4`）
 

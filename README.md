@@ -11,9 +11,9 @@ I’m designing a local-first engineering workbench. Months later, with a differ
 > **Ultimately, I want to make tools that help other people become creators too.**<br>
 > [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
 
-**现在可以从项目交接接着工作。** P2.1-A 候选 #3 rev 3 已按限定范围验收归档。本分支的 P2.1-B 正在开发。Windows 离线客户端先列出路径与文件元数据，确认后读取勾选的项目材料，展示阶段、下一步和原文依据。
+**现在可以从项目交接接着工作。** P2.1-A 候选 #3 rev 3 已按限定范围验收归档。本分支的 P2.1-B 正在开发。Windows 离线客户端先列出路径与文件元数据，确认后读取勾选的项目材料，展示阶段、下一步和原文依据。开发中的“工作树与交付”页可按任务和轮次冻结代码提交，单独核对交付包、运行和负责人决定。
 
-**Resume work from a project handoff.** P2.1-A candidate #3 rev 3 has been accepted and archived within its tested scope. P2.1-B is in development on this branch. The offline Windows client previews paths and file metadata. Once you confirm your selection, it reads the selected records to show the current stage, the next step and the sources behind them.
+**Resume work from a project handoff.** P2.1-A candidate #3 rev 3 has been accepted and archived within its tested scope. P2.1-B is in development on this branch. The offline Windows client previews paths and file metadata. Once you confirm your selection, it reads the selected records to show the current stage, the next step and the sources behind them. The worktrees and deliveries view under development lets you pin a commit for a task and round, then check packages, runs and owner decisions separately.
 
 **[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
 
