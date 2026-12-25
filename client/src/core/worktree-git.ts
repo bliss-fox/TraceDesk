@@ -73,6 +73,7 @@ export type ResolvedGitDirs = {
   adminId: string | null;
   isMainWorktree: boolean;
   overrideArgs: string[];
+  overrideConfigPairs: [string, string][];
   error: string | null;
 };
 
@@ -91,6 +92,7 @@ export function resolveSafeGitDirs(realRootPath: string): ResolvedGitDirs {
     adminId: null,
     isMainWorktree: false,
     overrideArgs: [],
+    overrideConfigPairs: [],
     error: null,
   };
 
@@ -100,6 +102,20 @@ export function resolveSafeGitDirs(realRootPath: string): ResolvedGitDirs {
   }
   if (isPathStrictlyInside(realRootPath, gitExe)) {
     return { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' };
+  }
+
+  try {
+    const dotGitSt = lstatSync(join(realRootPath, '.git'));
+    if (dotGitSt.isSymbolicLink()) {
+      return {
+        ...empty,
+        isGitRepo: true,
+        worktreeRoot: realRootPath,
+        error: 'git_admin_dir_symlink_rejected',
+      };
+    }
+  } catch {
+    // `.git` may not exist in non-git directories
   }
 
   const gitEnv = buildSafeGitEnv();
@@ -194,8 +210,21 @@ export function resolveSafeGitDirs(realRootPath: string): ResolvedGitDirs {
     adminId,
     isMainWorktree,
     overrideArgs: safety.overrideArgs,
+    overrideConfigPairs: safety.overrideConfigPairs,
     error: null,
   };
+}
+
+function pairsFromOverrideArgs(overrideArgs: string[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (let i = 0; i + 1 < overrideArgs.length; i += 2) {
+    if (overrideArgs[i] !== '-c') continue;
+    const eq = overrideArgs[i + 1].indexOf('=');
+    if (eq > 0) {
+      pairs.push([overrideArgs[i + 1].slice(0, eq), overrideArgs[i + 1].slice(eq + 1)]);
+    }
+  }
+  return pairs;
 }
 
 function execSafeGitText(
@@ -211,7 +240,7 @@ function execSafeGitText(
   try {
     const stdout = execFileSync(gitExe, [...BASE_SAFE_GIT_ARGS, ...overrideArgs, ...args], {
       cwd: realRootPath,
-      env: buildSafeGitEnv(),
+      env: buildSafeGitEnv(pairsFromOverrideArgs(overrideArgs)),
       encoding: 'utf8',
       windowsHide: true,
       timeout,
@@ -1086,7 +1115,7 @@ export function inspectAuthorizedWorktree(input: {
       ],
       {
         cwd: entry.realRootPath,
-        env: buildSafeGitEnv(),
+        env: buildSafeGitEnv(dirs.overrideConfigPairs),
         windowsHide: true,
         timeout: 4000,
         maxBuffer: 4 * 1024 * 1024,
@@ -1265,6 +1294,7 @@ export function validateSiblingWorktreeCandidate(
   rootPath: string;
   realRootPath: string;
   isGitRepo: boolean;
+  isMainWorktree: boolean;
   repoInstanceId: string | null;
   adminId: string | null;
   sameRepoInstance: boolean;
@@ -1280,6 +1310,7 @@ export function validateSiblingWorktreeCandidate(
       rootPath,
       realRootPath,
       isGitRepo: false,
+      isMainWorktree: false,
       repoInstanceId: null,
       adminId: null,
       sameRepoInstance: false,
@@ -1301,6 +1332,7 @@ export function validateSiblingWorktreeCandidate(
     rootPath,
     realRootPath,
     isGitRepo: true,
+    isMainWorktree: dirs.isMainWorktree,
     repoInstanceId: dirs.repoInstanceId,
     adminId: dirs.adminId,
     sameRepoInstance,

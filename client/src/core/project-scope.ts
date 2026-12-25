@@ -50,7 +50,15 @@ export function validateProjectAllowedPaths(paths: string[]): string[] {
   if (!Array.isArray(paths)) {
     throw new ScopeSecurityError('invalid_allowed_paths', '允许读取的文件清单格式无效');
   }
-  const unique = [...new Set(paths.map((p) => normalizeRelativePath(p)))];
+  const seen = new Map<string, string>();
+  for (const raw of paths) {
+    const norm = normalizeRelativePath(raw);
+    const dedupKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
+    if (!seen.has(dedupKey)) {
+      seen.set(dedupKey, norm);
+    }
+  }
+  const unique = [...seen.values()];
   if (unique.length > MAX_ALLOWED_PROJECT_PATHS) {
     throw new ScopeSecurityError(
       'too_many_project_paths',

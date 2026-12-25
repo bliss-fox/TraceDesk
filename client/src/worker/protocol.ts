@@ -32,6 +32,7 @@ import type {
   ProjectWorktreeConfig,
   ProjectWorktreeSnapshot,
   ReconcileResult,
+  RegistryWorktreeConstraint,
   RemoteVerificationReceipt,
   ReverseFileLookupResult,
   ReviewSnapshot,
@@ -263,6 +264,7 @@ export type WorkerMethodMap = {
       roleHint?: WorktreeRoleHint;
       allowContentRead?: boolean;
       allowDeliveryFiles?: boolean;
+      registryConstraint?: RegistryWorktreeConstraint;
     };
     result: {
       config: ProjectWorktreeConfig;

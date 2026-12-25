@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   app,
@@ -80,8 +80,10 @@ const ownedSyntheticFixtures: SyntheticFixture[] = [];
 const distRoot = resolve(__dirname, '..');
 const workerEntryPath = join(distRoot, 'worker', 'index.js');
 const preloadPath = join(distRoot, 'preload', 'index.js');
-const rendererHtmlPath = join(distRoot, 'renderer', 'index.html');
+const rendererDirPath = join(distRoot, 'renderer');
+const rendererHtmlPath = join(rendererDirPath, 'index.html');
 const expectedRendererUrl = pathToFileURL(rendererHtmlPath).toString();
+const allowedRendererDirUrl = pathToFileURL(rendererDirPath + sep).toString();
 
 const STRICT_CSP = [
   "default-src 'self'",
@@ -234,12 +236,20 @@ async function openMainWindow(): Promise<BrowserWindow> {
     },
   });
 
-  // Block any navigation away from our bundled local page and deny popups.
+  // Block any navigation, redirects, webviews, or popups away from our bundled local page.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
     if (url !== expectedRendererUrl) {
       event.preventDefault();
     }
+  });
+  win.webContents.on('will-redirect', (event, url) => {
+    if (url !== expectedRendererUrl) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
   });
 
   win.on('closed', () => {
@@ -330,12 +340,29 @@ app.on('before-quit', (event) => {
 });
 
 app.whenReady().then(async () => {
-  // Block any outbound non-local network requests at the session layer in addition to CSP.
+  // Deny all browser runtime permission requests (camera, mic, geolocation, notifications, etc.).
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false);
+  });
+
+  // Block any outbound non-local network requests AND any file:// URL outside our bundled renderer dir (blocks UNC SMB leaks!).
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    const allowed =
-      details.url.startsWith('file://') ||
-      details.url.startsWith('data:') ||
-      details.url.startsWith('devtools://');
+    let allowed = false;
+    if (details.url.startsWith('data:') || details.url.startsWith('devtools://')) {
+      allowed = true;
+    } else if (details.url.startsWith('file://')) {
+      try {
+        const parsed = new URL(details.url);
+        if (parsed.hostname === '') {
+          const normUrl = process.platform === 'win32' ? parsed.href.toLowerCase() : parsed.href;
+          const normPrefix =
+            process.platform === 'win32' ? allowedRendererDirUrl.toLowerCase() : allowedRendererDirUrl;
+          allowed = normUrl.startsWith(normPrefix);
+        }
+      } catch {
+        allowed = false;
+      }
+    }
     callback({ cancel: !allowed });
   });
 

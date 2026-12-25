@@ -51,9 +51,22 @@ function observationGap(r: Run): string {
             : '';
 }
 
-// Identical repeated exports collapse. A reused ID with a changed body stays disputed.
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']';
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return '{' + entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',') + '}';
+}
+
+// Identical repeated exports collapse regardless of JSON key order. A reused ID with a changed body stays disputed.
 export function merge(known: Run[], incoming: Run[]): Run[] {
-  return [...new Map([...known, ...incoming].map((r) => [JSON.stringify(r), r])).values()];
+  return [...new Map([...known, ...incoming].map((r) => [canonicalJson(r), r])).values()];
 }
 
 export function evaluate(frame: Frame, history: Run[], historicalConflict: boolean): Finding {

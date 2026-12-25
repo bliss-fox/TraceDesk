@@ -1,10 +1,11 @@
 import { existsSync, lstatSync, unwatchFile, watch, watchFile, type FSWatcher } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { readProjectScopeDoubleCheck } from './project-scope.js';
-import { inspectGitWorktree, readScopeDoubleCheck } from './scope.js';
+import { inspectGitWorktree, isPathStrictlyInside, readScopeDoubleCheck, verifyRootIntegrity } from './scope.js';
 import type { TraceDeskStore } from './store.js';
 import type { CheckVia, ReconcileResult, WorkspaceRecord } from './types.js';
 import { evaluateProjectWorktreeDoubleCheck } from './worktree-domain.js';
+import { resolveSafeGitDirs } from './worktree-git.js';
 
 export type ReconcilerOptions = {
   debounceMs?: number;
@@ -146,13 +147,95 @@ export class WorkspaceReconciler {
     }, slot.pollIntervalMs);
   }
 
-  private isSafeWatchDir(dirPath: string): boolean {
+  private isSafeWatchDir(dirPath: string, rootReal?: string): boolean {
     try {
+      if (rootReal && isPathStrictlyInside(rootReal, dirPath)) {
+        const rel = relative(rootReal, dirPath);
+        if (rel && rel !== '.') {
+          let cur = rootReal;
+          for (const seg of rel.split(sep).filter(Boolean)) {
+            cur = join(cur, seg);
+            const segSt = lstatSync(cur);
+            if (segSt.isSymbolicLink() || !segSt.isDirectory()) return false;
+          }
+          return true;
+        }
+      }
       const st = lstatSync(dirPath);
       return !st.isSymbolicLink() && st.isDirectory();
     } catch {
       return false;
     }
+  }
+
+  private collectExpectedWatchDirs(ws: WorkspaceRecord): { watchTargets: string[]; rootLevelFiles: string[] } {
+    const watchTargets: string[] = [];
+    const rootLevelFiles: string[] = [];
+    if (ws.workspaceKind === 'project_p2' && ws.projectScope) {
+      // Watch ONLY safe subdirectories containing approved relative paths & delivery manifests (never root itself, avoiding Windows EPERM).
+      const subDirs = new Set<string>();
+      const wtCfg = this.store.getWorktreeConfig(ws.workspaceId);
+      const trackedRelPaths = [
+        ...ws.projectScope.allowedPaths,
+        ...(wtCfg.allowDeliveryFiles ? wtCfg.deliveryManifestPaths : []),
+      ];
+      for (const rel of trackedRelPaths) {
+        const dirRel = dirname(rel);
+        if (dirRel && dirRel !== '.' && dirRel !== '/') {
+          subDirs.add(join(ws.realRootPath, dirRel));
+          const parentRel = dirname(dirRel);
+          if (parentRel && parentRel !== '.' && parentRel !== '/') {
+            subDirs.add(join(ws.realRootPath, parentRel));
+          }
+        } else {
+          // Fix L-3: Root-level approved files (e.g. STATUS.md) use non-locking stat watchFile so root directory isn't locked on Windows!
+          rootLevelFiles.push(join(ws.realRootPath, rel));
+        }
+      }
+      for (const d of subDirs) {
+        if (existsSync(d) && this.isSafeWatchDir(d, ws.realRootPath)) watchTargets.push(d);
+      }
+      if (ws.projectScope.permissions.allowGit) {
+        const wt = inspectGitWorktree(ws.realRootPath);
+        if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir) && this.isSafeWatchDir(wt.gitDir)) {
+          watchTargets.push(wt.gitDir);
+        }
+        // Watch ONLY gitDir of explicitly authorized sibling worktrees after verifying root integrity & repo identity!
+        for (const sib of wtCfg.authorizedWorktrees) {
+          if (sib.reauthRequired || !sib.allowContentRead) continue;
+          try {
+            verifyRootIntegrity(sib.rootPath, sib.realRootPath);
+            const sdirs = resolveSafeGitDirs(sib.realRootPath);
+            if (!sdirs.isGitRepo || sdirs.error || !sdirs.gitDir) continue;
+            if (sib.expectedRepoInstanceId && sdirs.repoInstanceId !== sib.expectedRepoInstanceId) continue;
+            if (sib.expectedAdminId && sdirs.adminId !== sib.expectedAdminId) continue;
+            if (existsSync(sdirs.gitDir) && this.isSafeWatchDir(sdirs.gitDir)) {
+              watchTargets.push(sdirs.gitDir);
+            }
+          } catch {
+            // ignore offline/changed sibling during watch attach; periodic timer & manual reconcile surface the error cleanly
+          }
+        }
+      }
+    } else {
+      for (const candidate of [
+        join(ws.realRootPath, 'Genesis'),
+        join(ws.realRootPath, 'ReplayDelta'),
+        join(ws.realRootPath, 'manifests'),
+      ]) {
+        if (existsSync(candidate) && this.isSafeWatchDir(candidate, ws.realRootPath)) {
+          watchTargets.push(candidate);
+        }
+      }
+      const wt = inspectGitWorktree(ws.realRootPath);
+      if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir) && this.isSafeWatchDir(wt.gitDir)) {
+        watchTargets.push(wt.gitDir);
+      }
+    }
+    return {
+      watchTargets: [...new Set(watchTargets)],
+      rootLevelFiles: [...new Set(rootLevelFiles)],
+    };
   }
 
   private attachWatchers(ws: WorkspaceRecord, slot: ActiveWatcherSlot): void {
@@ -174,62 +257,7 @@ export class WorkspaceReconciler {
     }
     slot.watchedRootFiles = [];
 
-    const watchTargets: string[] = [];
-    const rootLevelFiles: string[] = [];
-    if (ws.workspaceKind === 'project_p2' && ws.projectScope) {
-      // Watch ONLY safe subdirectories containing approved relative paths (never root itself, to avoid Windows EPERM on root rename).
-      const subDirs = new Set<string>();
-      for (const rel of ws.projectScope.allowedPaths) {
-        const dirRel = dirname(rel);
-        if (dirRel && dirRel !== '.' && dirRel !== '/') {
-          subDirs.add(join(ws.realRootPath, dirRel));
-          const parentRel = dirname(dirRel);
-          if (parentRel && parentRel !== '.' && parentRel !== '/') {
-            subDirs.add(join(ws.realRootPath, parentRel));
-          }
-        } else {
-          // Fix L-3: Root-level approved files (e.g. STATUS.md) use non-locking stat watchFile so root directory isn't locked on Windows!
-          rootLevelFiles.push(join(ws.realRootPath, rel));
-        }
-      }
-      for (const d of subDirs) {
-        if (existsSync(d)) watchTargets.push(d);
-      }
-      if (ws.projectScope.permissions.allowGit) {
-        const wt = inspectGitWorktree(ws.realRootPath);
-        if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
-          watchTargets.push(wt.gitDir);
-        }
-        // Watch ONLY gitDir of explicitly authorized sibling worktrees (never their root dir, avoiding Windows EPERM!)
-        const wtCfg = this.store.getWorktreeConfig(ws.workspaceId);
-        for (const sib of wtCfg.authorizedWorktrees) {
-          if (sib.reauthRequired || !sib.allowContentRead) continue;
-          try {
-            const swt = inspectGitWorktree(sib.realRootPath);
-            if (swt.isGitRepo && swt.gitDir && !swt.error && existsSync(swt.gitDir)) {
-              watchTargets.push(swt.gitDir);
-            }
-          } catch {
-            // ignore offline sibling during watch attach; periodic timer & manual reconcile still cover it
-          }
-        }
-      }
-    } else {
-      watchTargets.push(
-        join(ws.realRootPath, 'Genesis'),
-        join(ws.realRootPath, 'ReplayDelta'),
-      );
-      const manifestsDir = join(ws.realRootPath, 'manifests');
-      if (existsSync(manifestsDir)) {
-        watchTargets.push(manifestsDir);
-      }
-      const wt = inspectGitWorktree(ws.realRootPath);
-      if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir)) {
-        watchTargets.push(wt.gitDir);
-      }
-    }
-
-    const validTargets = [...new Set(watchTargets)].filter((d) => this.isSafeWatchDir(d));
+    const { watchTargets: validTargets, rootLevelFiles } = this.collectExpectedWatchDirs(ws);
     slot.expectedWatcherCount = validTargets.length;
 
     const onEvent = () => {
@@ -359,17 +387,19 @@ export class WorkspaceReconciler {
       result = this.store.applyReconcileRead(workspaceId, gen, via, outcome);
     }
 
-    // If any watchers died (error / offline dir) and workspace is readable again, re-attach watchers cleanly.
+    // Re-attach watchers ONLY if directory watchers died or newly created authorized subdirectories appeared (avoid thrashing root-file-only workspaces!).
     if (result.state === 'readable' && !result.discardedStaleGeneration) {
       const active = this.slots.get(workspaceId);
-      if (
-        active &&
-        active.notificationsEnabled &&
-        (active.watchers.length === 0 || active.watchers.length < active.expectedWatcherCount)
-      ) {
+      if (active && active.notificationsEnabled) {
         const refreshed = this.store.getWorkspace(workspaceId);
-        if (refreshed && !refreshed.revoked && !refreshed.paused) {
-          this.attachWatchers(refreshed, active);
+        if (refreshed && !refreshed.revoked && !refreshed.paused && !refreshed.reauthRequired) {
+          const { watchTargets } = this.collectExpectedWatchDirs(refreshed);
+          const needsReattach =
+            (active.expectedWatcherCount > 0 && active.watchers.length < active.expectedWatcherCount) ||
+            watchTargets.length > active.expectedWatcherCount;
+          if (needsReattach) {
+            this.attachWatchers(refreshed, active);
+          }
         }
       }
     }

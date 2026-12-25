@@ -167,15 +167,89 @@
     </div>`;
   }
 
+  const dirtyDraftsByWs = new Map<string, Map<string, string | boolean>>();
+
+  function getWsDrafts(wsId: string): Map<string, string | boolean> {
+    let m = dirtyDraftsByWs.get(wsId);
+    if (!m) {
+      m = new Map<string, string | boolean>();
+      dirtyDraftsByWs.set(wsId, m);
+    }
+    return m;
+  }
+
+  function clearFormDrafts(wsId: string, ids: string[]): void {
+    const m = dirtyDraftsByWs.get(wsId);
+    if (!m) return;
+    for (const id of ids) m.delete(id);
+  }
+
+  function captureActiveFocus(container: HTMLElement): { id: string; start: number | null; end: number | null } | null {
+    const ae = document.activeElement;
+    if (ae && container.contains(ae) && ae.id) {
+      const inp = ae as HTMLInputElement;
+      return {
+        id: ae.id,
+        start: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
+        end: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
+      };
+    }
+    return null;
+  }
+
+  function bindAndRestoreDrafts(
+    container: HTMLElement,
+    wsId: string,
+    prevFocus: { id: string; start: number | null; end: number | null } | null,
+  ): void {
+    const drafts = getWsDrafts(wsId);
+    container.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      'input[id], select[id], textarea[id]',
+    ).forEach((ctrl) => {
+      if (drafts.has(ctrl.id)) {
+        const saved = drafts.get(ctrl.id);
+        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
+          ctrl.checked = Boolean(saved);
+        } else {
+          ctrl.value = String(saved);
+        }
+      }
+      const record = () => {
+        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
+          drafts.set(ctrl.id, ctrl.checked);
+        } else {
+          drafts.set(ctrl.id, ctrl.value);
+        }
+      };
+      ctrl.addEventListener('input', record);
+      ctrl.addEventListener('change', record);
+    });
+    if (prevFocus) {
+      const target = container.querySelector<HTMLElement>(`#${CSS.escape(prevFocus.id)}`);
+      if (target && !target.hasAttribute('disabled')) {
+        target.focus();
+        const inp = target as HTMLInputElement;
+        if (prevFocus.start !== null && prevFocus.end !== null && typeof inp.setSelectionRange === 'function') {
+          try {
+            inp.setSelectionRange(prevFocus.start, prevFocus.end);
+          } catch {
+            // non-selectable input type
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Full P2.1-B "工作树与交付" tab renderer.
    */
   function renderWorktreesTab(
     summary: Record<string, any>,
     workerDown: boolean,
-    deps: Record<string, (...args: any[]) => Promise<void>>,
+    deps: Record<string, (...args: any[]) => any>,
   ): void {
     const el = document.getElementById('ptab-worktrees')!;
+    const prevFocus = captureActiveFocus(el);
     const ws = summary.workspace;
     const wsId = ws.workspaceId as string;
 
@@ -258,6 +332,7 @@
       </table>`;
     };
 
+    const disabled = Boolean(ws.revoked || ws.reauthRequired || workerDown);
     const previewHtml = wtRegistryPreview
       ? `<div class="item-card mt-md">
           <div class="line">
@@ -269,18 +344,18 @@
           ${
             (wtRegistryPreview.entries as any[]).length
               ? `<table class="table">
-                  <thead><tr><th>登记工作树</th><th>登记分支 / 提交</th><th>状态</th><th>操作</th></tr></thead>
+                  <thead><tr><th>登记工作树与完整路径</th><th>登记分支 / 提交</th><th>状态</th><th>操作</th></tr></thead>
                   <tbody>
                     ${(wtRegistryPreview.entries as any[])
                       .map(
                         (e) => `<tr>
-                          <td><strong>${esc(e.suggestedAlias)}</strong><div class="mono small muted">${esc(e.adminId)}</div></td>
+                          <td><strong>${esc(e.suggestedAlias)}</strong><div class="mono small muted">${esc(e.adminId)}</div><div class="mono small muted break-all">${esc(e.registeredPath)}</div></td>
                           <td class="mono small">${esc(e.headBranch ?? (e.detached ? 'DETACHED' : 'unborn'))} @ ${esc(e.headOid ? e.headOid.slice(0, 10) : '—')}</td>
                           <td class="small muted">${esc(e.registryNote)}</td>
                           <td>${
                             e.alreadyAuthorized
                               ? '<span class="pill green">已授权</span>'
-                              : `<button type="button" class="btn quiet" data-auth-reg-admin="${esc(e.adminId)}" data-auth-reg-alias="${esc(e.suggestedAlias)}">单独授权此树</button>`
+                              : `<button type="button" class="btn quiet" data-auth-reg-admin="${esc(e.adminId)}" data-auth-reg-alias="${esc(e.suggestedAlias)}" ${disabled ? 'disabled' : ''}>单独授权此树</button>`
                           }</td>
                         </tr>`,
                       )
@@ -319,14 +394,13 @@
           ${
             (reverseLookupCache.samePathHashCollisions as any[]).length
               ? `<div class="callout danger mt-sm">同名异文冲突：${(reverseLookupCache.samePathHashCollisions as any[])
-                  .map((c) => `${c.candidateLabel} 预期 ${c.expectedSha256.slice(0, 12)} ≠ 实测 ${c.actualSha256.slice(0, 12)}`)
+                  .map((c) => `${esc(c.candidateLabel)} 预期 ${esc(String(c.expectedSha256 ?? '').slice(0, 12))} ≠ 实测 ${esc(String(c.actualSha256 ?? '').slice(0, 12))}`)
                   .join('；')}</div>`
               : ''
           }
         </div>`
       : '';
 
-    const disabled = Boolean(ws.revoked || ws.reauthRequired || workerDown);
     const latestCodeCandidate = (task: any) => {
       const candidate = ov?.candidates.find((c: any) => c.taskId === task.taskId && c.roundLabel === task.roundLabel);
       return candidate
@@ -458,8 +532,8 @@
                           w.worktreeKey === 'primary'
                             ? '<span class="small muted">主位置</span>'
                             : w.authorizationState === 'reauth_required'
-                              ? `<button type="button" class="btn primary" data-reauth-wt="${esc(w.worktreeKey)}">重新授权…</button>`
-                              : `<button type="button" class="btn danger" data-revoke-wt="${esc(w.worktreeKey)}">撤权此树</button>`
+                              ? `<button type="button" class="btn primary" data-reauth-wt="${esc(w.worktreeKey)}" ${disabled ? 'disabled' : ''}>重新授权…</button>`
+                              : `<button type="button" class="btn danger" data-revoke-wt="${esc(w.worktreeKey)}" ${disabled ? 'disabled' : ''}>撤权此树</button>`
                         }</td>
                       </tr>`,
                     )
@@ -484,7 +558,7 @@
                 }
                 ${
                   (ov?.uncheckedOutBranches?.length ?? 0) > 0
-                    ? `<p class="small muted mt-sm">未检出分支：${(ov!.uncheckedOutBranches as any[]).map((b) => `${b.branch}@${b.oid?.slice(0, 7) ?? '?'}`).join('，')}</p>`
+                    ? `<p class="small muted mt-sm">未检出分支：${(ov!.uncheckedOutBranches as any[]).map((b) => `${esc(b.branch)}@${esc(b.oid?.slice(0, 7) ?? '?')}`).join('，')}</p>`
                     : ''
                 }
               </details>`
@@ -621,6 +695,18 @@
               <div class="field full"><label>完整 40 位提交号</label><input id="rcOid" type="text" placeholder="40 位十六进制提交号" maxlength="40" required></div>
               <div class="field full"><button type="submit" class="btn quiet" ${disabled ? 'disabled' : ''}>记录离线远端核实回执</button></div>
             </form>
+            ${
+              Array.isArray(cfg.remoteReceipts) && cfg.remoteReceipts.length
+                ? `<div class="mt-sm">${(cfg.remoteReceipts as any[])
+                    .map(
+                      (rc) => `<div class="citation-row line">
+                        <span class="small mono">${esc(rc.remoteName ?? 'origin')} ${esc(rc.targetRef)} @ ${esc(String(rc.fullOid ?? '').slice(0, 10))} (${esc(rc.source ?? 'manual')})</span>
+                        <button type="button" class="link-btn" data-del-receipt="${esc(rc.id)}" ${disabled ? 'disabled' : ''}>删除</button>
+                      </div>`,
+                    )
+                    .join('')}</div>`
+                : ''
+            }
             <div class="mt-md small muted">
               运行统计：唯一运行 ${ov?.runsSummary?.uniqueRunCount ?? 0} · 转交出处 ${ov?.runsSummary?.totalForwardCount ?? 0} · 同身份异文冲突 ${ov?.runsSummary?.conflictCount ?? 0} · 缺标识 ${ov?.runsSummary?.missingIdentityCount ?? 0} · 未许可跨树 ${ov?.runsSummary?.unpermittedCrossTreeCount ?? 0}
             </div>
@@ -651,6 +737,16 @@
     el.querySelectorAll<HTMLButtonElement>('[data-undo-bind]').forEach((btn) => {
       btn.addEventListener('click', () => void deps.undoBinding(wsId, Number(btn.dataset.undoBind!)));
     });
+    el.querySelectorAll<HTMLButtonElement>('[data-del-receipt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.dataset.delReceipt;
+        const prevReceipts = Array.isArray(cfg.remoteReceipts) ? cfg.remoteReceipts : [];
+        void deps.saveConfig({
+          workspaceId: wsId,
+          remoteReceipts: prevReceipts.filter((r: any) => r.id !== rid),
+        });
+      });
+    });
 
     el.querySelector('#wtConfigForm')?.addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -659,6 +755,7 @@
         .split(/[,\n]/)
         .map((s) => s.trim())
         .filter(Boolean);
+      clearFormDrafts(wsId, ['cfgAllowReg', 'cfgAllowHist', 'cfgAllowDeliv', 'cfgMainline', 'cfgWorkflow', 'cfgManifests']);
       void deps.saveConfig({
         workspaceId: wsId,
         allowWorktreeRegistry: (el.querySelector('#cfgAllowReg') as HTMLInputElement).checked,
@@ -678,6 +775,7 @@
       const formalWriterWorktreeKey = (el.querySelector('#ntWriter') as HTMLSelectElement).value || null;
       const formalWriterTool = (el.querySelector('#ntTool') as HTMLInputElement).value.trim() || null;
       if (!projectTaskKey || !deliveryGoal) return;
+      clearFormDrafts(wsId, ['ntKey', 'ntRound', 'ntGoal', 'ntWriter', 'ntTool']);
       void deps.createTask({
         workspaceId: wsId,
         projectTaskKey,
@@ -691,6 +789,7 @@
 
     el.querySelector('#bindingForm')?.addEventListener('submit', (ev) => {
       ev.preventDefault();
+      clearFormDrafts(wsId, ['bdAction', 'bdTree', 'bdCommit', 'bdTask', 'bdNote']);
       void deps.saveBinding({
         workspaceId: wsId,
         action: (el.querySelector('#bdAction') as HTMLSelectElement).value as TaskBindingAction,
@@ -708,7 +807,13 @@
       const candidateLabel = (el.querySelector('#fcLabel') as HTMLInputElement).value.trim();
       const revisionLabel = (el.querySelector('#fcRevision') as HTMLInputElement).value.trim();
       const frozenCodeCommit = (el.querySelector('#fcCommit') as HTMLInputElement).value.trim();
-      if (disabled || !task || !candidateLabel || !revisionLabel || !/^[0-9a-f]{40}$/i.test(frozenCodeCommit)) return;
+      if (disabled || !task || !candidateLabel || !revisionLabel || !/^[0-9a-f]{40}$/i.test(frozenCodeCommit)) {
+        if (!/^[0-9a-f]{40}$/i.test(frozenCodeCommit)) {
+          deps.onValidationError?.('冻结代码候选的提交号必须为完整 40 位十六进制 SHA-1。');
+        }
+        return;
+      }
+      clearFormDrafts(wsId, ['fcTask', 'fcLabel', 'fcRevision', 'fcCommit']);
       void deps.freezeCandidate({
         workspaceId: wsId, taskId, roundLabel: task.roundLabel, candidateLabel, revisionLabel,
         frozenCodeCommit, workingCopyScope: '仅冻结提交，未包含工作区改动',
@@ -720,6 +825,7 @@
       const worktreeKey = (el.querySelector('#rlTree') as HTMLSelectElement).value;
       const relativePath = (el.querySelector('#rlPath') as HTMLInputElement).value.trim();
       if (!worktreeKey || !relativePath) return;
+      clearFormDrafts(wsId, ['rlTree', 'rlPath']);
       void deps.reverseLookup(wsId, worktreeKey, relativePath);
     });
 
@@ -734,8 +840,16 @@
       const source = (el.querySelector('#rcSource') as HTMLInputElement).value.trim() || 'manual';
       const targetRef = (el.querySelector('#rcRef') as HTMLInputElement).value.trim() || 'refs/heads/main';
       const fullOid = (el.querySelector('#rcOid') as HTMLInputElement).value.trim();
-      if (!/^[0-9a-f]{40}$/i.test(fullOid)) return;
+      if (!/^[0-9a-f]{40}$/i.test(fullOid)) {
+        deps.onValidationError?.('远端核实回执的提交号必须为完整 40 位十六进制 SHA-1，已拒绝保存。');
+        return;
+      }
       const prevReceipts = Array.isArray(cfg.remoteReceipts) ? cfg.remoteReceipts : [];
+      if (prevReceipts.length >= 32) {
+        deps.onValidationError?.('远端核实回执已达 32 条上限，请先删除旧回执后再添加。');
+        return;
+      }
+      clearFormDrafts(wsId, ['rcSource', 'rcRef', 'rcOid']);
       void deps.saveConfig({
         workspaceId: wsId,
         remoteReceipts: [
@@ -752,6 +866,8 @@
         ],
       });
     });
+
+    bindAndRestoreDrafts(el, wsId, prevFocus);
   }
 
   (window as unknown as Record<string, unknown>).__tdWorktreeView = {
@@ -761,6 +877,7 @@
       wtRegistryPreview = null;
       reverseLookupCache = null;
       commitCompareCache = null;
+      dirtyDraftsByWs.clear();
     },
     setData: (cfg: Record<string, unknown> | null, snaps: Record<string, unknown>[]) => {
       if (wtConfigCache?.workspaceId !== cfg?.workspaceId || wtConfigCache?.updatedAt !== cfg?.updatedAt ||

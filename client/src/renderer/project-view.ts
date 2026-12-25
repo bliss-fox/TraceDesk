@@ -511,6 +511,82 @@
     });
   }
 
+  const dirtyProjectDraftsByWs = new Map<string, Map<string, string | boolean>>();
+
+  function getProjectDrafts(wsId: string): Map<string, string | boolean> {
+    let m = dirtyProjectDraftsByWs.get(wsId);
+    if (!m) {
+      m = new Map<string, string | boolean>();
+      dirtyProjectDraftsByWs.set(wsId, m);
+    }
+    return m;
+  }
+
+  function clearProjectDrafts(wsId: string, ids: string[]): void {
+    const m = dirtyProjectDraftsByWs.get(wsId);
+    if (!m) return;
+    for (const id of ids) m.delete(id);
+  }
+
+  function captureProjectFocus(container: HTMLElement): { id: string; start: number | null; end: number | null } | null {
+    const ae = document.activeElement;
+    if (ae && container.contains(ae) && ae.id) {
+      const inp = ae as HTMLInputElement;
+      return {
+        id: ae.id,
+        start: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
+        end: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
+      };
+    }
+    return null;
+  }
+
+  function bindAndRestoreProjectDrafts(
+    container: HTMLElement,
+    wsId: string,
+    prevFocus: { id: string; start: number | null; end: number | null } | null,
+    ids: string[],
+  ): void {
+    const drafts = getProjectDrafts(wsId);
+    for (const id of ids) {
+      const ctrl = container.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+        `#${CSS.escape(id)}`,
+      );
+      if (!ctrl) continue;
+      if (drafts.has(id)) {
+        const saved = drafts.get(id);
+        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
+          ctrl.checked = Boolean(saved);
+        } else {
+          ctrl.value = String(saved);
+        }
+      }
+      const record = () => {
+        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
+          drafts.set(id, ctrl.checked);
+        } else {
+          drafts.set(id, ctrl.value);
+        }
+      };
+      ctrl.addEventListener('input', record);
+      ctrl.addEventListener('change', record);
+    }
+    if (prevFocus && ids.includes(prevFocus.id)) {
+      const target = container.querySelector<HTMLElement>(`#${CSS.escape(prevFocus.id)}`);
+      if (target && !target.hasAttribute('disabled')) {
+        target.focus();
+        const inp = target as HTMLInputElement;
+        if (prevFocus.start !== null && prevFocus.end !== null && typeof inp.setSelectionRange === 'function') {
+          try {
+            inp.setSelectionRange(prevFocus.start, prevFocus.end);
+          } catch {
+            // non-selectable input
+          }
+        }
+      }
+    }
+  }
+
   function renderProjectOverviewTab(
     summary: {
       workspace: Record<string, unknown>;
@@ -542,6 +618,7 @@
     },
   ): void {
     const el = document.getElementById('ptab-overview')!;
+    const prevFocus = captureProjectFocus(el);
     const ws = summary.workspace as {
       workspaceId: string;
       label: string;
@@ -780,7 +857,7 @@
                 ${pr.suggestedChoices
                   .map(
                     (sc) =>
-                      `<button type="button" class="btn quiet" data-prompt-idx="${idx}" data-prompt-choice="${esc(sc.choice)}">${esc(sc.label)}</button>`,
+                      `<button type="button" class="btn quiet" data-prompt-idx="${idx}" data-prompt-choice="${esc(sc.choice)}" ${workerDown || ws.revoked || ws.reauthRequired ? 'disabled' : ''}>${esc(sc.label)}</button>`,
                   )
                   .join('')}
               </div>
@@ -914,7 +991,7 @@
                   <input id="confNote" type="text" maxlength="500" placeholder="例如：下周优先核对 M3 量化条件">
                 </div>
                 <div class="field full">
-                  <button type="submit" class="btn quiet">保存本机个人安排</button>
+                  <button type="submit" class="btn quiet" ${workerDown || ws.revoked || ws.reauthRequired ? 'disabled' : ''}>保存本机个人安排</button>
                 </div>
               </form>`
             : ''
@@ -972,6 +1049,7 @@
       ev.preventDefault();
       const choice = (el.querySelector('#confChoice') as HTMLSelectElement).value as ProjectConfirmationChoice;
       const note = (el.querySelector('#confNote') as HTMLInputElement).value.trim();
+      clearProjectDrafts(ws.workspaceId, ['confChoice', 'confNote']);
       void deps.saveConfirmation({
         workspaceId: ws.workspaceId,
         fieldKey: 'personal_priority',
@@ -982,6 +1060,8 @@
         boundSnapshotId: snap.id,
       });
     });
+
+    bindAndRestoreProjectDrafts(el, ws.workspaceId, prevFocus, ['confChoice', 'confNote']);
 
     el.querySelectorAll<HTMLButtonElement>('[data-revoke-conf]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1097,8 +1177,10 @@
         permissions: { allowRetainHistory: boolean; allowGit: boolean };
       }) => Promise<void>;
     },
+    workerDown = false,
   ): void {
     const el = document.getElementById('ptab-scope')!;
+    const prevFocus = captureProjectFocus(el);
     const ws = summary.workspace as {
       workspaceId: string;
       revoked: boolean;
@@ -1183,7 +1265,7 @@
           </div>
 
           <div class="btn-row mt-md">
-            <button type="submit" class="btn primary" ${ws.reauthRequired ? 'disabled' : ''}>保存范围并重新核对</button>
+            <button type="submit" class="btn primary" ${ws.reauthRequired || workerDown ? 'disabled' : ''}>保存范围并重新核对</button>
           </div>
         </form>
       </div>
@@ -1216,6 +1298,20 @@
       pushMap('#emNextDoc', '#emNextHead', 'next_step');
       pushMap('#emStopDoc', '#emStopHead', 'stop_points');
 
+      clearProjectDrafts(ws.workspaceId, [
+        'editProfile',
+        'editSourceClass',
+        'editRetain',
+        'editGit',
+        'emStatusDoc',
+        'emStatusHead',
+        'emTasksDoc',
+        'emTasksHead',
+        'emNextDoc',
+        'emNextHead',
+        'emStopDoc',
+        'emStopHead',
+      ]);
       void deps.saveScope({
         workspaceId: ws.workspaceId,
         profile: (el.querySelector('#editProfile') as HTMLSelectElement).value as ProjectProfile,
@@ -1228,6 +1324,21 @@
         },
       });
     });
+
+    bindAndRestoreProjectDrafts(el, ws.workspaceId, prevFocus, [
+      'editProfile',
+      'editSourceClass',
+      'editRetain',
+      'editGit',
+      'emStatusDoc',
+      'emStatusHead',
+      'emTasksDoc',
+      'emTasksHead',
+      'emNextDoc',
+      'emNextHead',
+      'emStopDoc',
+      'emStopHead',
+    ]);
   }
 
   (window as unknown as Record<string, unknown>).__tdProjectView = {
@@ -1245,6 +1356,7 @@
       projectDiffAfterId = null;
       projectEvidenceDrawer = null;
       scopeEditPreview = null;
+      dirtyProjectDraftsByWs.clear();
     },
     setSnapshots: (snaps: ProjectSnapshot[], confs: ProjectConfirmationRecord[]) => {
       snapshotsCache = snaps;

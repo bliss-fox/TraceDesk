@@ -88,6 +88,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   align-items: start;
 }
 .sidebar, .main { min-width: 0; }
+.break-all { word-break: break-all; }
 .panel {
   background: #fff;
   border: 1px solid var(--line);

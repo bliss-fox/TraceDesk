@@ -180,6 +180,9 @@ export class WorkerHost {
       serviceName: 'tracedesk-worker',
       stdio: 'pipe',
     });
+    // Continuously drain child stdout/stderr pipes so Windows pipe buffers can never stall the worker process.
+    child.stdout?.resume();
+    child.stderr?.resume();
     this.proc = child;
 
     child.on('message', (data: unknown) => {
@@ -291,7 +294,7 @@ export class WorkerHost {
     backupPath: string,
     manifestPath: string,
   ): Promise<WorkerMethodMap['restoreBackup']['result']> {
-    const res = await this.call('restoreBackup', { backupPath, manifestPath });
+    const res = await this.call('restoreBackup', { backupPath, manifestPath }, 120_000);
     if (res.ok) {
       this.applyReadyPayload(res.ready, 'backup_restored');
     }

@@ -27,6 +27,16 @@ export function attachTestControl(
   pipePath: string,
   ctx: TestControlContext,
 ): Promise<TestControlBridge> {
+  if (typeof pipePath !== 'string' || !pipePath.trim()) {
+    return Promise.reject(new Error('invalid_test_pipe_path'));
+  }
+  if (process.platform === 'win32') {
+    if (!pipePath.startsWith('\\\\.\\pipe\\')) {
+      return Promise.reject(new Error('invalid_windows_named_pipe_path'));
+    }
+  } else if (!pipePath.startsWith('/') || /^\d+$/.test(pipePath)) {
+    return Promise.reject(new Error('invalid_unix_socket_path'));
+  }
   return new Promise((resolve, reject) => {
     const socket: Socket = createConnection(pipePath);
     let settled = false;

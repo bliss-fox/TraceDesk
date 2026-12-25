@@ -575,3 +575,46 @@ test('P2BPKG-03 · 打包升级与权限保护：v2 数据库平滑迁移至 v3�
   const finalState = await app.call('getState');
   assert.equal(finalState.workspaces.find((w) => w.workspace.workspaceId === wsId).workspace.revoked, true);
 });
+
+test('P2BPKG-06 · 打包回归：Worker 写操作报错后后台监听与轮询持续存活（不静默瘫痪）', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'td-p2bpkg-watch-survive-'));
+  const fxDir = mkdtempSync(join(tmpdir(), 'td-p2bpkg-watch-fx-'));
+  let app = null;
+  t.after(async () => {
+    await app?.quitAndWait();
+    await new Promise((r) => setTimeout(r, 250));
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(fxDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  writeFiles(fxDir, { 'docs/STATUS.md': '# Watch Survive\n\n## 状态\nV1\n' });
+  app = new PackagedP2BHarness(dataDir, ['--debounce-ms', '80', '--poll-ms', '60000']);
+  await app.start();
+
+  const auth = await app.call('authorizeProjectWorkspace', {
+    rootPath: fxDir,
+    label: 'Watch-Survive-Check',
+    sourceClass: 'synthetic_sample',
+    profile: 'generic',
+    allowedPaths: ['docs/STATUS.md'],
+    permissions: { allowRetainHistory: true, allowGit: false },
+  });
+  const wsId = auth.workspace.workspaceId;
+  assert.equal((await app.call('listProjectSnapshots', { workspaceId: wsId })).length, 1);
+
+  // Trigger a normal validation error in addAuthorizedWorktree (selecting primary root itself!)
+  await assert.rejects(
+    () => app.call('addAuthorizedWorktree', { workspaceId: wsId, rootPath: fxDir, alias: 'dup-primary' }),
+    /worktree_is_already_primary/,
+  );
+
+  // Modify watched file AFTER the error -> live fs.watch MUST still detect it and emit Snapshot #2 automatically!
+  writeFiles(fxDir, { 'docs/STATUS.md': '# Watch Survive\n\n## 状态\nV2 after error\n' });
+  await waitUntil(async () => {
+    const snaps = await app.call('listProjectSnapshots', { workspaceId: wsId });
+    return snaps.length >= 2;
+  }, 8000);
+
+  const snaps = await app.call('listProjectSnapshots', { workspaceId: wsId });
+  assert.ok(snaps.length >= 2, 'Watchers MUST survive validation errors in worker mutation handlers');
+});

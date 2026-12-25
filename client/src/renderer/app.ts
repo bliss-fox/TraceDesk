@@ -315,7 +315,7 @@
       renderScopePreviewModal: (token: string, preview: Record<string, unknown>, onConfirm: (payload: Record<string, unknown>) => Promise<void>) => void;
       renderProjectOverviewTab: (summary: WorkspaceSummary, workerDown: boolean, deps: Record<string, unknown>) => void;
       renderProjectSnapshotsTab: (summary: WorkspaceSummary, onSelectDiff: (b: number | null, a: number) => Promise<void>) => void;
-      renderProjectScopeTab: (summary: WorkspaceSummary, deps: Record<string, unknown>) => void;
+      renderProjectScopeTab: (summary: WorkspaceSummary, deps: Record<string, unknown>, workerDown?: boolean) => void;
     };
   }).__tdProjectView;
 
@@ -546,6 +546,7 @@
         const { beforeId, afterId } = pv.setSnapshots(snaps, confs);
         if (afterId !== null) {
           const d = await api.diffProjectSnapshots(wsId, beforeId, afterId);
+          if (selectedWorkspaceId !== wsId) return;
           pv.setDiff(d);
         } else {
           pv.setDiff(null);
@@ -586,7 +587,9 @@
         } else if (diffBeforeId !== null && !reviewsCache.some((r) => r.id === diffBeforeId)) {
           diffBeforeId = null;
         }
-        currentDiff = await api.diffReviews(wsId, diffBeforeId, diffAfterId);
+        const nextDiff = await api.diffReviews(wsId, diffBeforeId, diffAfterId);
+        if (selectedWorkspaceId !== wsId) return;
+        currentDiff = nextDiff;
       }
       renderMainTabs();
     } catch (err) {
@@ -841,7 +844,7 @@
                   : '偏差(步 ' + row.step + ')';
         return `<div class="entry">
           <strong class="mono">${esc(row.id)}</strong>
-          <span>${esc(row.kind)} · 步 ${row.step === null ? 'null' : row.step} · 输入 <code>${esc(row.input)}</code> · 规则 <code>${esc(row.rule)}</code></span>
+          <span>${esc(row.kind)} · 步 ${esc(row.step === null ? 'null' : String(row.step))} · 输入 <code>${esc(row.input)}</code> · 规则 <code>${esc(row.rule)}</code></span>
           <span class="muted">${esc(label)}</span>
         </div>`;
       })
@@ -1545,174 +1548,187 @@
         document.getElementById(`ptab-${t}`)!.classList.toggle('hidden', t !== curTab);
       });
 
-      pv.renderProjectOverviewTab(summary, isWorkerDegraded(), {
-        openEvidence: async (q: Record<string, unknown>) => {
-          await runAction(async () => {
-            const view = await api.getProjectEvidence(q);
-            pv.setEvidenceDrawer(view);
-            renderMainTabs();
-            document.getElementById('evidenceDrawerPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          });
-        },
-        saveConfirmation: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.saveProjectConfirmation(payload);
-            showBanner('ok', '已保存本机个人安排（仅存本机，不等同于项目签署或 Agent 接单）。');
-            await refreshAppState();
-          });
-        },
-        revokeConfirmation: async (wsId: string, confId: number) => {
-          await runAction(async () => {
-            await api.revokeProjectConfirmation(wsId, confId);
-            showBanner('warn', '已撤销该条本机个人安排。');
-            await refreshAppState();
-          });
-        },
-        jumpToWorktrees: () => {
-          pv.setActiveTab('worktrees');
-          renderMainTabs();
-        },
-        switchWorktreeRoles: async (patch: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.saveWorktreeConfig({ workspaceId: summary.workspace.workspaceId, ...patch });
-            await refreshAppState();
-          });
-        },
-      });
-
-      wv.renderWorktreesTab(summary, isWorkerDegraded(), {
-        reconcileWorktrees: async (wsId: string) => {
-          await runAction(async () => {
-            await api.reconcileWorktrees(wsId);
-            showBanner('ok', '已完成工作树、任务与交付清单重新核对。');
-            await refreshAppState();
-          });
-        },
-        previewRegistry: async (wsId: string) => {
-          await runAction(async () => {
-            const p = await api.previewWorktreeRegistry(wsId);
-            wv.setRegistryPreview(p);
-            renderMainTabs();
-          });
-        },
-        authorizeRegistryEntry: async (wsId: string, adminId: string, alias: string) => {
-          await runAction(async () => {
-            await api.authorizeRegistryWorktree({ workspaceId: wsId, adminId, alias, allowDeliveryFiles: true });
-            showBanner('ok', `已单独授权登记工作树「${alias || adminId}」并完成核对。`);
-            await refreshAppState();
-          });
-        },
-        pickSibling: async (wsId: string) => {
-          await runAction(async () => {
-            const res = await api.pickSiblingWorktree({ workspaceId: wsId, allowDeliveryFiles: true });
-            if (res.canceled) return;
-            showBanner(res.warning ? 'warn' : 'ok', res.warning || '已添加并授权该目录。');
-            await refreshAppState();
-          });
-        },
-        revokeSibling: async (wsId: string, worktreeKey: string) => {
-          await runAction(async () => {
-            await api.revokeAuthorizedWorktree(wsId, worktreeKey);
-            showBanner('warn', '已撤权该工作树并清除其本地索引与派生记录。');
-            await refreshAppState();
-          });
-        },
-        reauthSibling: async (wsId: string, worktreeKey: string) => {
-          await runAction(async () => {
-            const res = await api.reauthorizeSiblingWorktree(wsId, worktreeKey);
-            if (!res.canceled) {
-              showBanner('ok', '已重新授权该工作树目录。');
-              await refreshAppState();
-            }
-          });
-        },
-        saveConfig: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.saveWorktreeConfig(payload);
-            showBanner('ok', '已保存工作树权限、主线参照与交付清单并重新核对。');
-            await refreshAppState();
-          });
-        },
-        createTask: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.createTask(payload);
-            showBanner('ok', '已新建本地研发任务。');
-            await refreshAppState();
-          });
-        },
-        stopWriter: async (wsId: string, taskId: string) => {
-          await runAction(async () => {
-            await api.handoffTaskWriter({ workspaceId: wsId, taskId, stopCurrentWriter: true });
-            showBanner('ok', '已标记当前写入者停写，可移交新窗口或冻结复验。');
-            await refreshAppState();
-          });
-        },
-        freezeCandidate: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.freezeCandidate(payload);
-            showBanner('ok', '已记录代码候选，请在对应任务下核对修订和提交号。');
-            await refreshAppState();
-          });
-        },
-        saveBinding: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.saveTaskBinding(payload);
-            showBanner('ok', '已保存关联记录。');
-            await refreshAppState();
-          });
-        },
-        undoBinding: async (wsId: string, bindingId: number) => {
-          await runAction(async () => {
-            await api.undoTaskBinding(wsId, bindingId);
-            showBanner('warn', '已撤销该条关联记录。');
-            await refreshAppState();
-          });
-        },
-        reverseLookup: async (wsId: string, worktreeKey: string, relativePath: string) => {
-          await runAction(async () => {
-            const r = await api.reverseLookupDeliveryFile({ workspaceId: wsId, worktreeKey, relativePath });
-            if (selectedWorkspaceId !== wsId) return;
-            wv.setReverseLookup(r);
-            renderMainTabs();
-          });
-        },
-        pickReverseLookup: async (wsId: string, worktreeKey: string) => {
-          await runAction(async () => {
-            const res = await api.pickAndReverseLookupDeliveryFile(wsId, worktreeKey);
-            if (selectedWorkspaceId === wsId && !res.canceled && res.result) {
-              wv.setReverseLookup(res.result);
+      if (curTab === 'overview') {
+        pv.renderProjectOverviewTab(summary, isWorkerDegraded(), {
+          openEvidence: async (q: Record<string, unknown>) => {
+            await runAction(async () => {
+              const view = await api.getProjectEvidence(q);
+              pv.setEvidenceDrawer(view);
               renderMainTabs();
-            }
-          });
-        },
-      });
-
-      pv.renderProjectSnapshotsTab(summary, async (b, a) => {
-        await runAction(async () => {
-          const d = await api.diffProjectSnapshots(summary.workspace.workspaceId, b, a);
-          pv.setDiff(d);
-          renderMainTabs();
+              document.getElementById('evidenceDrawerPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            });
+          },
+          saveConfirmation: async (payload: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.saveProjectConfirmation(payload);
+              showBanner('ok', '已保存本机个人安排（仅存本机，不等同于项目签署或 Agent 接单）。');
+              await refreshAppState();
+            });
+          },
+          revokeConfirmation: async (wsId: string, confId: number) => {
+            await runAction(async () => {
+              await api.revokeProjectConfirmation(wsId, confId);
+              showBanner('warn', '已撤销该条本机个人安排。');
+              await refreshAppState();
+            });
+          },
+          jumpToWorktrees: () => {
+            pv.setActiveTab('worktrees');
+            renderMainTabs();
+          },
+          switchWorktreeRoles: async (patch: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.saveWorktreeConfig({ workspaceId: summary.workspace.workspaceId, ...patch });
+              await refreshAppState();
+            });
+          },
         });
-      });
-
-      pv.renderProjectScopeTab(summary, {
-        loadPreview: async (wsId: string) => {
+      } else if (curTab === 'worktrees') {
+        wv.renderWorktreesTab(summary, isWorkerDegraded(), {
+          reconcileWorktrees: async (wsId: string) => {
+            await runAction(async () => {
+              await api.reconcileWorktrees(wsId);
+              showBanner('ok', '已完成工作树、任务与交付清单重新核对。');
+              await refreshAppState();
+            });
+          },
+          previewRegistry: async (wsId: string) => {
+            await runAction(async () => {
+              const p = await api.previewWorktreeRegistry(wsId);
+              wv.setRegistryPreview(p);
+              renderMainTabs();
+            });
+          },
+          authorizeRegistryEntry: async (wsId: string, adminId: string, alias: string) => {
+            await runAction(async () => {
+              await api.authorizeRegistryWorktree({ workspaceId: wsId, adminId, alias, allowDeliveryFiles: true });
+              try {
+                const updatedPreview = await api.previewWorktreeRegistry(wsId);
+                if (selectedWorkspaceId === wsId) wv.setRegistryPreview(updatedPreview);
+              } catch {
+                wv.setRegistryPreview(null);
+              }
+              showBanner('ok', `已单独授权登记工作树「${alias || adminId}」并完成核对。`);
+              await refreshAppState();
+            });
+          },
+          pickSibling: async (wsId: string) => {
+            await runAction(async () => {
+              const res = await api.pickSiblingWorktree({ workspaceId: wsId, allowDeliveryFiles: true });
+              if (res.canceled) return;
+              showBanner(res.warning ? 'warn' : 'ok', res.warning || '已添加并授权该目录。');
+              await refreshAppState();
+            });
+          },
+          revokeSibling: async (wsId: string, worktreeKey: string) => {
+            await runAction(async () => {
+              await api.revokeAuthorizedWorktree(wsId, worktreeKey);
+              showBanner('warn', '已撤权该工作树并清除其本地索引与派生记录。');
+              await refreshAppState();
+            });
+          },
+          reauthSibling: async (wsId: string, worktreeKey: string) => {
+            await runAction(async () => {
+              const res = await api.reauthorizeSiblingWorktree(wsId, worktreeKey);
+              if (!res.canceled) {
+                showBanner('ok', '已重新授权该工作树目录。');
+                await refreshAppState();
+              }
+            });
+          },
+          saveConfig: async (payload: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.saveWorktreeConfig(payload);
+              showBanner('ok', '已保存工作树权限、主线参照与交付清单并重新核对。');
+              await refreshAppState();
+            });
+          },
+          createTask: async (payload: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.createTask(payload);
+              showBanner('ok', '已新建本地研发任务。');
+              await refreshAppState();
+            });
+          },
+          stopWriter: async (wsId: string, taskId: string) => {
+            await runAction(async () => {
+              await api.handoffTaskWriter({ workspaceId: wsId, taskId, stopCurrentWriter: true });
+              showBanner('ok', '已标记当前写入者停写，可移交新窗口或冻结复验。');
+              await refreshAppState();
+            });
+          },
+          freezeCandidate: async (payload: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.freezeCandidate(payload);
+              showBanner('ok', '已记录代码候选，请在对应任务下核对修订和提交号。');
+              await refreshAppState();
+            });
+          },
+          saveBinding: async (payload: Record<string, unknown>) => {
+            await runAction(async () => {
+              await api.saveTaskBinding(payload);
+              showBanner('ok', '已保存关联记录。');
+              await refreshAppState();
+            });
+          },
+          undoBinding: async (wsId: string, bindingId: number) => {
+            await runAction(async () => {
+              await api.undoTaskBinding(wsId, bindingId);
+              showBanner('warn', '已撤销该条关联记录。');
+              await refreshAppState();
+            });
+          },
+          reverseLookup: async (wsId: string, worktreeKey: string, relativePath: string) => {
+            await runAction(async () => {
+              const r = await api.reverseLookupDeliveryFile({ workspaceId: wsId, worktreeKey, relativePath });
+              if (selectedWorkspaceId !== wsId) return;
+              wv.setReverseLookup(r);
+              renderMainTabs();
+            });
+          },
+          pickReverseLookup: async (wsId: string, worktreeKey: string) => {
+            await runAction(async () => {
+              const res = await api.pickAndReverseLookupDeliveryFile(wsId, worktreeKey);
+              if (selectedWorkspaceId === wsId && !res.canceled && res.result) {
+                wv.setReverseLookup(res.result);
+                renderMainTabs();
+              }
+            });
+          },
+          onValidationError: (msg: string) => showBanner('warn', msg),
+        });
+      } else if (curTab === 'snapshots') {
+        pv.renderProjectSnapshotsTab(summary, async (b, a) => {
           await runAction(async () => {
-            const p = await api.previewExistingProjectScope(wsId);
-            pv.setScopeEditPreview(p);
+            const d = await api.diffProjectSnapshots(summary.workspace.workspaceId, b, a);
+            pv.setDiff(d);
             renderMainTabs();
           });
-        },
-        saveScope: async (payload: Record<string, unknown>) => {
-          await runAction(async () => {
-            await api.updateProjectScope(payload);
-            showBanner('ok', '只读范围与映射已更新并重新核对。');
-            await refreshAppState();
-          });
-        },
-      });
-
-      renderProjectAuditTab();
+        });
+      } else if (curTab === 'scope') {
+        pv.renderProjectScopeTab(
+          summary,
+          {
+            loadPreview: async (wsId: string) => {
+              await runAction(async () => {
+                const p = await api.previewExistingProjectScope(wsId);
+                pv.setScopeEditPreview(p);
+                renderMainTabs();
+              });
+            },
+            saveScope: async (payload: Record<string, unknown>) => {
+              await runAction(async () => {
+                await api.updateProjectScope(payload);
+                showBanner('ok', '只读范围与映射已更新并重新核对。');
+                await refreshAppState();
+              });
+            },
+          },
+          isWorkerDegraded(),
+        );
+      } else if (curTab === 'audit') {
+        renderProjectAuditTab();
+      }
       return;
     }
 
@@ -1726,10 +1742,25 @@
       document.getElementById(`tab-${t}`)!.classList.toggle('hidden', t !== activeTab);
     });
 
-    renderReviewTab(summary);
-    renderDiffTab(summary);
-    renderDecisionTab(summary);
-    renderAuditTab(summary);
+    if (activeTab === 'review') renderReviewTab(summary);
+    else if (activeTab === 'diff') renderDiffTab(summary);
+    else if (activeTab === 'decision') renderDecisionTab(summary);
+    else if (activeTab === 'audit') renderAuditTab(summary);
+  }
+
+  function reconcileSelectedWorkspace(): void {
+    if (!appState) return;
+    if (
+      selectedWorkspaceId &&
+      !appState.workspaces.some((w) => w.workspace.workspaceId === selectedWorkspaceId)
+    ) {
+      selectedWorkspaceId = null;
+      pv.resetSelection();
+      wv.reset();
+    }
+    if (!selectedWorkspaceId && appState.workspaces.length > 0) {
+      selectedWorkspaceId = appState.workspaces[0].workspace.workspaceId;
+    }
   }
 
   function renderAll(): void {
@@ -1742,9 +1773,7 @@
   async function refreshAppState(): Promise<void> {
     appState = await api.getState();
     await refreshBackupsList();
-    if (!selectedWorkspaceId && appState.workspaces.length > 0) {
-      selectedWorkspaceId = appState.workspaces[0].workspace.workspaceId;
-    }
+    reconcileSelectedWorkspace();
     renderAll();
     if (selectedWorkspaceId) {
       await loadWorkspaceDetails(selectedWorkspaceId);
@@ -1774,6 +1803,7 @@
           const res = await api.authorizeProjectWorkspace(payload);
           selectedWorkspaceId = res.workspace.workspaceId;
           pv.resetSelection();
+          wv.reset();
           pv.setActiveTab('overview');
           showBanner('ok', '已按确认范围授权只读项目并完成首次核对。');
           await refreshAppState();
@@ -1847,6 +1877,8 @@
       evidencePreview = null;
       handoffMarkdown = null;
       unsavedFormByWs.delete(selectedWorkspaceId!);
+      pv.resetSelection();
+      wv.reset();
       showBanner('warn', '工作区已完全撤权，监听已停止且本地副本已清除。');
       await refreshAppState();
     });
@@ -1859,6 +1891,8 @@
       evidencePreview = null;
       handoffMarkdown = null;
       unsavedFormByWs.delete(selectedWorkspaceId!);
+      pv.resetSelection();
+      wv.reset();
       showBanner('warn', '工作区已撤权，仅保留脱敏后的历史争议与决定引用。');
       await refreshAppState();
     });
@@ -1866,9 +1900,7 @@
 
   api.onStateUpdated((nextState) => {
     appState = nextState;
-    if (!selectedWorkspaceId && appState.workspaces.length > 0) {
-      selectedWorkspaceId = appState.workspaces[0].workspace.workspaceId;
-    }
+    reconcileSelectedWorkspace();
     renderAll();
     if (selectedWorkspaceId) {
       void loadWorkspaceDetails(selectedWorkspaceId);

@@ -134,7 +134,7 @@ function primaryGitDirs(ws: WorkspaceRecord): ResolvedGitDirs {
   }
   return {
     isGitRepo: false, gitAvailable: false, worktreeRoot: null, gitDir: null, commonDir: null,
-    repoInstanceId: null, adminId: null, isMainWorktree: false, overrideArgs: [], error: 'git_not_authorized',
+    repoInstanceId: null, adminId: null, isMainWorktree: false, overrideArgs: [], overrideConfigPairs: [], error: 'git_not_authorized',
   };
 }
 
@@ -1187,6 +1187,11 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     tasks, bindings, candidates, runs,
     receipts: allReceipts,
     perms: overview.permissionsSnapshot,
+    backupVerified: backupStatus.verified,
+    releaseStatus: releaseStatus.status,
+    historyLimit: config.historyLimit,
+    uncheckedOutBranches,
+    localTrackingRef: latestProjectSnapshot?.overview.versionContext.trackingRef ?? null,
   };
   const fingerprint = sha256(JSON.stringify(fpPayload));
 

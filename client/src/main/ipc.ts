@@ -243,8 +243,17 @@ export function registerIpcHandlers(options: {
   const { worker, getWindow, expectedRendererUrl, ownedSyntheticFixtures } = options;
   // Ephemeral one-time tokens binding native-dialog picked directories so renderer can NEVER supply arbitrary paths.
   const pendingPickedProjects = new Map<string, { rootPath: string; createdAt: number }>();
-  // Ephemeral registry preview cache binding (workspaceId, adminId) -> registeredPath so renderer authorizes only by adminId.
-  const pendingRegistryEntries = new Map<string, { rootPath: string; createdAt: number }>();
+  // Ephemeral registry preview cache binding (workspaceId, adminId) -> verified preview metadata so renderer authorizes only by adminId.
+  const pendingRegistryEntries = new Map<
+    string,
+    {
+      rootPath: string;
+      isMainWorktree: boolean;
+      adminId: string;
+      expectedRepoInstanceId: string;
+      createdAt: number;
+    }
+  >();
 
   function assertWorktreeKey(val: unknown): string {
     if (typeof val !== 'string' || !WORKTREE_KEY_RE.test(val)) {
@@ -288,16 +297,168 @@ export function registerIpcHandlers(options: {
     return raw.map((item) => {
       if (!item || typeof item !== 'object') throw new Error('invalid_remote_receipt');
       const o = item as Record<string, unknown>;
+      const fullOid = assertBoundedString(o.fullOid, 'fullOid', 40).trim();
+      if (!/^[0-9a-f]{40}$/i.test(fullOid)) throw new Error('invalid_remote_receipt_oid');
       return {
         id: assertBoundedString(o.id ?? `rcpt-${randomUUID().slice(0, 6)}`, 'id', 64),
         source: assertBoundedString(o.source ?? 'manual', 'source', 160),
         remoteName: assertBoundedString(o.remoteName ?? 'origin', 'remoteName', 80),
         targetRef: assertBoundedString(o.targetRef ?? 'refs/heads/main', 'targetRef', 160),
-        fullOid: assertBoundedString(o.fullOid, 'fullOid', 40),
+        fullOid: fullOid.toLowerCase(),
         verifiedAt: assertBoundedString(o.verifiedAt ?? '', 'verifiedAt', 64),
         note: assertBoundedString(o.note ?? '', 'note', 500),
       };
     });
+  }
+
+  function validateBuildInputsArg(raw: unknown): DeliveryBuildInputs | null {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_build_inputs');
+    const o = raw as Record<string, unknown>;
+    const optStr = (v: unknown, name: string, maxLen: number): string | null =>
+      v === null || v === undefined || v === '' ? null : assertBoundedString(v, name, maxLen);
+    const dependencies =
+      o.dependencies === undefined || o.dependencies === null
+        ? []
+        : Array.isArray(o.dependencies)
+          ? o.dependencies.slice(0, 64).map((d) => assertBoundedString(d, 'dependency', 160))
+          : (() => {
+              throw new Error('invalid_build_inputs_dependencies');
+            })();
+    return {
+      sourceCommit: optStr(o.sourceCommit, 'sourceCommit', 40),
+      workingTreeScope: optStr(o.workingTreeScope, 'workingTreeScope', 160),
+      config: optStr(o.config, 'config', 200),
+      dependencies,
+      targetPlatform: optStr(o.targetPlatform, 'targetPlatform', 80),
+      buildId: optStr(o.buildId, 'buildId', 120),
+      builtAt: optStr(o.builtAt, 'builtAt', 64),
+    };
+  }
+
+  function validateArtifactsArg(raw: unknown): DeliveryArtifactSpec[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > 32) throw new Error('invalid_artifacts');
+    return raw.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid_artifact');
+      const o = item as Record<string, unknown>;
+      const packageType = o.packageType as DeliveryPackageType;
+      if (!PKG_TYPES.has(packageType)) throw new Error('invalid_artifact_package_type');
+      const role = o.role as DeliveryArtifactRole;
+      if (!ART_ROLES.has(role)) throw new Error('invalid_artifact_role');
+      const expectedSha =
+        o.expectedSha256 === null || o.expectedSha256 === undefined || o.expectedSha256 === ''
+          ? null
+          : assertBoundedString(o.expectedSha256, 'expectedSha256', 64).trim().toLowerCase();
+      if (expectedSha && !/^[0-9a-f]{64}$/.test(expectedSha)) {
+        throw new Error('invalid_artifact_sha256');
+      }
+      const sizeBytes =
+        o.sizeBytes === undefined || o.sizeBytes === null
+          ? null
+          : typeof o.sizeBytes === 'number' && Number.isFinite(o.sizeBytes) && o.sizeBytes >= 0
+            ? Math.floor(o.sizeBytes)
+            : (() => {
+                throw new Error('invalid_artifact_sizeBytes');
+              })();
+      return {
+        id: assertBoundedString(o.id ?? `art-${randomUUID().slice(0, 6)}`, 'id', 80),
+        label: assertBoundedString(o.label, 'label', 200),
+        role,
+        packageType,
+        relativePath: assertBoundedString(o.relativePath, 'relativePath', 260),
+        expectedSha256: expectedSha,
+        sizeBytes,
+        loadedBy:
+          o.loadedBy === undefined || o.loadedBy === null || o.loadedBy === ''
+            ? null
+            : assertBoundedString(o.loadedBy, 'loadedBy', 160),
+        historicalRetained: typeof o.historicalRetained === 'boolean' ? o.historicalRetained : undefined,
+        notes:
+          o.notes === undefined || o.notes === null ? undefined : assertBoundedString(o.notes, 'notes', 500),
+      };
+    });
+  }
+
+  const OWNER_DECISION_STATUSES = new Set<DeliveryOwnerDecision['status']>([
+    'undecided',
+    'accepted',
+    'accepted_limited',
+    'reverify',
+    'rejected',
+  ]);
+
+  function validateOwnerDecisionArg(raw: unknown): DeliveryOwnerDecision | null {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_owner_decision');
+    const o = raw as Record<string, unknown>;
+    const status = o.status as DeliveryOwnerDecision['status'];
+    if (!OWNER_DECISION_STATUSES.has(status)) throw new Error('invalid_owner_decision_status');
+    const optStr = (v: unknown, name: string, maxLen: number): string | null =>
+      v === null || v === undefined || v === '' ? null : assertBoundedString(v, name, maxLen);
+    return {
+      status,
+      owner: optStr(o.owner, 'owner', 120),
+      decidedAt: optStr(o.decidedAt, 'decidedAt', 64),
+      scopeNote: optStr(o.scopeNote, 'scopeNote', 500),
+      expiresAt: optStr(o.expiresAt, 'expiresAt', 64),
+    };
+  }
+
+  const RUN_VERDICTS = new Set<DeliveryRunInput['verdict']>(['pass', 'fail', 'blocked', 'unverified']);
+  const RUN_METHODS = new Set<DeliveryRunInput['method']>([
+    'direct_run',
+    'material_review',
+    'forwarded_report',
+  ]);
+
+  function validateDeliveryRunInputArg(raw: unknown): DeliveryRunInput {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('invalid_delivery_run_input');
+    }
+    const o = raw as Record<string, unknown>;
+    const verdict = o.verdict as DeliveryRunInput['verdict'];
+    if (!RUN_VERDICTS.has(verdict)) throw new Error('invalid_delivery_run_verdict');
+    const method = o.method as DeliveryRunInput['method'];
+    if (!RUN_METHODS.has(method)) throw new Error('invalid_delivery_run_method');
+    const contentSha256 = assertBoundedString(o.contentSha256, 'contentSha256', 64).trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(contentSha256)) throw new Error('invalid_delivery_run_sha256');
+    const loadedArtifacts = Array.isArray(o.loadedArtifacts)
+      ? o.loadedArtifacts.slice(0, 64).map((x) => {
+          const s = assertBoundedString(x, 'loadedArtifact', 64).trim().toLowerCase();
+          if (!/^[0-9a-f]{64}$/.test(s)) throw new Error('invalid_loaded_artifact_sha256');
+          return s;
+        })
+      : (() => {
+          throw new Error('invalid_loaded_artifacts');
+        })();
+    const forwardedBy = Array.isArray(o.forwardedBy)
+      ? o.forwardedBy.slice(0, 32).map((x) => assertBoundedString(x, 'forwardedBy', 160))
+      : [];
+    const candidateId =
+      o.candidateId === null || o.candidateId === undefined || o.candidateId === ''
+        ? null
+        : assertBoundedString(o.candidateId, 'candidateId', 64);
+    return {
+      candidateId,
+      projectNs: assertBoundedString(o.projectNs, 'projectNs', 100),
+      sourceNs: assertBoundedString(o.sourceNs, 'sourceNs', 100),
+      runId:
+        o.runId === null || o.runId === undefined || o.runId === ''
+          ? null
+          : assertBoundedString(o.runId, 'runId', 120),
+      batchId:
+        o.batchId === null || o.batchId === undefined || o.batchId === ''
+          ? null
+          : assertBoundedString(o.batchId, 'batchId', 120),
+      contentSha256,
+      loadedArtifacts,
+      verdict,
+      method,
+      forwardedBy,
+      worktreeReusePermitted: Boolean(o.worktreeReusePermitted),
+      scopeNote: assertBoundedString(o.scopeNote ?? '', 'scopeNote', 500),
+    };
   }
 
   function handle<T>(
@@ -590,7 +751,7 @@ export function registerIpcHandlers(options: {
   });
 
   handle('tracedesk:createBackup', async () => {
-    return worker.call('createBackup', {});
+    return worker.call('createBackup', {}, 120_000);
   });
 
   handle('tracedesk:listBackups', async () => {
@@ -647,12 +808,17 @@ export function registerIpcHandlers(options: {
     const wsId = assertWorkspaceId(workspaceId);
     const preview = await worker.call('previewWorktreeRegistry', { workspaceId: wsId });
     const now = Date.now();
-    for (const entry of preview.entries) {
-      if (!entry.isPrimaryWorkspace) {
-        pendingRegistryEntries.set(`${wsId}::${entry.adminId}`, {
-          rootPath: entry.registeredPath,
-          createdAt: now,
-        });
+    if (preview.repoInstanceId) {
+      for (const entry of preview.entries) {
+        if (!entry.isPrimaryWorkspace) {
+          pendingRegistryEntries.set(`${wsId}::${entry.adminId}`, {
+            rootPath: entry.registeredPath,
+            isMainWorktree: entry.isMainWorktree,
+            adminId: entry.adminId,
+            expectedRepoInstanceId: preview.repoInstanceId,
+            createdAt: now,
+          });
+        }
       }
     }
     for (const [k, v] of pendingRegistryEntries) {
@@ -719,8 +885,10 @@ export function registerIpcHandlers(options: {
     const p = raw as Record<string, unknown>;
     const workspaceId = assertWorkspaceId(p.workspaceId);
     const adminId = assertBoundedString(p.adminId, 'adminId', 200);
-    const cached = pendingRegistryEntries.get(`${workspaceId}::${adminId}`);
+    const cacheKey = `${workspaceId}::${adminId}`;
+    const cached = pendingRegistryEntries.get(cacheKey);
     if (!cached) throw new Error('invalid_or_expired_registry_preview');
+    pendingRegistryEntries.delete(cacheKey);
     const roleHint = p.roleHint !== undefined ? (p.roleHint as WorktreeRoleHint) : 'other';
     if (!WORKTREE_ROLES.has(roleHint)) throw new Error('invalid_worktree_role');
     return worker.call('addAuthorizedWorktree', {
@@ -730,6 +898,11 @@ export function registerIpcHandlers(options: {
       roleHint,
       allowContentRead: true,
       allowDeliveryFiles: typeof p.allowDeliveryFiles === 'boolean' ? p.allowDeliveryFiles : true,
+      registryConstraint: {
+        expectedRepoInstanceId: cached.expectedRepoInstanceId,
+        isMainWorktree: cached.isMainWorktree,
+        expectedAdminId: cached.isMainWorktree ? null : cached.adminId,
+      },
     });
   });
 
@@ -822,11 +995,20 @@ export function registerIpcHandlers(options: {
     const st = await worker.refreshState();
     const summary = st.workspaces.find((w) => w.workspace.workspaceId === wsId);
     if (!summary) throw new Error('workspace_not_found');
+    if (summary.workspace.revoked) throw new Error('workspace_revoked');
+    if (summary.workspace.reauthRequired) throw new Error('reauth_required');
     const cfg = await worker.call('getWorktreeConfig', { workspaceId: wsId });
-    const baseDir =
-      wtKey === 'primary'
-        ? summary.workspace.realRootPath
-        : cfg.authorizedWorktrees.find((a) => a.worktreeKey === wtKey)?.realRootPath;
+    let baseDir: string | undefined;
+    if (wtKey === 'primary') {
+      if (!cfg.allowDeliveryFiles) throw new Error('delivery_files_not_authorized');
+      baseDir = summary.workspace.realRootPath;
+    } else {
+      const target = cfg.authorizedWorktrees.find((a) => a.worktreeKey === wtKey);
+      if (!target) throw new Error('authorized_worktree_not_found');
+      if (target.reauthRequired) throw new Error('worktree_reauth_required');
+      if (!target.allowDeliveryFiles) throw new Error('delivery_files_not_authorized');
+      baseDir = target.realRootPath;
+    }
     if (!baseDir) throw new Error('authorized_worktree_not_found');
 
     const win = getWindow();
@@ -991,9 +1173,9 @@ export function registerIpcHandlers(options: {
       signoffOrArchiveCommit: p.signoffOrArchiveCommit
         ? assertBoundedString(p.signoffOrArchiveCommit, 'signoffOrArchiveCommit', 40)
         : null,
-      buildInputs: (p.buildInputs ?? null) as DeliveryBuildInputs | null,
-      artifacts: Array.isArray(p.artifacts) ? (p.artifacts as DeliveryArtifactSpec[]).slice(0, 32) : [],
-      ownerDecision: (p.ownerDecision ?? null) as DeliveryOwnerDecision | null,
+      buildInputs: validateBuildInputsArg(p.buildInputs),
+      artifacts: validateArtifactsArg(p.artifacts),
+      ownerDecision: validateOwnerDecisionArg(p.ownerDecision),
     });
   });
 
@@ -1002,7 +1184,7 @@ export function registerIpcHandlers(options: {
     const p = raw as Record<string, unknown>;
     return worker.call('recordDeliveryRun', {
       workspaceId: assertWorkspaceId(p.workspaceId),
-      run: p.run as DeliveryRunInput,
+      run: validateDeliveryRunInputArg(p.run),
     });
   });
 }

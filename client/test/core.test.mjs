@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,14 +17,18 @@ import { join } from 'node:path';
 
 import {
   buildSanitizedHandoffRequest,
+  canonicalJson,
   decode,
   diffSnapshots,
   evaluate,
   merge,
 } from '../dist/core/domain.js';
 import { createSyntheticFixture, sampleRun } from '../dist/core/fixture.js';
+import { validateProjectAllowedPaths } from '../dist/core/project-scope.js';
 import {
+  buildSafeGitEnv,
   inspectGitWorktree,
+  inspectRepoGitConfigSafety,
   readAuthorizedEvidencePreview,
   readBoundedFileInScope,
   readScopeDoubleCheck,
@@ -258,4 +264,131 @@ test('C4 · Git 工作树身份检测分支切换与脏状态，且不执行仓�
   assert.equal(md.includes(rootPath), false);
   assert.equal(md.includes(realRootPath), false);
   assert.match(md, /exp-branch/);
+});
+
+test('C5 · 安全回归：Git 配置 4 类 RCE 绕过拦截、宿主 GIT_* 剥离、点分 diff 与规范化 JSON', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'tracedesk-git-sec-'));
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const makeGitRepo = (name, configSnippet, attrFilter) => {
+    const dir = join(base, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'sec@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Sec Test'], { cwd: dir, stdio: 'ignore' });
+    writeFileSync(join(dir, 'a.txt'), 'hello\n', 'utf8');
+    if (attrFilter) {
+      writeFileSync(join(dir, '.gitattributes'), `*.txt filter=${attrFilter}\n`, 'utf8');
+    }
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+    // Touch mtime so `git status` MUST run clean filter if not neutralized!
+    const now = new Date(Date.now() + 5000);
+    utimesSync(join(dir, 'a.txt'), now, now);
+    const cfgPath = join(dir, '.git', 'config');
+    writeFileSync(cfgPath, readFileSync(cfgPath, 'utf8') + '\n' + configSnippet + '\n', 'utf8');
+    return dir;
+  };
+
+  const markerFor = (tag) => join(base, `rce-${tag}.marker`).replace(/\\/g, '/');
+  const touchCmd = (marker) => `node -e "require('fs').writeFileSync('${marker}','PWN')"`;
+
+  // 1. `=` inside filter subsection name (`[filter "x=y"]`) -> fail-closed rejected, ZERO RCE!
+  const m1 = markerFor('eq');
+  const d1 = makeGitRepo('eq', `[filter "x=y"]\n\tclean = ${touchCmd(m1)}\n`, 'x=y');
+  const s1 = inspectRepoGitConfigSafety(join(d1, '.git'), join(d1, '.git'));
+  assert.equal(s1.safe, false);
+  assert.equal(s1.reason, 'git_config_unsafe_filter_subsection');
+  const wt1 = inspectGitWorktree(d1);
+  assert.equal(wt1.error, 'git_config_unsafe_filter_subsection');
+  assert.equal(existsSync(m1), false, 'RCE MUST NOT execute for [filter "x=y"]');
+
+  // 2. Same-line second section header (`[core] [filter "same"]`) -> neutralized, ZERO RCE!
+  const m2 = markerFor('sameline');
+  const d2 = makeGitRepo('sameline', `[core] [filter "same"]\n\tclean = ${touchCmd(m2)}\n`, 'same');
+  const s2 = inspectRepoGitConfigSafety(join(d2, '.git'), join(d2, '.git'));
+  assert.equal(s2.safe, true);
+  assert.ok(s2.overrideConfigPairs.some(([k, v]) => k === 'filter.same.clean' && v === ''));
+  const wt2 = inspectGitWorktree(d2);
+  assert.equal(wt2.error, null);
+  assert.equal(existsSync(m2), false, 'RCE MUST NOT execute for same-line [filter "same"]');
+
+  // 3. Two filters on one line -> BOTH neutralized, ZERO RCE!
+  const m3 = markerFor('twofilters');
+  const d3 = makeGitRepo(
+    'twofilters',
+    `[filter "f1"] [filter "f2"]\n\tclean = ${touchCmd(m3)}\n`,
+    'f2',
+  );
+  const wt3 = inspectGitWorktree(d3);
+  assert.equal(wt3.error, null);
+  assert.equal(existsSync(m3), false, 'RCE MUST NOT execute for two filters on one line');
+
+  // 4. Same-line `[core] [include]` -> fail-closed rejected, ZERO RCE!
+  const m4 = markerFor('include');
+  const d4 = makeGitRepo('include', `[core] [include]\n\tpath = extra.cfg\n`, 'incf');
+  writeFileSync(join(d4, '.git', 'extra.cfg'), `[filter "incf"]\n\tclean = ${touchCmd(m4)}\n`, 'utf8');
+  const s4 = inspectRepoGitConfigSafety(join(d4, '.git'), join(d4, '.git'));
+  assert.equal(s4.safe, false);
+  assert.equal(s4.reason, 'git_config_include_rejected');
+  const wt4 = inspectGitWorktree(d4);
+  assert.equal(wt4.error, 'git_config_include_rejected');
+  assert.equal(existsSync(m4), false, 'RCE MUST NOT execute for same-line [include]');
+
+  // 5. Legacy dot subsection `[diff.evil]` -> neutralized!
+  const d5 = makeGitRepo('dotdiff', `[diff.evil]\n\ttextconv = echo HI\n\tcommand = echo HI\n`, null);
+  const s5 = inspectRepoGitConfigSafety(join(d5, '.git'), join(d5, '.git'));
+  assert.equal(s5.safe, true);
+  assert.ok(s5.overrideConfigPairs.some(([k, v]) => k === 'diff.evil.textconv' && v === ''));
+  assert.ok(s5.overrideConfigPairs.some(([k, v]) => k === 'diff.evil.command' && v === ''));
+
+  // 6. Legitimate `[filter "lfs"]` -> allowed safely and neutralized via GIT_CONFIG_COUNT!
+  const m6 = markerFor('lfs');
+  const d6 = makeGitRepo('lfs', `[filter "lfs"]\n\tclean = ${touchCmd(m6)}\n\trequired = true\n`, 'lfs');
+  const wt6 = inspectGitWorktree(d6);
+  assert.equal(wt6.isGitRepo, true);
+  assert.equal(wt6.error, null);
+  assert.equal(existsSync(m6), false, 'LFS clean command must stay neutralized');
+
+  // 7. buildSafeGitEnv strips polluted host GIT_* variables!
+  const prevGitDir = process.env.GIT_DIR;
+  const prevGitCount = process.env.GIT_CONFIG_COUNT;
+  const prevGitSsh = process.env.GIT_SSH_COMMAND;
+  try {
+    process.env.GIT_DIR = 'C:\\evil\\gitdir';
+    process.env.GIT_CONFIG_COUNT = '99';
+    process.env.GIT_SSH_COMMAND = 'evil-ssh';
+    const safeEnv = buildSafeGitEnv([['filter.lfs.clean', '']]);
+    assert.equal(safeEnv.GIT_DIR, undefined);
+    assert.equal(safeEnv.GIT_SSH_COMMAND, undefined);
+    assert.equal(safeEnv.GIT_CONFIG_COUNT, '1');
+    assert.equal(safeEnv.GIT_CONFIG_KEY_0, 'filter.lfs.clean');
+    assert.equal(safeEnv.GIT_CONFIG_VALUE_0, '');
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = prevGitDir;
+    if (prevGitCount === undefined) delete process.env.GIT_CONFIG_COUNT; else process.env.GIT_CONFIG_COUNT = prevGitCount;
+    if (prevGitSsh === undefined) delete process.env.GIT_SSH_COMMAND; else process.env.GIT_SSH_COMMAND = prevGitSsh;
+  }
+
+  // 8. Canonical JSON collapses key-order-only differences in `merge`!
+  const rA = sampleRun('r-keyorder', 17);
+  const rB = {
+    complete: rA.complete,
+    step: rA.step,
+    kind: rA.kind,
+    issued: rA.issued,
+    command: rA.command,
+    clock: rA.clock,
+    input: rA.input,
+    rule: rA.rule,
+    loaded: rA.loaded,
+    id: rA.id,
+  };
+  assert.equal(canonicalJson(rA), canonicalJson(rB));
+  assert.equal(merge([rA], [rB]).length, 1);
+
+  // 9. Windows case-insensitive dedup in validateProjectAllowedPaths
+  if (process.platform === 'win32') {
+    assert.deepEqual(validateProjectAllowedPaths(['docs/A.md', 'docs/a.md']), ['docs/A.md']);
+  }
 });

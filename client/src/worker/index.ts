@@ -1,3 +1,5 @@
+import { existsSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { buildSanitizedHandoffRequest, diffSnapshots } from '../core/domain.js';
 import { deliveryLookupContext } from '../core/worktree-domain.js';
 import { reverseLookupDeliveryFile } from '../core/delivery-verify.js';
@@ -40,6 +42,30 @@ function requireInit(): { store: TraceDeskStore; reconciler: WorkspaceReconciler
     throw new Error('worker_not_initialized');
   }
   return { store, reconciler, config };
+}
+
+/**
+ * Stops workspace watchers before a configuration/authorization mutation and ALWAYS
+ * restarts them in `finally` if the workspace remains active (even if `fn()` throws a validation error).
+ */
+function withWorkspaceWatchPaused<T>(
+  s: TraceDeskStore,
+  r: WorkspaceReconciler,
+  workspaceId: string,
+  fn: () => T,
+): { value: T; recheck: ReturnType<WorkspaceReconciler['startWorkspace']> | null } {
+  r.stopWorkspace(workspaceId);
+  let value!: T;
+  let recheck: ReturnType<WorkspaceReconciler['startWorkspace']> | null = null;
+  try {
+    value = fn();
+  } finally {
+    const cur = s.getWorkspace(workspaceId);
+    if (cur && !cur.paused && !cur.revoked && !cur.reauthRequired) {
+      recheck = r.startWorkspace(workspaceId);
+    }
+  }
+  return { value, recheck };
 }
 
 function buildReadyPayload(s: TraceDeskStore): WorkerReadyPayload {
@@ -173,28 +199,27 @@ function dispatch<M extends WorkerMethod>(
     case 'updateProjectScope': {
       const { store: s, reconciler: r } = requireInit();
       const p = params as WorkerMethodMap['updateProjectScope']['params'];
-      r.stopWorkspace(p.workspaceId);
-      const workspace = s.updateProjectScope(p.workspaceId, {
-        profile: p.profile,
-        sourceClass: p.sourceClass,
-        allowedPaths: p.allowedPaths,
-        manualMappings: p.manualMappings,
-        permissions: p.permissions,
-      });
-      const recheck = workspace.paused
-        ? {
-            workspaceId: workspace.workspaceId,
-            authGeneration: workspace.authGeneration,
-            via: 'manual' as const,
-            state: 'unknown' as const,
-            reason: 'workspace_paused',
-            added: false,
-            discardedStaleGeneration: false,
-            check: null,
-            lastReview: null,
-            lastProjectSnapshot: s.listProjectSnapshots(workspace.workspaceId).at(-1) ?? null,
-          }
-        : r.startWorkspace(workspace.workspaceId);
+      const { value: workspace, recheck: started } = withWorkspaceWatchPaused(s, r, p.workspaceId, () =>
+        s.updateProjectScope(p.workspaceId, {
+          profile: p.profile,
+          sourceClass: p.sourceClass,
+          allowedPaths: p.allowedPaths,
+          manualMappings: p.manualMappings,
+          permissions: p.permissions,
+        }),
+      );
+      const recheck = started ?? {
+        workspaceId: workspace.workspaceId,
+        authGeneration: workspace.authGeneration,
+        via: 'manual' as const,
+        state: 'unknown' as const,
+        reason: workspace.paused ? 'workspace_paused' : 'reauth_required',
+        added: false,
+        discardedStaleGeneration: false,
+        check: null,
+        lastReview: null,
+        lastProjectSnapshot: s.listProjectSnapshots(workspace.workspaceId).at(-1) ?? null,
+      };
       emitStateChanged('project_scope_updated', workspace.workspaceId);
       return {
         workspace: s.getWorkspace(workspace.workspaceId)!,
@@ -456,11 +481,21 @@ function dispatch<M extends WorkerMethod>(
     }
 
     case 'createBackup': {
-      const { store: s, config: cfg } = requireInit();
+      const { store: s, reconciler: r, config: cfg } = requireInit();
       const p = params as WorkerMethodMap['createBackup']['params'];
       const dir = p?.backupDir || cfg.backupDir;
       const out = s.createAndVerifyBackup(dir, cfg.appVersion, cfg.electronVersion);
       const status = s.getBackupStatus();
+      // Refresh active P2 worktree snapshots so `backup:unverified` clears immediately after a verified backup.
+      for (const ws of s.listWorkspaces()) {
+        if (ws.workspaceKind === 'project_p2' && !ws.revoked && !ws.reauthRequired && !ws.paused) {
+          try {
+            r.reconcileWorktreeNow(ws.workspaceId, 'manual');
+          } catch {
+            // non-fatal; backup itself already succeeded
+          }
+        }
+      }
       emitStateChanged('backup_verified');
       return { ...out, status } as WorkerMethodMap[M]['result'];
     }
@@ -483,45 +518,61 @@ function dispatch<M extends WorkerMethod>(
       if (!config) throw new Error('worker_not_configured');
       const p = params as WorkerMethodMap['restoreBackup']['params'];
 
-      // Verify backup artifact BEFORE closing any live reconciler/store (fixes HIGH-1).
-      const verified = TraceDeskStore.verifyBackupArtifact(p.backupPath, p.manifestPath);
-      if (!verified.ok) {
-        return verified as WorkerMethodMap[M]['result'];
+      // Single-pass streaming stage & verify BEFORE closing any live reconciler/store.
+      const staged = TraceDeskStore.stageAndVerifyBackup(
+        p.backupPath,
+        p.manifestPath,
+        dirname(config.dbPath),
+      );
+      if (!staged.ok) {
+        return staged as WorkerMethodMap[M]['result'];
       }
+      const preStaged = { manifest: staged.manifest, stagedPath: staged.stagedPath };
 
-      if (!store) {
-        // Cold recovery path when primary DB was corrupted at startup (fixes STOP-SHIP-3).
-        const cold = TraceDeskStore.restoreColdFromVerifiedBackup(
-          config.dbPath,
-          p.backupPath,
-          p.manifestPath,
-        );
-        if (!cold.ok) return cold as WorkerMethodMap[M]['result'];
-        store = new TraceDeskStore(config.dbPath);
-        reconciler = startFreshReconciler(store, config);
-        const ready = buildReadyPayload(store);
-        emitStateChanged('backup_restored');
-        return { ok: true, manifest: cold.manifest, ready } as WorkerMethodMap[M]['result'];
-      }
-
-      const activeStore = store;
-      if (reconciler) {
-        reconciler.closeAll();
-        reconciler = null;
-      }
       try {
-        const res = activeStore.restoreFromVerifiedBackup(p.backupPath, p.manifestPath);
-        if (!res.ok) {
-          return res as WorkerMethodMap[M]['result'];
-        }
-        reconciler = startFreshReconciler(activeStore, config);
-        const ready = buildReadyPayload(activeStore);
-        emitStateChanged('backup_restored');
-        return { ok: true, manifest: res.manifest, ready } as WorkerMethodMap[M]['result'];
-      } finally {
-        // Guarantee reconciler is never left closed/bricked if restore threw unexpectedly.
-        if (store && !reconciler) {
+        if (!store) {
+          // Cold recovery path when primary DB was corrupted at startup (fixes STOP-SHIP-3).
+          const cold = TraceDeskStore.restoreColdFromVerifiedBackup(
+            config.dbPath,
+            p.backupPath,
+            p.manifestPath,
+            preStaged,
+          );
+          if (!cold.ok) return cold as WorkerMethodMap[M]['result'];
+          store = new TraceDeskStore(config.dbPath);
           reconciler = startFreshReconciler(store, config);
+          const ready = buildReadyPayload(store);
+          emitStateChanged('backup_restored');
+          return { ok: true, manifest: cold.manifest, ready } as WorkerMethodMap[M]['result'];
+        }
+
+        const activeStore = store;
+        if (reconciler) {
+          reconciler.closeAll();
+          reconciler = null;
+        }
+        try {
+          const res = activeStore.restoreFromVerifiedBackup(p.backupPath, p.manifestPath, preStaged);
+          if (!res.ok) {
+            return res as WorkerMethodMap[M]['result'];
+          }
+          reconciler = startFreshReconciler(activeStore, config);
+          const ready = buildReadyPayload(activeStore);
+          emitStateChanged('backup_restored');
+          return { ok: true, manifest: res.manifest, ready } as WorkerMethodMap[M]['result'];
+        } finally {
+          // Guarantee reconciler is never left closed/bricked if restore threw unexpectedly.
+          if (store && !reconciler) {
+            reconciler = startFreshReconciler(store, config);
+          }
+        }
+      } finally {
+        if (existsSync(preStaged.stagedPath)) {
+          try {
+            rmSync(preStaged.stagedPath, { force: true });
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -564,12 +615,9 @@ function dispatch<M extends WorkerMethod>(
       const { store: s, reconciler: r } = requireInit();
       const p = params as WorkerMethodMap['saveWorktreeConfig']['params'];
       const { workspaceId, ...patch } = p;
-      r.stopWorkspace(workspaceId);
-      const saved = s.saveWorktreeConfig(workspaceId, patch);
-      const ws = s.getWorkspace(workspaceId)!;
-      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
-        r.startWorkspace(workspaceId);
-      }
+      const { value: saved } = withWorkspaceWatchPaused(s, r, workspaceId, () =>
+        s.saveWorktreeConfig(workspaceId, patch),
+      );
       const snap = s.getLatestWorktreeSnapshot(workspaceId);
       emitStateChanged('worktree_config_updated', workspaceId);
       return { config: saved, snapshot: snap } as WorkerMethodMap[M]['result'];
@@ -583,18 +631,17 @@ function dispatch<M extends WorkerMethod>(
       if (ws.revoked) throw new Error('workspace_revoked');
       if (ws.reauthRequired) throw new Error('reauth_required');
       const primaryDirs = ws.projectScope?.permissions.allowGit ? resolveSafeGitDirs(ws.realRootPath) : null;
-      r.stopWorkspace(p.workspaceId);
-      const addedRes = s.addAuthorizedWorktree(p.workspaceId, {
-        rootPath: p.rootPath,
-        alias: p.alias,
-        roleHint: p.roleHint,
-        allowContentRead: p.allowContentRead,
-        allowDeliveryFiles: p.allowDeliveryFiles,
-        primaryRepoInstanceId: primaryDirs?.repoInstanceId ?? null,
-      });
-      if (!ws.paused) {
-        r.startWorkspace(p.workspaceId);
-      }
+      const { value: addedRes } = withWorkspaceWatchPaused(s, r, p.workspaceId, () =>
+        s.addAuthorizedWorktree(p.workspaceId, {
+          rootPath: p.rootPath,
+          alias: p.alias,
+          roleHint: p.roleHint,
+          allowContentRead: p.allowContentRead,
+          allowDeliveryFiles: p.allowDeliveryFiles,
+          primaryRepoInstanceId: primaryDirs?.repoInstanceId ?? null,
+          registryConstraint: p.registryConstraint,
+        }),
+      );
       const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
       emitStateChanged('worktree_authorized', p.workspaceId);
       return { ...addedRes, snapshot: snap } as WorkerMethodMap[M]['result'];
@@ -603,12 +650,9 @@ function dispatch<M extends WorkerMethod>(
     case 'revokeAuthorizedWorktree': {
       const { store: s, reconciler: r } = requireInit();
       const p = params as WorkerMethodMap['revokeAuthorizedWorktree']['params'];
-      r.stopWorkspace(p.workspaceId);
-      const updatedCfg = s.revokeAuthorizedWorktree(p.workspaceId, p.worktreeKey);
-      const ws = s.getWorkspace(p.workspaceId)!;
-      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
-        r.startWorkspace(p.workspaceId);
-      }
+      const { value: updatedCfg } = withWorkspaceWatchPaused(s, r, p.workspaceId, () =>
+        s.revokeAuthorizedWorktree(p.workspaceId, p.worktreeKey),
+      );
       const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
       emitStateChanged('worktree_revoked', p.workspaceId);
       return { config: updatedCfg, snapshot: snap } as WorkerMethodMap[M]['result'];
@@ -619,17 +663,17 @@ function dispatch<M extends WorkerMethod>(
       const p = params as WorkerMethodMap['reauthorizeSiblingWorktree']['params'];
       const ws = s.getWorkspace(p.workspaceId);
       if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
+      if (ws.revoked) throw new Error('workspace_revoked');
+      if (ws.reauthRequired) throw new Error('primary_workspace_reauth_required');
       const primaryDirs = ws.projectScope?.permissions.allowGit ? resolveSafeGitDirs(ws.realRootPath) : null;
-      r.stopWorkspace(p.workspaceId);
-      const updatedCfg = s.reauthorizeSiblingWorktree(
-        p.workspaceId,
-        p.worktreeKey,
-        p.rootPath,
-        primaryDirs?.repoInstanceId ?? null,
+      const { value: updatedCfg } = withWorkspaceWatchPaused(s, r, p.workspaceId, () =>
+        s.reauthorizeSiblingWorktree(
+          p.workspaceId,
+          p.worktreeKey,
+          p.rootPath,
+          primaryDirs?.repoInstanceId ?? null,
+        ),
       );
-      if (!ws.paused && !ws.reauthRequired && !ws.revoked) {
-        r.startWorkspace(p.workspaceId);
-      }
       const snap = s.getLatestWorktreeSnapshot(p.workspaceId);
       emitStateChanged('worktree_reauthorized', p.workspaceId);
       return { config: updatedCfg, snapshot: snap } as WorkerMethodMap[M]['result'];

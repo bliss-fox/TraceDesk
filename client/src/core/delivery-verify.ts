@@ -750,6 +750,8 @@ export function aggregateDeliveryRuns(runs: DeliveryRunRecord[]): {
       if (version) {
         version.importCount += item.importCount;
         version.forwardedBy = [...new Set([...version.forwardedBy, ...item.forwardedBy])];
+        // Conservatively reflect unpermitted cross-tree declarations so displayed status matches unpermittedCrossTreeCount.
+        version.worktreeReusePermitted = version.worktreeReusePermitted && item.worktreeReusePermitted;
       } else {
         versions.set(key, { ...item });
       }
@@ -819,7 +821,10 @@ export function collectDeliveryRuns(
 }
 
 export function missingCrossTreePermission(run: DeliveryRunRecord): boolean {
-  return !run.worktreeReusePermitted && /跨树|cross-worktree/i.test(run.scopeNote);
+  return (
+    !run.worktreeReusePermitted &&
+    /跨树|跨工作树|实施树|另树|cross-worktree|sibling\s+worktree|other\s+worktree/i.test(run.scopeNote)
+  );
 }
 
 export type VerifyWorktreeTarget = {
@@ -1163,10 +1168,21 @@ export function reverseLookupDeliveryFile(input: {
     sourceRuns: DeliveryRunRecord[],
   ) => {
     const usable = new Set(sourceRuns.filter(history.usable).map(runKey));
+    const sourceUnpermitted = new Set(
+      sourceRuns.filter((r) => !history.usable(r) && missingCrossTreePermission(r)).map(runKey),
+    );
     const runsSummary = matchedRuns.length
       ? `命中 ${matchedRuns.length} 条历史运行（${matchedRuns.map((r) => {
-          const scope = r.conflictFlag ? '内容冲突' : !r.runId || !r.batchId ? '标识待核'
-            : usable.has(runKey(r)) ? '本来源' : '仅历史命中，未用于本来源';
+          const rk = runKey(r);
+          const scope = r.conflictFlag
+            ? '内容冲突'
+            : !r.runId || !r.batchId
+              ? '标识待核'
+              : usable.has(rk)
+                ? '本来源'
+                : sourceUnpermitted.has(rk)
+                  ? '仅历史命中（本来源缺跨树许可，未用于本来源）'
+                  : '仅历史命中，未用于本来源';
           return `${r.runId ?? '缺ID'}:${r.verdict} · ${scope}`;
         }).join('、')}）`
       : '无记录加载该摘要的历史运行';
@@ -1269,26 +1285,51 @@ export function evaluateRemoteVerification(
   targetRef: string,
   targetOid: string | null,
   localTrackingRef: { refName: string; oid: string } | null,
+  expectedRemoteName?: string,
 ): {
   status: 'verified_by_receipt' | 'receipt_stale' | 'not_checked_offline';
   detail: string;
   receiptId: string | null;
 } {
   const normalizedTarget = targetRef.startsWith('refs/') ? targetRef : `refs/heads/${targetRef}`;
-  const matchingRefReceipts = receipts
-    .filter((r) => {
-      const rr = r.targetRef.startsWith('refs/') ? r.targetRef : `refs/heads/${r.targetRef}`;
-      return rr === normalizedTarget;
-    })
-    .sort((a, b) => b.verifiedAt.localeCompare(a.verifiedAt));
+  const derivedRemote =
+    expectedRemoteName?.trim() ||
+    (localTrackingRef?.refName?.includes('/') ? localTrackingRef.refName.split('/')[0] : '') ||
+    'origin';
+  const expectedRemoteLower = derivedRemote.toLowerCase();
+
+  const parseReceiptTime = (iso: string): number => {
+    if (!iso) return Number.NEGATIVE_INFINITY;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+  };
+  const compareReceiptsDesc = (a: RemoteVerificationReceipt, b: RemoteVerificationReceipt): number => {
+    const ta = parseReceiptTime(a.verifiedAt);
+    const tb = parseReceiptTime(b.verifiedAt);
+    if (ta !== tb) return tb - ta;
+    return (b.verifiedAt || '').localeCompare(a.verifiedAt || '');
+  };
+
+  const refReceipts = receipts.filter((r) => {
+    const rr = r.targetRef.startsWith('refs/') ? r.targetRef : `refs/heads/${r.targetRef}`;
+    return rr === normalizedTarget;
+  });
+  const matchingRefReceipts = refReceipts
+    .filter((r) => (r.remoteName?.trim() || 'origin').toLowerCase() === expectedRemoteLower)
+    .sort(compareReceiptsDesc);
 
   if (matchingRefReceipts.length === 0) {
+    const otherRemotes = [...new Set(refReceipts.map((r) => r.remoteName?.trim() || 'unknown'))];
+    const otherNote =
+      otherRemotes.length > 0
+        ? `（仅有其他远端 ${otherRemotes.join('/')} 的回执，未匹配预期远端 ${derivedRemote}）`
+        : '';
     const localNote = localTrackingRef
       ? `（本机跟踪引用 ${localTrackingRef.refName}@${localTrackingRef.oid.slice(0, 7)} 仅为本地缓存观察，不等同于远端核实）`
       : '（离线默认关闭联网，无远端核实回执）';
     return {
       status: 'not_checked_offline',
-      detail: `远端未核${localNote}。`,
+      detail: `远端未核${otherNote}${localNote}。`,
       receiptId: null,
     };
   }

@@ -97,7 +97,7 @@ function splitPipeRow(line: string): string[] {
 
 function isTableSeparatorRow(cells: string[]): boolean {
   if (!cells.length) return false;
-  return cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
+  return cells.every((c) => /^:?-{1,}:?$/.test(c.trim()));
 }
 
 export function extractInlineLinks(text: string, line: number): MarkdownLink[] {

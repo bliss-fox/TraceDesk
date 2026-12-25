@@ -345,9 +345,14 @@ test('项目预览 · 首次和再次列举仅取元数据，确认后仅打开�
   });
   const reads = [];
   const read = fs.readFileSync;
+  const open = fs.openSync;
   t.mock.method(fs, 'readFileSync', (file, ...args) => {
     if (typeof file === 'string' && file.startsWith(fx.root)) reads.push(file);
     return read(file, ...args);
+  });
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(fx.root)) reads.push(file);
+    return open(file, ...args);
   });
   const preview = previewProjectScope(fx.root);
   assert.deepEqual(reads, []);
@@ -2120,4 +2125,77 @@ test('P2A-16 · 旧库评估器升级（rev 2 p2.1a-eval-v2 → rev 3 p2.1a-eval
     fxReauth.dispose();
     dbDir.dispose();
   }
+});
+
+test('P2A-17 · TraceDesk evidenceSections 提取 tested_commit 与 Genesis 泛化阶段冲突/不误标 signoff_commit', (t) => {
+  // 1. TraceDesk `## 依据与核对（对应代码 <hash>）` MUST populate tested_commit!
+  const tdFx = createTempDir('td-evidence-sec-');
+  t.after(() => tdFx.dispose());
+  const codeHash = '6d3b56542dbb0017fdf76d954f392858f45a0f5e';
+  writeFixtureFiles(tdFx.root, {
+    'docs/CURRENT_HANDOFF.md': [
+      '# TraceDesk 当前交接｜P2.1-B 开发中',
+      '',
+      '## 当前状态',
+      '- 当前状态：P2.1-B 开发中。负责人尚未作阶段验收决定。',
+      '',
+      `## 依据与核对（对应代码 \`${codeHash}\`）`,
+      '- 开发者已运行本机核对。',
+      '',
+      '## 下一项操作与停点',
+      '1. 下一责任角色为项目负责人。',
+      '',
+    ].join('\n'),
+    'README.md': '# TraceDesk\n',
+  });
+  const tdPrev = previewProjectScope(tdFx.root);
+  const tdRead = readProjectScopeDoubleCheck(
+    tdFx.root,
+    tdFx.root,
+    makeProjectScope(tdPrev, { profile: 'tracedesk', allowGit: false }),
+  );
+  assert.equal(tdRead.ok, true);
+  const tdOv = evaluateProjectBatch(tdRead.batch, 'TraceDesk', 'real_project');
+  assert.ok(
+    tdOv.versionContext.identities.some((i) => i.role === 'tested_commit' && i.value === codeHash),
+    `Expected tested_commit=${codeHash} from evidenceSections heading`,
+  );
+
+  // 2. Genesis: M2.6 passed WITHOUT explicit signoff commit in handoff MUST NOT attribute localHead as signoff_commit!
+  const gFx = createTempDir('td-gen-signoff-');
+  t.after(() => gFx.dispose());
+  const gFiles = buildSyntheticGenesisFiles('m3_open');
+  gFiles['docs/CURRENT_HANDOFF.md'] = gFiles['docs/CURRENT_HANDOFF.md'].replace(
+    /以\s*`[0-9a-f]+`\s*的签署状态为准[。.]?/g,
+    '后续文档更新。',
+  );
+  writeFixtureFiles(gFx.root, gFiles);
+  const headOid = initGitFixture(gFx.root, 'later non-signoff commit');
+  const gPrev = previewProjectScope(gFx.root);
+  const gRead = readProjectScopeDoubleCheck(gFx.root, gFx.root, makeProjectScope(gPrev, { allowGit: true }));
+  assert.equal(gRead.ok, true);
+  const gOv = evaluateProjectBatch(gRead.batch, 'Genesis', 'synthetic_sample');
+  assert.equal(gOv.versionContext.localHead, headOid);
+  assert.equal(
+    gOv.versionContext.identities.some((i) => i.role === 'signoff_commit' && i.value === headOid),
+    false,
+    'Later non-signoff localHead MUST NOT be fabricated as signoff_commit',
+  );
+
+  // 3. Genesis generalized conflict detection beyond M2.6/M3 (e.g., M3.1)!
+  const gConflictFx = createTempDir('td-gen-m31-');
+  t.after(() => gConflictFx.dispose());
+  const cFiles = buildSyntheticGenesisFiles('m3_open');
+  cFiles['docs/ARCHITECTURE.md'] = cFiles['docs/ARCHITECTURE.md'].replace(
+    '| M3 | M2.6 | 开发中 | — |',
+    '| M3 | M2.6 | 通过 | [aaaaaaa](reviews/M3.md) |\n| M3.1 | M3 | 未启动 | — |',
+  );
+  cFiles['docs/CURRENT_HANDOFF.md'] = '# Genesis 当前交接｜已进入 M3.1 接触与摩擦\n\n已进入 M3.1 阶段开发。\n';
+  writeFixtureFiles(gConflictFx.root, cFiles);
+  const cPrev = previewProjectScope(gConflictFx.root);
+  const cRead = readProjectScopeDoubleCheck(gConflictFx.root, gConflictFx.root, makeProjectScope(cPrev, { allowGit: false }));
+  assert.equal(cRead.ok, true);
+  const cOv = evaluateProjectBatch(cRead.batch, 'Genesis-M31', 'synthetic_sample');
+  assert.equal(cOv.hasBlockingConflict, true);
+  assert.ok(cOv.gaps.some((g) => g.id === 'genesis:handoff-ahead-m3.1'));
 });

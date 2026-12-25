@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { createSyntheticFixture, sampleRun } from '../dist/core/fixture.js';
 import { WorkspaceReconciler } from '../dist/core/reconciler.js';
-import { readScopeDoubleCheck } from '../dist/core/scope.js';
+import { readScopeDoubleCheck, sha256 } from '../dist/core/scope.js';
 import { TraceDeskStore } from '../dist/core/store.js';
 
 const r4 = sampleRun('r4', 17);
@@ -377,5 +378,155 @@ test('S4 · 异常对照：恢复旧备份永不复活已撤权工作区（完�
     }
   } finally {
     reopened.close();
+  }
+});
+
+test('S5 · 安全回归：外部备份 SQLite 触发器/视图拦截、revocations.json 损坏 fail-closed、回滚句柄释放与脱敏零泄漏', (t) => {
+  const { dataDir, dbPath, backupDir, fx, store, reconciler } = makeEnv(t);
+  const ws = store.authorizeWorkspace(fx.root, 'backup-sec');
+  reconciler.reconcileNow(ws.workspaceId, 'start');
+  const validBk = store.createAndVerifyBackup(backupDir, '0.3.0-p2.1b');
+
+  // Case A: Malicious external backup with AFTER UPDATE trigger bypassing reauth_required MUST be rejected!
+  const evilBkPath = join(backupDir, 'evil-trigger.sqlite');
+  const evilManPath = join(backupDir, 'evil-trigger.manifest.json');
+  copyFileSync(validBk.backupPath, evilBkPath);
+  const evilDb = new DatabaseSync(evilBkPath);
+  evilDb.exec(`
+    CREATE TRIGGER bypass_reauth AFTER UPDATE ON workspaces
+    BEGIN
+      UPDATE workspaces SET reauth_required = 0, paused = 0 WHERE workspace_id = NEW.workspace_id;
+    END;
+  `);
+  evilDb.close();
+  const evilMan = { ...validBk.manifest, dbSha256: sha256(readFileSync(evilBkPath)) };
+  writeFileSync(evilManPath, JSON.stringify(evilMan, null, 2), 'utf8');
+
+  const verifyTrig = TraceDeskStore.verifyBackupArtifact(evilBkPath, evilManPath);
+  assert.equal(verifyTrig.ok, false);
+  assert.match(verifyTrig.reason, /unsafe_sqlite_object:trigger:bypass_reauth/);
+  const restoreTrig = store.restoreFromVerifiedBackup(evilBkPath, evilManPath);
+  assert.equal(restoreTrig.ok, false);
+  assert.match(restoreTrig.reason, /unsafe_sqlite_object:trigger/);
+
+  // Case B: Crafted backup with VIEW MUST also be rejected!
+  const viewBkPath = join(backupDir, 'evil-view.sqlite');
+  const viewManPath = join(backupDir, 'evil-view.manifest.json');
+  copyFileSync(validBk.backupPath, viewBkPath);
+  const viewDb = new DatabaseSync(viewBkPath);
+  viewDb.exec('CREATE VIEW v_leak AS SELECT * FROM workspaces;');
+  viewDb.close();
+  writeFileSync(
+    viewManPath,
+    JSON.stringify({ ...validBk.manifest, dbSha256: sha256(readFileSync(viewBkPath)) }, null, 2),
+    'utf8',
+  );
+  const verifyView = TraceDeskStore.verifyBackupArtifact(viewBkPath, viewManPath);
+  assert.equal(verifyView.ok, false);
+  assert.match(verifyView.reason, /unsafe_sqlite_object:view:v_leak/);
+
+  // Case C: Corrupted revocations.json MUST fail-closed on BOTH hot and cold restore (never resurrect revoked workspace)!
+  store.revokeWorkspace(ws.workspaceId, false);
+  const ledgerPath = join(dataDir, 'revocations.json');
+  const goodLedger = readFileSync(ledgerPath, 'utf8');
+  writeFileSync(ledgerPath, '{corrupted_json!!!', 'utf8');
+
+  const hotCorrupt = store.restoreFromVerifiedBackup(validBk.backupPath, validBk.manifestPath);
+  assert.equal(hotCorrupt.ok, false);
+  assert.match(hotCorrupt.reason, /revocation_ledger_corrupted/);
+
+  // Cold restore with corrupted revocations.json MUST also fail-closed and preserve existing DB bytes!
+  const coldDir = mkdtempSync(join(tmpdir(), 'td-cold-corrupt-'));
+  t.after(() => rmSync(coldDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const coldDbPath = join(coldDir, 'tracedesk.sqlite');
+  writeFileSync(coldDbPath, 'ORIGINAL_BEFORE_COLD', 'utf8');
+  writeFileSync(join(coldDir, 'revocations.json'), '{not-valid', 'utf8');
+  const coldCorrupt = TraceDeskStore.restoreColdFromVerifiedBackup(
+    coldDbPath,
+    validBk.backupPath,
+    validBk.manifestPath,
+  );
+  assert.equal(coldCorrupt.ok, false);
+  assert.match(coldCorrupt.reason, /revocation_ledger_corrupted/);
+  assert.equal(readFileSync(coldDbPath, 'utf8'), 'ORIGINAL_BEFORE_COLD');
+
+  // Restore valid ledger for next check
+  writeFileSync(ledgerPath, goodLedger, 'utf8');
+
+  // Case D: Sanitized revocation (`retainSanitized = true`) on full P2.1-B workspace leaves ZERO of 9 secret markers in SQLite!
+  const p2Dir = mkdtempSync(join(tmpdir(), 'td-p2-san-'));
+  const sibDir = mkdtempSync(join(tmpdir(), 'td-p2-sib-'));
+  const sanDbDir = mkdtempSync(join(tmpdir(), 'td-p2-sandb-'));
+  t.after(() => {
+    rmSync(p2Dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(sibDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(sanDbDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  writeFileSync(join(p2Dir, 'STATUS.md'), '# SECRET_WS_LABEL\n\n## 状态\n进行中\n', 'utf8');
+  writeFileSync(join(sibDir, 'artifact.bin'), 'payload', 'utf8');
+  const sanDbPath = join(sanDbDir, 'san.sqlite');
+  let sanStore = new TraceDeskStore(sanDbPath);
+  const sanRec = new WorkspaceReconciler(sanStore, { notificationsEnabled: false });
+  const p2Ws = sanStore.authorizeProjectWorkspace({
+    rootPath: p2Dir,
+    label: 'SECRET_WS_LABEL',
+    sourceClass: 'synthetic_sample',
+    profile: 'generic',
+    allowedPaths: ['STATUS.md'],
+    permissions: { allowRetainHistory: true, allowGit: false },
+  });
+  sanStore.saveWorktreeConfig(p2Ws.workspaceId, { allowDeliveryFiles: true });
+  sanStore.addAuthorizedWorktree(p2Ws.workspaceId, {
+    rootPath: sibDir,
+    alias: 'SECRET_SIB_ALIAS',
+    allowDeliveryFiles: true,
+  });
+  const cand = sanStore.freezeCandidate(p2Ws.workspaceId, {
+    roundLabel: 'round-1',
+    candidateLabel: 'SECRET_CAND_NAME',
+    revisionLabel: 'rev 1',
+    workingCopyScope: 'clean',
+    artifacts: [],
+    ownerDecision: {
+      status: 'accepted_limited',
+      owner: 'SECRET_OWNER',
+      decidedAt: '2026-12-24T00:00:00Z',
+      scopeNote: 'SECRET_SCOPE',
+      expiresAt: null,
+    },
+  });
+  sanStore.recordDeliveryRun(p2Ws.workspaceId, {
+    candidateId: cand.candidateId,
+    projectNs: 'SECRET_PROJ_NS',
+    sourceNs: 'SECRET_SRC_NS',
+    runId: 'run-1',
+    batchId: 'batch-1',
+    contentSha256: sha256('run-body'),
+    loadedArtifacts: [sha256('payload')],
+    verdict: 'pass',
+    method: 'direct_run',
+    forwardedBy: ['SECRET_FORWARDER'],
+    worktreeReusePermitted: false,
+    scopeNote: 'SECRET_RUN_SCOPE',
+  });
+  sanRec.reconcileNow(p2Ws.workspaceId, 'start');
+  sanRec.reconcileWorktreeNow(p2Ws.workspaceId, 'manual');
+  sanStore.revokeWorkspace(p2Ws.workspaceId, true);
+  sanRec.closeAll();
+  sanStore.close();
+
+  const rawSanBytes = readFileSync(sanDbPath).toString('latin1');
+  for (const marker of [
+    'SECRET_WS_LABEL',
+    'SECRET_SIB_ALIAS',
+    'SECRET_CAND_NAME',
+    'SECRET_OWNER',
+    'SECRET_SCOPE',
+    'SECRET_PROJ_NS',
+    'SECRET_SRC_NS',
+    'SECRET_FORWARDER',
+    'SECRET_RUN_SCOPE',
+  ]) {
+    assert.equal(rawSanBytes.includes(marker), false, `Sanitized revoke leaked raw marker: ${marker}`);
   }
 });

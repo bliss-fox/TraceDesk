@@ -496,14 +496,18 @@ test('P2PKG-03 · TraceDesk 四版交接打包实测（独立/顺序/修订冲�
     app = null;
   }
 
-  // Part B: REAL packaged upgrade from frozen Candidate #2 binary (p2.1a-eval-v1) -> C3 rev 3 (p2.1a-eval-v3) on 3630eff!
-  if (existsSync(prevC2TestExe)) {
+  // Part B: REAL packaged upgrade from frozen Candidate #2 binary (p2.1a-eval-v1) -> current evaluator on 3630eff!
+  await t.test('P2PKG-03B · 历史冻结包 C2 (p2.1a-eval-v1) 实机升级对照', async (sub) => {
+    if (!existsSync(prevC2TestExe)) {
+      sub.skip(`legacy packaged binary missing: ${prevC2TestExe}`);
+      return;
+    }
     const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-upg-c2-'));
     const fxAct = createTempDir('td-p2pkg3-upg-act-');
     const fxRev = createTempDir('td-p2pkg3-upg-rev-');
     let appC2 = null;
     let appC3 = null;
-    t.after(async () => {
+    sub.after(async () => {
       await appC2?.quitAndWait();
       await appC3?.quitAndWait();
       await new Promise((r) => setTimeout(r, 250));
@@ -567,17 +571,21 @@ test('P2PKG-03 · TraceDesk 四版交接打包实测（独立/顺序/修订冲�
 
     await appC3.quitAndWait();
     appC3 = null;
-  }
+  });
 
-  // Part C: REAL packaged upgrade from frozen Candidate #3 rev 2 (p2.1a-eval-v2) -> C3 rev 3 (p2.1a-eval-v3) on e07dd03!
-  if (existsSync(prevC3r2TestExe)) {
+  // Part C: REAL packaged upgrade from frozen Candidate #3 rev 2 (p2.1a-eval-v2) -> current evaluator on e07dd03!
+  await t.test('P2PKG-03C · 历史冻结包 C3 rev 2 (p2.1a-eval-v2) 实机升级对照', async (sub) => {
+    if (!existsSync(prevC3r2TestExe)) {
+      sub.skip(`legacy packaged binary missing: ${prevC3r2TestExe}`);
+      return;
+    }
     const dataDir = mkdtempSync(join(tmpdir(), 'td-p2pkg3-upg-r2-'));
     const fxAct = createTempDir('td-p2pkg3-r2-act-');
     const fxRev = createTempDir('td-p2pkg3-r2-rev-');
     const fxReauth = createTempDir('td-p2pkg3-r2-reauth-');
     let appR2 = null;
     let appR3 = null;
-    t.after(async () => {
+    sub.after(async () => {
       await appR2?.quitAndWait();
       await appR3?.quitAndWait();
       await new Promise((r) => setTimeout(r, 250));
@@ -676,5 +684,5 @@ test('P2PKG-03 · TraceDesk 四版交接打包实测（独立/顺序/修订冲�
 
     await appR3.quitAndWait();
     appR3 = null;
-  }
+  });
 });

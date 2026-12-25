@@ -175,6 +175,7 @@ async function runBenchmark() {
     ['--test-pipe', pipePath, '--start-hidden', '--debounce-ms', '250', '--poll-ms', '60000', '--data-dir', dataDir],
     { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
   );
+  proc.stderr?.resume();
 
   try {
     const readyEv = await readyPromise;

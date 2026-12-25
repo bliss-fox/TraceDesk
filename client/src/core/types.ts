@@ -1,9 +1,15 @@
 export const SCHEMA_VERSION = 3;
 export const EVALUATOR_VERSION = 'p1-eval-v1';
-export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v3';
-export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v4';
+export const PROJECT_EVALUATOR_VERSION = 'p2.1b-eval-v4';
+export const WORKTREE_EVALUATOR_VERSION = 'p2.1b-wt-v5';
 export const SCOPE_VERSION = 'p1-scope-v1';
 export const PROJECT_SCOPE_VERSION = 'p2.1a-scope-v1';
+
+export type RegistryWorktreeConstraint = {
+  expectedRepoInstanceId: string;
+  isMainWorktree: boolean;
+  expectedAdminId: string | null;
+};
 
 export type WorkspaceKind = 'synthetic_p1' | 'project_p2';
 export type SourceClass = 'real_project' | 'synthetic_sample';

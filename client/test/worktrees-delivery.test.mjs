@@ -31,6 +31,7 @@ import {
 } from './p2b-expectations.mjs';
 import {
   aggregateDeliveryRuns,
+  evaluateRemoteVerification,
   hashAuthorizedDeliveryFile,
   loadDeliverySourcesFromWorktree,
   reverseLookupDeliveryFile,
@@ -527,9 +528,14 @@ test('项目约定 · 纯文件模式的工作树核对不打开未授权的 Git
   });
   const reads = [];
   const read = fs.readFileSync;
+  const open = fs.openSync;
   t.mock.method(fs, 'readFileSync', (file, ...args) => {
     if (typeof file === 'string' && file.startsWith(tmp.base)) reads.push(file);
     return read(file, ...args);
+  });
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(tmp.base)) reads.push(file);
+    return open(file, ...args);
   });
   const result = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual').snapshot.overview;
   assert.deepEqual(reads, []);
@@ -1521,9 +1527,13 @@ test('P2B-08 · Scenario E4：Schema v2 数据库升级与备份兼容、不放�
   store = new TraceDeskStore(dbPath);
   rec = new WorkspaceReconciler(store, { notificationsEnabled: false });
 
-  // 3. Add sibling worktree with secret alias + enable history -> backup -> revoke sibling -> verify ZERO bytes of sibling in SQLite!
+  // 3. Add TWO sibling worktrees (sibRevoked with secret alias + sibSurviving for disarm-on-restore check) -> backup!
   const secretAlias = 'SECRET_SIBLING_TOKEN_98765';
   const dirs = resolveSafeGitDirs(fx.mainRoot);
+  const extraSibDir = mkdtempSync(join(tmpdir(), 'td-p2b-surviving-sib-'));
+  t.after(() => rmSync(extraSibDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  writeFiles(extraSibDir, { 'note.txt': 'surviving sibling' });
+
   store.saveWorktreeConfig(ws.workspaceId, {
     allowWorktreeRegistry: true,
     allowWorktreeHistory: true,
@@ -1536,6 +1546,12 @@ test('P2B-08 · Scenario E4：Schema v2 数据库升级与备份兼容、不放�
     allowDeliveryFiles: true,
     primaryRepoInstanceId: dirs.repoInstanceId,
   });
+  const sibSurviving = store.addAuthorizedWorktree(ws.workspaceId, {
+    rootPath: extraSibDir,
+    alias: 'Surviving-Sibling',
+    allowDeliveryFiles: true,
+    primaryRepoInstanceId: dirs.repoInstanceId,
+  });
   store.saveTaskBinding(ws.workspaceId, {
     action: 'bind_commit_only',
     worktreeKey: sib.added.worktreeKey,
@@ -1544,16 +1560,18 @@ test('P2B-08 · Scenario E4：Schema v2 数据库升级与备份兼容、不放�
   });
   rec.reconcileWorktreeNow(ws.workspaceId, 'manual');
 
-  // Create v3 backup BEFORE revocation
+  // Create v3 backup BEFORE revocation (contains BOTH sib and sibSurviving)
   const v3Bk = store.createAndVerifyBackup(backupDir, '0.3.0-p2.1b');
   assert.equal(v3Bk.manifest.schemaVersion, SCHEMA_VERSION);
+  assert.equal(store.getBackupStatus().verified, true);
 
   // Disable history -> cached commit history immediately scrubbed!
   store.saveWorktreeConfig(ws.workspaceId, { allowWorktreeHistory: false });
   assert.equal(store.getLatestWorktreeSnapshot(ws.workspaceId).overview.history.commits.length, 0);
 
-  // Revoke ONLY the sibling worktree -> primary stays alive, ZERO bytes of secretAlias or secret note remain in SQLite!
+  // Revoke ONLY `sib` -> primary & sibSurviving stay alive, pre-revocation backup invalidated, ZERO bytes of secretAlias/note/path remain!
   store.revokeAuthorizedWorktree(ws.workspaceId, sib.added.worktreeKey);
+  assert.equal(store.getBackupStatus().verified, false, 'Single-sibling revocation must invalidate pre-revocation backup');
   rec.closeAll();
   store.close();
 
@@ -1562,22 +1580,42 @@ test('P2B-08 · Scenario E4：Schema v2 数据库升级与备份兼容、不放�
   assert.equal(rawBytesAfterSibRevoke.includes(Buffer.from('SECRET_BINDING_NOTE_43210')), false, 'Revoked sibling binding note must be scrubbed');
   assert.equal(rawBytesAfterSibRevoke.includes(Buffer.from(fx.implRoot)), false, 'Revoked sibling path must be scrubbed');
 
-  // 4. Restore v3 backup -> workspace AND its sibling tree MUST both be disarmed (reauthRequired = true)!
+  // 4A. Restore v3 backup -> revoked `sib` MUST NOT resurrect (durable revocations.json!), while `sibSurviving` MUST be disarmed!
   store = new TraceDeskStore(dbPath);
   const restV3 = store.restoreFromVerifiedBackup(v3Bk.backupPath, v3Bk.manifestPath);
   assert.equal(restV3.ok, true);
   assert.equal(store.getWorkspace(ws.workspaceId).reauthRequired, true);
   const restoredCfg = store.getWorktreeConfig(ws.workspaceId);
-  assert.equal(restoredCfg.authorizedWorktrees[0].reauthRequired, true);
+  assert.equal(
+    restoredCfg.authorizedWorktrees.some((a) => a.worktreeKey === sib.added.worktreeKey),
+    false,
+    'Restoring pre-revocation backup MUST NEVER resurrect a revoked sibling worktree',
+  );
+  const restoredSurviving = restoredCfg.authorizedWorktrees.find(
+    (a) => a.worktreeKey === sibSurviving.added.worktreeKey,
+  );
+  assert.ok(restoredSurviving, 'Non-revoked sibling must still exist after restore');
+  assert.equal(restoredSurviving.reauthRequired, true);
+  store.close();
+  const rawAfterRestore = readFileSync(dbPath);
+  assert.equal(rawAfterRestore.includes(Buffer.from(secretAlias)), false, 'Restored DB must not leak revoked sibling alias');
+  assert.equal(rawAfterRestore.includes(Buffer.from(fx.implRoot)), false, 'Restored DB must not leak revoked sibling path');
 
-  // Reauthorize primary ONLY -> sibling MUST still stay reauthRequired until explicitly reauthorized!
+  // 4B. Reauthorize primary ONLY -> surviving sibling MUST still stay reauthRequired until explicitly reauthorized!
+  store = new TraceDeskStore(dbPath);
   store.reauthorizeWorkspace(ws.workspaceId, fx.mainRoot);
   assert.equal(store.getWorkspace(ws.workspaceId).reauthRequired, false);
-  assert.equal(store.getWorktreeConfig(ws.workspaceId).authorizedWorktrees[0].reauthRequired, true);
+  assert.equal(
+    store.getWorktreeConfig(ws.workspaceId).authorizedWorktrees.find((a) => a.worktreeKey === sibSurviving.added.worktreeKey).reauthRequired,
+    true,
+  );
 
-  // Explicitly reauthorize sibling -> now readable again!
-  store.reauthorizeSiblingWorktree(ws.workspaceId, sib.added.worktreeKey, fx.implRoot, dirs.repoInstanceId);
-  assert.equal(store.getWorktreeConfig(ws.workspaceId).authorizedWorktrees[0].reauthRequired, false);
+  // Explicitly reauthorize surviving sibling -> now readable again!
+  store.reauthorizeSiblingWorktree(ws.workspaceId, sibSurviving.added.worktreeKey, extraSibDir, dirs.repoInstanceId);
+  assert.equal(
+    store.getWorktreeConfig(ws.workspaceId).authorizedWorktrees.find((a) => a.worktreeKey === sibSurviving.added.worktreeKey).reauthRequired,
+    false,
+  );
 
   // 5. Full workspace revocation -> ZERO bytes of primary/sibling paths remain, AND restoring v2 backup NEVER resurrects it!
   store.revokeWorkspace(ws.workspaceId, false);
@@ -1585,10 +1623,227 @@ test('P2B-08 · Scenario E4：Schema v2 数据库升级与备份兼容、不放�
   const rawBytesAfterFullRevoke = readFileSync(dbPath);
   assert.equal(rawBytesAfterFullRevoke.includes(Buffer.from(fx.mainRoot)), false);
   assert.equal(rawBytesAfterFullRevoke.includes(Buffer.from(fx.implRoot)), false);
+  assert.equal(rawBytesAfterFullRevoke.includes(Buffer.from(extraSibDir)), false);
 
   store = new TraceDeskStore(dbPath);
   const restV2 = store.restoreFromVerifiedBackup(v2BackupPath, v2ManifestPath);
   assert.equal(restV2.ok, true);
   assert.equal(store.getWorkspace(ws.workspaceId).revoked, true, 'Restoring v2 backup must NEVER resurrect revoked workspace');
   store.close();
+});
+
+test('P2B-09 · 安全与正确性回归：伪造登记拦截、短别名撤权保真、备份刷新指纹、跨树许可与远端回执时区/远端名校验', (t) => {
+  const { store, reconciler, backupDir } = makeStoreEnv(t);
+  const fx = createScenarioBFixture(t);
+  const outsideDir = mkdtempSync(join(tmpdir(), 'td-p2b-outside-'));
+  const sibMainAliasDir = mkdtempSync(join(tmpdir(), 'td-p2b-sib-main-'));
+  const sibShortAliasDir = mkdtempSync(join(tmpdir(), 'td-p2b-sib-a-'));
+  t.after(() => {
+    rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(sibMainAliasDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(sibShortAliasDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  writeFiles(outsideDir, { 'secret.key': 'PRIVATE_KEY' });
+  writeFiles(sibMainAliasDir, { 'dummy.txt': 'x' });
+  writeFiles(sibShortAliasDir, { 'dummy.txt': 'y' });
+
+  const prev = previewProjectScope(fx.mainRoot);
+  const ws = store.authorizeProjectWorkspace({
+    rootPath: fx.mainRoot,
+    label: 'Hardening-Check',
+    sourceClass: 'synthetic_sample',
+    profile: 'tracedesk',
+    allowedPaths: prev.proposedAllowedPaths,
+    permissions: { allowRetainHistory: true, allowGit: true },
+  });
+  const primaryDirs = resolveSafeGitDirs(fx.mainRoot);
+
+  // 1. Forged registry entry pointing to non-Git outsideDir MUST fail hard when registryConstraint is supplied!
+  assert.throws(
+    () =>
+      store.addAuthorizedWorktree(ws.workspaceId, {
+        rootPath: outsideDir,
+        alias: '工作树 main',
+        allowDeliveryFiles: true,
+        primaryRepoInstanceId: primaryDirs.repoInstanceId,
+        registryConstraint: {
+          expectedRepoInstanceId: primaryDirs.repoInstanceId,
+          isMainWorktree: false,
+          expectedAdminId: 'forged-admin',
+        },
+      }),
+    (err) => err?.code === 'registry_worktree_mismatch',
+  );
+
+  // 2. Short-alias ("main", "a") sibling revocation MUST NOT corrupt surviving primary snapshot protocol fields!
+  const sibMain = store.addAuthorizedWorktree(ws.workspaceId, {
+    rootPath: sibMainAliasDir,
+    alias: 'main',
+    primaryRepoInstanceId: primaryDirs.repoInstanceId,
+  });
+  const sibA = store.addAuthorizedWorktree(ws.workspaceId, {
+    rootPath: sibShortAliasDir,
+    alias: 'a',
+    primaryRepoInstanceId: primaryDirs.repoInstanceId,
+  });
+  reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual');
+  const headBefore = store.getLatestWorktreeSnapshot(ws.workspaceId).overview.worktrees.find(
+    (w) => w.worktreeKey === 'primary',
+  ).headOid;
+
+  store.revokeAuthorizedWorktree(ws.workspaceId, sibMain.added.worktreeKey);
+  store.revokeAuthorizedWorktree(ws.workspaceId, sibA.added.worktreeKey);
+  const snapAfterShortRevoke = store.getLatestWorktreeSnapshot(ws.workspaceId);
+  assert.equal(snapAfterShortRevoke.overview.mainlineRef, 'main');
+  const primaryAfter = snapAfterShortRevoke.overview.worktrees.find((w) => w.worktreeKey === 'primary');
+  assert.ok(primaryAfter);
+  assert.equal(primaryAfter.authorizationState, 'authorized');
+  assert.equal(primaryAfter.worktreeKey, 'primary');
+  assert.equal(primaryAfter.headOid, headBefore);
+
+  // 3. Backup verification changes worktree snapshot fingerprint and clears `backup:unverified`!
+  reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual');
+  const beforeBk = store.getLatestWorktreeSnapshot(ws.workspaceId);
+  assert.ok(beforeBk.overview.gaps.some((g) => g.id === 'backup:unverified'));
+  store.createAndVerifyBackup(backupDir, '0.3.0-p2.1b');
+  const afterBkRes = reconciler.reconcileWorktreeNow(ws.workspaceId, 'manual');
+  assert.equal(afterBkRes.added, true, 'Backup verification must update worktree snapshot fingerprint');
+  assert.equal(afterBkRes.snapshot.overview.gaps.some((g) => g.id === 'backup:unverified'), false);
+
+  // 4. Delivery run dedup preserves differing cross-tree permission & candidateId; aggregate & reverse lookup stay consistent!
+  const sha = sha256Hex('pkg-bytes');
+  const cand = store.freezeCandidate(ws.workspaceId, {
+    roundLabel: 'round-1',
+    candidateLabel: 'Cand-1',
+    revisionLabel: 'rev 1',
+    workingCopyScope: 'clean',
+    artifacts: [{ id: 'a1', label: 'Pkg', role: 'binary', packageType: 'test_build', relativePath: 'pkg.bin', expectedSha256: sha }],
+  });
+  const rUnperm = store.recordDeliveryRun(ws.workspaceId, {
+    projectNs: 'td',
+    sourceNs: 'ci',
+    runId: 'run-ct',
+    batchId: 'b-1',
+    contentSha256: sha256Hex('run-ct'),
+    loadedArtifacts: [sha],
+    verdict: 'pass',
+    method: 'direct_run',
+    forwardedBy: ['win-a'],
+    worktreeReusePermitted: false,
+    scopeNote: '在实施树复验运行',
+  });
+  const rPerm = store.recordDeliveryRun(ws.workspaceId, {
+    candidateId: cand.candidateId,
+    projectNs: 'td',
+    sourceNs: 'ci',
+    runId: 'run-ct',
+    batchId: 'b-1',
+    contentSha256: sha256Hex('run-ct'),
+    loadedArtifacts: [sha],
+    verdict: 'pass',
+    method: 'direct_run',
+    forwardedBy: ['win-b'],
+    worktreeReusePermitted: true,
+    scopeNote: '在实施树复验运行',
+  });
+  assert.equal(rUnperm.worktreeReusePermitted, false);
+  assert.equal(rPerm.worktreeReusePermitted, true);
+  assert.equal(rPerm.candidateId, cand.candidateId);
+  const agg = aggregateDeliveryRuns([rUnperm, rPerm]);
+  assert.equal(agg.unpermittedCrossTreeCount, 1);
+  assert.equal(agg.normalized[0].worktreeReusePermitted, false);
+
+  writeFiles(fx.mainRoot, { 'pkg.bin': 'pkg-bytes' });
+  const revLook = reverseLookupDeliveryFile({
+    worktree: {
+      worktreeKey: 'primary',
+      alias: 'Primary',
+      rootPath: fx.mainRoot,
+      realRootPath: fx.mainRoot,
+      allowDeliveryFiles: true,
+      authorizationState: 'authorized',
+      headOid: headBefore,
+    },
+    relativePath: 'pkg.bin',
+    allowDeliveryFilesGlobal: true,
+    sources: [],
+    candidates: [cand],
+    runs: [{ ...rUnperm, candidateId: cand.candidateId }],
+    remoteReceipts: [],
+  });
+  assert.equal(revLook.matches.length, 1);
+  assert.match(revLook.matches[0].runsSummary, /缺跨树许可/);
+
+  // 5. Remote verification sorts mixed timezones accurately & enforces expected remoteName!
+  const oidOld = '1'.repeat(40);
+  const oidNew = '2'.repeat(40);
+  const tzEval = evaluateRemoteVerification(
+    [
+      {
+        id: 'rc-utc',
+        source: 'ls-remote',
+        remoteName: 'origin',
+        targetRef: 'refs/heads/main',
+        fullOid: oidNew,
+        verifiedAt: '2026-12-24T12:00:00Z', // 20:00 +08:00 (NEWER!)
+        note: '',
+      },
+      {
+        id: 'rc-plus8',
+        source: 'ls-remote',
+        remoteName: 'origin',
+        targetRef: 'refs/heads/main',
+        fullOid: oidOld,
+        verifiedAt: '2026-12-24T18:00:00+08:00', // 10:00 Z (OLDER!)
+        note: '',
+      },
+    ],
+    'main',
+    oidNew,
+    { refName: 'origin/main', oid: oidNew },
+  );
+  assert.equal(tzEval.status, 'verified_by_receipt');
+  assert.equal(tzEval.receiptId, 'rc-utc');
+
+  const wrongRemote = evaluateRemoteVerification(
+    [
+      {
+        id: 'rc-fork',
+        source: 'ls-remote',
+        remoteName: 'fork',
+        targetRef: 'refs/heads/main',
+        fullOid: oidNew,
+        verifiedAt: '2026-12-24T12:00:00Z',
+        note: '',
+      },
+    ],
+    'main',
+    oidNew,
+    { refName: 'origin/main', oid: oidNew },
+  );
+  assert.equal(wrongRemote.status, 'not_checked_offline');
+  assert.match(wrongRemote.detail, /fork/);
+
+  // 6. Pure root-file-only project does NOT repeatedly re-attach watchedRootFiles on reconcileNow!
+  const rootOnlyDir = mkdtempSync(join(tmpdir(), 'td-p2b-rootonly-'));
+  t.after(() => rmSync(rootOnlyDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  writeFiles(rootOnlyDir, { 'STATUS.md': '# Root Only\n\n## 状态\n进行中\n' });
+  const liveRec = new WorkspaceReconciler(store, { notificationsEnabled: true, pollIntervalMs: 60_000 });
+  t.after(() => liveRec.closeAll());
+  const wsRootOnly = store.authorizeProjectWorkspace({
+    rootPath: rootOnlyDir,
+    label: 'Root-Only',
+    sourceClass: 'synthetic_sample',
+    profile: 'generic',
+    allowedPaths: ['STATUS.md'],
+    permissions: { allowRetainHistory: false, allowGit: false },
+  });
+  liveRec.startWorkspace(wsRootOnly.workspaceId);
+  const firstListener = liveRec.slots.get(wsRootOnly.workspaceId).watchedRootFiles[0].listener;
+  liveRec.reconcileNow(wsRootOnly.workspaceId, 'manual');
+  assert.equal(
+    liveRec.slots.get(wsRootOnly.workspaceId).watchedRootFiles[0].listener,
+    firstListener,
+    'Root-file-only reconciler must not thrash watchedRootFiles on every reconcileNow',
+  );
 });

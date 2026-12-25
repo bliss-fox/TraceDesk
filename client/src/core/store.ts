@@ -1,17 +1,22 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describePendingReview, diffSnapshots, evaluate, merge } from './domain.js';
+import { canonicalJson, describePendingReview, diffSnapshots, evaluate, merge } from './domain.js';
 import { evaluateProjectBatch } from './project-adapters.js';
 import {
   MAX_PROJECT_DOC_BYTES,
@@ -20,7 +25,13 @@ import {
   validateProjectAllowedPaths,
   type ProjectReadBatch,
 } from './project-scope.js';
-import { readBoundedFileInScope, sha256, validateAuthorizedRoot, type ScopedReadBatch } from './scope.js';
+import {
+  readBoundedFileInScope,
+  ScopeSecurityError,
+  sha256,
+  validateAuthorizedRoot,
+  type ScopedReadBatch,
+} from './scope.js';
 import { runEvidenceKey } from './delivery-verify.js';
 import { defaultWorktreeConfig } from './worktree-domain.js';
 import { clampHistoryLimit, isSafeGitRefInput, validateSiblingWorktreeCandidate } from './worktree-git.js';
@@ -63,6 +74,7 @@ import {
   type ProjectWorktreeOverview,
   type ProjectWorktreeSnapshot,
   type ReconcileResult,
+  type RegistryWorktreeConstraint,
   type RemoteVerificationReceipt,
   type ReviewSnapshot,
   type Run,
@@ -75,6 +87,172 @@ import {
   type WorktreeIdentity,
   type WorktreeRoleHint,
 } from './types.js';
+
+const MAX_BACKUP_BYTES = 512 * 1024 * 1024; // 512 MiB hard upper bound for backup streaming
+const MAX_MANIFEST_BYTES = 256 * 1024; // 256 KiB hard upper bound for backup manifest JSON
+
+const ALLOWED_SQLITE_TABLES = new Set<string>([
+  'meta',
+  'workspaces',
+  'source_revisions',
+  'run_variants',
+  'reviews',
+  'collection_checks',
+  'decisions',
+  'decision_drafts',
+  'current_head',
+  'project_snapshots',
+  'project_snapshot_blobs',
+  'project_confirmations',
+  'project_worktree_configs',
+  'project_worktree_snapshots',
+  'project_tasks',
+  'project_task_bindings',
+  'project_candidates',
+  'project_delivery_runs',
+  'sqlite_sequence',
+]);
+
+export type StagedVerifiedBackup = {
+  manifest: BackupManifest;
+  stagedPath: string;
+};
+
+function streamHashAndOptionalCopy(srcPath: string, destPath?: string): { sha256: string; sizeBytes: number } {
+  const srcFd = openSync(srcPath, 'r');
+  let dstFd: number | null = null;
+  try {
+    const st = fstatSync(srcFd);
+    if (!st.isFile()) {
+      throw new Error('backup_not_regular_file');
+    }
+    if (st.size > MAX_BACKUP_BYTES) {
+      throw new Error('backup_too_large');
+    }
+    if (destPath) {
+      mkdirSync(dirname(destPath), { recursive: true });
+      dstFd = openSync(destPath, 'w');
+    }
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let total = 0;
+    while (true) {
+      const n = readSync(srcFd, chunk, 0, chunk.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > MAX_BACKUP_BYTES) {
+        throw new Error('backup_too_large');
+      }
+      const view = n === chunk.length ? chunk : chunk.subarray(0, n);
+      hash.update(view);
+      if (dstFd !== null) {
+        let written = 0;
+        while (written < n) {
+          written += writeSync(dstFd, view, written, n - written);
+        }
+      }
+    }
+    return { sha256: hash.digest('hex'), sizeBytes: total };
+  } catch (err) {
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {
+        // ignore
+      }
+      dstFd = null;
+    }
+    if (destPath && existsSync(destPath)) {
+      try {
+        rmSync(destPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      closeSync(srcFd);
+    } catch {
+      // ignore
+    }
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readBoundedManifestJson(manifestPath: string): BackupManifest {
+  const fd = openSync(manifestPath, 'r');
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_MANIFEST_BYTES) {
+      throw new Error('backup_manifest_invalid_size');
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = readSync(fd, buf, offset, st.size - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return JSON.parse(buf.subarray(0, offset).toString('utf8')) as BackupManifest;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function verifySqliteSnapshotAllowlistAndIntegrity(
+  sqlitePath: string,
+  manifest: BackupManifest,
+): { ok: true } | { ok: false; reason: string } {
+  const db = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const integrity = db.prepare('PRAGMA integrity_check').get() as {
+      integrity_check: string;
+    };
+    if (integrity.integrity_check !== 'ok') {
+      return { ok: false, reason: `integrity_failed:${integrity.integrity_check}` };
+    }
+
+    // Strict sqlite_master allowlist: zero triggers, zero views, zero virtual tables, zero unknown tables!
+    const masterRows = db
+      .prepare('SELECT type, name, tbl_name, sql FROM sqlite_master')
+      .all() as { type: string; name: string; tbl_name: string; sql: string | null }[];
+    for (const obj of masterRows) {
+      if (obj.type !== 'table' && obj.type !== 'index') {
+        return { ok: false, reason: `unsafe_sqlite_object:${obj.type}:${obj.name}` };
+      }
+      if (!ALLOWED_SQLITE_TABLES.has(obj.tbl_name)) {
+        return { ok: false, reason: `unexpected_sqlite_table:${obj.tbl_name}` };
+      }
+      if (obj.type === 'table' && obj.sql && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(obj.sql)) {
+        return { ok: false, reason: `virtual_table_rejected:${obj.name}` };
+      }
+    }
+
+    const schemaRow = db
+      .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+      .get() as { value: string } | undefined;
+    if (schemaRow && Number(schemaRow.value) !== manifest.schemaVersion) {
+      return { ok: false, reason: `schema_version_mismatch:${schemaRow.value}:${manifest.schemaVersion}` };
+    }
+
+    const revCount = Number(
+      (db.prepare('SELECT COUNT(*) AS c FROM reviews').get() as { c: number }).c,
+    );
+    if (revCount !== manifest.reviewCount) {
+      return { ok: false, reason: 'review_count_mismatch' };
+    }
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -101,9 +279,17 @@ type RevocationLedgerEntry = {
   minAuthGeneration: number;
 };
 
+type RevokedWorktreeLedgerEntry = {
+  workspaceId: string;
+  worktreeKey: string;
+  realRootPathSha256: string | null;
+  revokedAt: string;
+};
+
 type RevocationLedger = {
   schemaVersion: 1;
   entries: RevocationLedgerEntry[];
+  worktreeEntries: RevokedWorktreeLedgerEntry[];
 };
 
 function hashNormalizedRootPath(realRootPath: string): string | null {
@@ -119,16 +305,28 @@ function revocationLedgerPathFor(dbPath: string): string {
 
 function readRevocationLedger(dbPath: string): RevocationLedger {
   const p = revocationLedgerPathFor(dbPath);
-  if (!existsSync(p)) return { schemaVersion: 1, entries: [] };
+  if (!existsSync(p)) return { schemaVersion: 1, entries: [], worktreeEntries: [] };
+  let parsed: Partial<RevocationLedger>;
   try {
-    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<RevocationLedger>;
-    if (parsed?.schemaVersion === 1 && Array.isArray(parsed.entries)) {
-      return { schemaVersion: 1, entries: parsed.entries };
-    }
-  } catch {
-    // treat malformed file conservatively as empty; live DB merge still applies when available
+    parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<RevocationLedger>;
+  } catch (err) {
+    throw new Error(
+      `revocation_ledger_corrupted:${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-  return { schemaVersion: 1, entries: [] };
+  if (
+    !parsed ||
+    parsed.schemaVersion !== 1 ||
+    !Array.isArray(parsed.entries) ||
+    (parsed.worktreeEntries !== undefined && !Array.isArray(parsed.worktreeEntries))
+  ) {
+    throw new Error('revocation_ledger_corrupted:invalid_schema');
+  }
+  return {
+    schemaVersion: 1,
+    entries: parsed.entries,
+    worktreeEntries: parsed.worktreeEntries ?? [],
+  };
 }
 
 function writeRevocationLedger(dbPath: string, ledger: RevocationLedger): void {
@@ -154,6 +352,25 @@ function recordRevocationInLedger(dbPath: string, entry: RevocationLedgerEntry):
     };
   } else {
     ledger.entries.push(entry);
+  }
+  writeRevocationLedger(dbPath, ledger);
+}
+
+function recordWorktreeRevocationInLedger(dbPath: string, entry: RevokedWorktreeLedgerEntry): void {
+  const ledger = readRevocationLedger(dbPath);
+  const idx = ledger.worktreeEntries.findIndex(
+    (e) => e.workspaceId === entry.workspaceId && e.worktreeKey === entry.worktreeKey,
+  );
+  if (idx >= 0) {
+    const prev = ledger.worktreeEntries[idx];
+    ledger.worktreeEntries[idx] = {
+      workspaceId: entry.workspaceId,
+      worktreeKey: entry.worktreeKey,
+      realRootPathSha256: entry.realRootPathSha256 ?? prev.realRootPathSha256,
+      revokedAt: prev.revokedAt <= entry.revokedAt ? prev.revokedAt : entry.revokedAt,
+    };
+  } else {
+    ledger.worktreeEntries.push(entry);
   }
   writeRevocationLedger(dbPath, ledger);
 }
@@ -1058,8 +1275,7 @@ export class TraceDeskStore {
         upd.run(JSON.stringify(wt), JSON.stringify(sanitizedFrame), row.id);
       }
 
-      // Fix H-1: Thoroughly sanitize P2 project snapshots — scrub projectName, ALL excerpts (including identities[*].citation),
-      // verbatim stop-point/task/nextStep/gap prose, and confirmation notes while retaining sanitized dispute/stage summary!
+      // Whitelist-reconstruct sanitized P2 project snapshots so zero paths, excerpts, titles, or labels leak!
       const p2Rows = this.db
         .prepare('SELECT id, worktree_json, overview_json FROM project_snapshots WHERE workspace_id = ?')
         .all(ws.workspaceId) as { id: number; worktree_json: string; overview_json: string }[];
@@ -1070,61 +1286,152 @@ export class TraceDeskStore {
         const wt = parseJson<WorktreeIdentity>(row.worktree_json);
         wt.worktreeRoot = null;
         wt.gitDir = null;
+        wt.branch = null;
         wt.error = null;
         const ov = parseJson<ProjectOverview>(row.overview_json);
-        const scrubCitation = <T extends { excerpt: string }>(c: T): T => ({
+        const scrubCitation = <
+          T extends {
+            relativePath: string | null;
+            locator: string;
+            excerpt: string;
+            derivationReason: string | null;
+          },
+        >(
+          c: T,
+        ): T => ({
           ...c,
+          relativePath: c.relativePath ? '[sanitized]' : null,
+          locator: '[sanitized]',
           excerpt: '[sanitized after revocation]',
+          derivationReason: c.derivationReason ? '[sanitized]' : null,
         });
-        const scrubCitations = <T extends { excerpt: string }>(cits: T[]): T[] => cits.map(scrubCitation);
+        const scrubCitations = <
+          T extends {
+            relativePath: string | null;
+            locator: string;
+            excerpt: string;
+            derivationReason: string | null;
+          },
+        >(
+          cits: T[],
+        ): T[] => cits.map(scrubCitation);
 
-        ov.projectName = scrubbedLabel;
-        ov.versionContext.identities = ov.versionContext.identities.map((id) => ({
-          ...id,
-          citation: id.citation ? scrubCitation(id.citation) : null,
-        }));
-        ov.stage.projectWording = '[sanitized]';
-        ov.stage.summary = '[sanitized after revocation]';
-        ov.stage.citations = scrubCitations(ov.stage.citations);
-        ov.stage.stages = ov.stage.stages.map((s) => ({
-          ...s,
-          citation: scrubCitation(s.citation),
-        }));
-        ov.currentTasks = ov.currentTasks.map((t) => ({
-          ...t,
-          projectWording: '[sanitized]',
-          detail: '[sanitized after revocation]',
-          citations: scrubCitations(t.citations),
-        }));
-        ov.nextOwnerRole.citations = scrubCitations(ov.nextOwnerRole.citations);
-        ov.nextSteps = ov.nextSteps.map((n) => ({
-          ...n,
-          minimumAction: '[sanitized after revocation]',
-          citations: scrubCitations(n.citations),
-        }));
-        ov.stopPoints = ov.stopPoints.map((sp) => ({
-          ...sp,
-          text: '[sanitized after revocation]',
-          citations: scrubCitations(sp.citations),
-        }));
-        ov.gaps = ov.gaps.map((g) => ({
-          ...g,
-          reason: '[sanitized after revocation]',
-          citations: scrubCitations(g.citations),
-        }));
-        ov.localObservations = ov.localObservations.map((o) => ({
-          ...o,
-          detail: '[sanitized after revocation]',
-          citations: scrubCitations(o.citations),
-        }));
-        updP2.run(JSON.stringify(wt), JSON.stringify(ov), row.id);
+        const sanitizedOv: ProjectOverview = {
+          profile: ov.profile,
+          sourceClass: ov.sourceClass,
+          projectName: scrubbedLabel,
+          checkedAt: ov.checkedAt,
+          versionContext: {
+            samplingMode: ov.versionContext.samplingMode,
+            gitAuthorized: false,
+            localHead: ov.versionContext.localHead,
+            branch: null,
+            detached: ov.versionContext.detached,
+            branchScopeLabel: '[sanitized]',
+            worktreeDirty: ov.versionContext.worktreeDirty,
+            worktreeStatusDigest: ov.versionContext.worktreeStatusDigest,
+            trackingRef: null,
+            remoteSyncStatus: 'not_checked_offline',
+            remoteSyncNote: '[sanitized after revocation]',
+            identities: ov.versionContext.identities.map((id) => ({
+              role: id.role,
+              label: '[sanitized]',
+              value: id.value,
+              origin: id.origin,
+              note: '[sanitized]',
+              citation: id.citation ? scrubCitation(id.citation) : null,
+            })),
+            files: ov.versionContext.files.map((f) => ({
+              relativePath: '[sanitized]',
+              exists: f.exists,
+              readable: f.readable,
+              sha256: f.sha256,
+              sizeBytes: f.sizeBytes,
+              errorCode: f.errorCode,
+              errorMessage: f.errorMessage ? '[sanitized]' : null,
+            })),
+          },
+          stage: {
+            stageId: ov.stage.stageId,
+            title: '[sanitized]',
+            projectWording: '[sanitized]',
+            status: ov.stage.status,
+            origin: ov.stage.origin,
+            summary: '[sanitized after revocation]',
+            stages: ov.stage.stages.map((s) => ({
+              stageId: s.stageId,
+              prerequisite: s.prerequisite,
+              projectWording: '[sanitized]',
+              status: s.status,
+              releaseRecordRef: null,
+              releaseCommit: s.releaseCommit,
+              citation: scrubCitation(s.citation),
+            })),
+            citations: scrubCitations(ov.stage.citations),
+          },
+          currentTasks: ov.currentTasks.map((t) => ({
+            id: t.id,
+            title: '[sanitized]',
+            projectWording: '[sanitized]',
+            status: t.status,
+            origin: t.origin,
+            ownerRole: null,
+            detail: '[sanitized after revocation]',
+            citations: scrubCitations(t.citations),
+          })),
+          noActiveTaskReason: ov.noActiveTaskReason ? '[sanitized]' : null,
+          nextOwnerRole: {
+            value: null,
+            display: '[sanitized]',
+            origin: ov.nextOwnerRole.origin,
+            citations: scrubCitations(ov.nextOwnerRole.citations),
+          },
+          nextSteps: ov.nextSteps.map((n) => ({
+            id: n.id,
+            kind: n.kind,
+            title: '[sanitized]',
+            minimumAction: '[sanitized after revocation]',
+            responsibleRole: null,
+            preconditions: [],
+            origin: n.origin,
+            status: n.status,
+            citations: scrubCitations(n.citations),
+          })),
+          stopPoints: ov.stopPoints.map((sp) => ({
+            id: sp.id,
+            text: '[sanitized after revocation]',
+            scope: '[sanitized]',
+            origin: sp.origin,
+            citations: scrubCitations(sp.citations),
+          })),
+          gaps: ov.gaps.map((g) => ({
+            id: g.id,
+            kind: g.kind,
+            severity: g.severity,
+            title: '[sanitized]',
+            reason: '[sanitized after revocation]',
+            origin: g.origin,
+            citations: scrubCitations(g.citations),
+          })),
+          localObservations: ov.localObservations.map((o) => ({
+            id: o.id,
+            title: '[sanitized]',
+            status: o.status,
+            detail: '[sanitized after revocation]',
+            citations: scrubCitations(o.citations),
+          })),
+          confirmationPrompts: [],
+          hasBlockingConflict: ov.hasBlockingConflict,
+          promotionBlockedReason: ov.promotionBlockedReason ? '[sanitized after revocation]' : null,
+        };
+        updP2.run(JSON.stringify(wt), JSON.stringify(sanitizedOv), row.id);
       }
 
       this.db
-        .prepare("UPDATE project_confirmations SET note = '[sanitized]' WHERE workspace_id = ?")
+        .prepare("UPDATE project_confirmations SET target_label = '[sanitized]', note = '[sanitized]' WHERE workspace_id = ?")
         .run(ws.workspaceId);
 
-      // Scrub P2.1-B snapshots, tasks, bindings, candidates & runs on sanitized revoke so zero paths/notes/prose leak!
+      // Whitelist-reconstruct sanitized P2.1-B worktree snapshots so ZERO labels, aliases, owners, scopes, namespaces, or forwarders leak!
       const wtSnapRows = this.db
         .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
         .all(ws.workspaceId) as { id: number; overview_json: string }[];
@@ -1133,63 +1440,131 @@ export class TraceDeskStore {
       );
       for (const row of wtSnapRows) {
         const ov = parseJson<ProjectWorktreeOverview>(row.overview_json);
-        ov.primarySummary.viewingLocationLabel = '[sanitized]';
-        ov.primarySummary.formalWriterLabel = '[sanitized]';
-        ov.primarySummary.formalWriterConflict = ov.primarySummary.formalWriterConflict ? '[sanitized conflict]' : null;
-        ov.primarySummary.uncommittedSummary = '[sanitized]';
-        ov.primarySummary.latestDeliverySummary = '[sanitized]';
-        ov.primarySummary.recommendedVerifyPackage = {
-          packageType: ov.primarySummary.recommendedVerifyPackage.packageType,
-          worktreeKey: null,
-          worktreeAlias: '[sanitized]',
-          label: '[sanitized]',
-          basis: '[sanitized after revocation]',
-          unverifiedGaps: [],
+        const sanitizedWtOv: ProjectWorktreeOverview = {
+          sampledAt: ov.sampledAt,
+          evaluatorVersion: ov.evaluatorVersion,
+          repoInstanceId: null,
+          workflowMode: ov.workflowMode,
+          workflowReason: '[sanitized after revocation]',
+          mainlineRef: '[sanitized]',
+          mainlineOid: ov.mainlineOid,
+          viewingWorktreeKey: 'primary',
+          formalBasisWorktreeKey: 'primary',
+          primarySummary: {
+            viewingLocationLabel: '[sanitized]',
+            formalWriterLabel: '[sanitized]',
+            formalWriterWorktreeKey: null,
+            formalWriterConflict: ov.primarySummary.formalWriterConflict ? '[sanitized conflict]' : null,
+            recommendedVerifyCodeOid: null,
+            recommendedVerifyPackage: {
+              packageType: ov.primarySummary.recommendedVerifyPackage.packageType,
+              worktreeKey: null,
+              worktreeAlias: '[sanitized]',
+              label: '[sanitized]',
+              basis: '[sanitized after revocation]',
+              unverifiedGaps: [],
+            },
+            uncommittedWithoutBackupCount: ov.primarySummary.uncommittedWithoutBackupCount,
+            uncommittedSummary: '[sanitized]',
+            relativeToMainlineSummary: '[sanitized]',
+            latestDeliverySummary: '[sanitized]',
+            minimalGaps: ov.primarySummary.minimalGaps.map(() => '[sanitized gap]'),
+            nextUserDecisions: [],
+          },
+          worktrees: [],
+          uncheckedOutBranches: [],
+          statusAxes: {
+            versionComparison: {
+              status: ov.statusAxes.versionComparison.status,
+              detail: '[sanitized after revocation]',
+              epistemic: ov.statusAxes.versionComparison.epistemic,
+            },
+            ownerDecision: {
+              status: ov.statusAxes.ownerDecision.status,
+              detail: '[sanitized after revocation]',
+              epistemic: ov.statusAxes.ownerDecision.epistemic,
+            },
+            mainlineInclusion: {
+              status: ov.statusAxes.mainlineInclusion.status,
+              detail: '[sanitized after revocation]',
+              epistemic: ov.statusAxes.mainlineInclusion.epistemic,
+            },
+            remoteVerification: {
+              status: ov.statusAxes.remoteVerification.status,
+              detail: '[sanitized after revocation]',
+              receiptId: null,
+              epistemic: ov.statusAxes.remoteVerification.epistemic,
+            },
+            releaseStatus: {
+              status: ov.statusAxes.releaseStatus.status,
+              detail: '[sanitized after revocation]',
+              epistemic: ov.statusAxes.releaseStatus.epistemic,
+            },
+            recoverableBackup: {
+              status: ov.statusAxes.recoverableBackup.status,
+              detail: '[sanitized after revocation]',
+              epistemic: ov.statusAxes.recoverableBackup.epistemic,
+            },
+          },
+          deliveredVsNow: null,
+          deliveries: [],
+          deliveryByPackageType: { release: [], testBuild: [], other: [] },
+          runsSummary: {
+            uniqueRunCount: ov.runsSummary.uniqueRunCount,
+            totalForwardCount: ov.runsSummary.totalForwardCount,
+            conflictCount: ov.runsSummary.conflictCount,
+            missingIdentityCount: ov.runsSummary.missingIdentityCount,
+            unpermittedCrossTreeCount: ov.runsSummary.unpermittedCrossTreeCount,
+            runs: [],
+          },
+          tasks: [],
+          bindings: [],
+          candidates: [],
+          relations: [],
+          cluesOnly: [],
+          gaps: ov.gaps.map((g) => ({
+            id: g.id,
+            severity: g.severity,
+            title: '[sanitized]',
+            reason: '[sanitized after revocation]',
+            epistemic: g.epistemic,
+            minimalAction: '[sanitized]',
+          })),
+          handoffLocator: {
+            projectLabel: scrubbedLabel,
+            taskKey: null,
+            roundLabel: null,
+            candidateLabel: null,
+            revisionLabel: null,
+            fullCommitOid: null,
+            worktreeAlias: null,
+            packageType: 'none',
+            verifiedDigests: [],
+            gaps: [],
+            previewText: '[sanitized after revocation]',
+          },
+          history: { authorized: false, limit: 0, truncated: false, shallow: false, commits: [] },
+          permissionsSnapshot: {
+            allowGit: false,
+            allowWorktreeRegistry: false,
+            allowWorktreeHistory: false,
+            allowDeliveryFiles: false,
+            authorizedWorktreeCount: 0,
+          },
         };
-        ov.primarySummary.minimalGaps = ov.primarySummary.minimalGaps.map(() => '[sanitized gap]');
-        ov.primarySummary.nextUserDecisions = [];
-        ov.worktrees = [];
-        ov.uncheckedOutBranches = [];
-        ov.deliveries = [];
-        ov.deliveryByPackageType = { release: [], testBuild: [], other: [] };
-        ov.tasks = [];
-        ov.bindings = [];
-        ov.candidates = [];
-        ov.relations = [];
-        ov.cluesOnly = [];
-        ov.gaps = ov.gaps.map((g) => ({
-          ...g,
-          title: '[sanitized]',
-          reason: '[sanitized after revocation]',
-          minimalAction: '[sanitized]',
-        }));
-        ov.handoffLocator = {
-          projectLabel: scrubbedLabel,
-          taskKey: null,
-          roundLabel: null,
-          candidateLabel: null,
-          revisionLabel: null,
-          fullCommitOid: null,
-          worktreeAlias: null,
-          packageType: 'none',
-          verifiedDigests: [],
-          gaps: [],
-          previewText: '[sanitized after revocation]',
-        };
-        ov.history = { authorized: false, limit: 0, truncated: false, shallow: false, commits: [] };
-        updWtSnap.run(JSON.stringify(ov), row.id);
+        updWtSnap.run(JSON.stringify(sanitizedWtOv), row.id);
       }
       this.db
-        .prepare("UPDATE project_tasks SET title = '[sanitized]', delivery_goal = '[sanitized]', formal_writer_worktree_key = NULL, formal_writer_tool = NULL, stop_points_json = '[]' WHERE workspace_id = ?")
+        .prepare("UPDATE project_tasks SET project_task_key = '[sanitized]', title = '[sanitized]', delivery_goal = '[sanitized]', formal_writer_worktree_key = NULL, formal_writer_tool = NULL, stop_points_json = '[]' WHERE workspace_id = ?")
         .run(ws.workspaceId);
       this.db
         .prepare("UPDATE project_task_bindings SET worktree_key = NULL, branch_name = NULL, handoff_path = NULL, note = '[sanitized]' WHERE workspace_id = ?")
         .run(ws.workspaceId);
       this.db
-        .prepare("UPDATE project_candidates SET artifacts_json = '[]', build_inputs_json = NULL WHERE workspace_id = ?")
+        .prepare("UPDATE project_candidates SET candidate_label = '[sanitized]', revision_label = '[sanitized]', working_copy_scope = '[sanitized]', artifacts_json = '[]', build_inputs_json = NULL, owner_decision_json = NULL WHERE workspace_id = ?")
         .run(ws.workspaceId);
       this.db
-        .prepare("UPDATE project_delivery_runs SET scope_note = '[sanitized]', conflict_detail = CASE WHEN conflict_detail IS NOT NULL THEN '[sanitized]' ELSE NULL END WHERE workspace_id = ?")
+        .prepare("UPDATE project_delivery_runs SET project_ns = '[sanitized]', source_ns = '[sanitized]', forwarded_by_json = '[]', scope_note = '[sanitized]', conflict_detail = CASE WHEN conflict_detail IS NOT NULL THEN '[sanitized]' ELSE NULL END WHERE workspace_id = ?")
         .run(ws.workspaceId);
 
       this.db
@@ -1269,6 +1644,9 @@ export class TraceDeskStore {
 
     this.withImmediateTx(() => {
       const now = nowIso();
+      // Clamp backupCreatedAt to `now` so a crafted future manifest timestamp cannot bypass path-matched revocations.
+      const effectiveBackupTime =
+        backupCreatedAt && backupCreatedAt <= now ? backupCreatedAt : now;
       const workspaces = this.listWorkspaces();
       for (const ws of workspaces) {
         const rootHash = hashNormalizedRootPath(ws.realRootPath);
@@ -1277,7 +1655,7 @@ export class TraceDeskStore {
           ? ledger.entries.find(
               (e) =>
                 e.realRootPathSha256 === rootHash &&
-                (e.revokedAt >= ws.createdAt || e.revokedAt >= backupCreatedAt),
+                (ws.createdAt > now || e.revokedAt >= ws.createdAt || e.revokedAt >= effectiveBackupTime),
             )
           : undefined;
         const matched = byId ?? byPath;
@@ -1313,17 +1691,36 @@ export class TraceDeskStore {
             )
             .run(nextGen, now, ws.workspaceId);
 
-          // Also disarm all sibling authorized worktrees so none can be read/watched until re-authorized!
+          // Enforce durable sibling-worktree revocations first, and disarm all surviving siblings!
           const wtCfgRow = this.db
             .prepare('SELECT config_json FROM project_worktree_configs WHERE workspace_id = ?')
             .get(ws.workspaceId) as { config_json: string } | undefined;
           if (wtCfgRow) {
             const cfg = parseJson<ProjectWorktreeConfig>(wtCfgRow.config_json);
-            cfg.authorizedWorktrees = (cfg.authorizedWorktrees ?? []).map((aw) => ({
-              ...aw,
-              reauthRequired: true,
-            }));
+            const revokedSibs: AuthorizedWorktreeEntry[] = [];
+            const survivingSibs: AuthorizedWorktreeEntry[] = [];
+            for (const aw of cfg.authorizedWorktrees ?? []) {
+              const sibHash = hashNormalizedRootPath(aw.realRootPath);
+              const sibRevoked = ledger.worktreeEntries.find(
+                (e) =>
+                  e.workspaceId === ws.workspaceId &&
+                  (e.worktreeKey === aw.worktreeKey ||
+                    (sibHash !== null &&
+                      e.realRootPathSha256 === sibHash &&
+                      (aw.authorizedAt > now || e.revokedAt >= aw.authorizedAt || e.revokedAt >= effectiveBackupTime))),
+              );
+              if (sibRevoked) {
+                revokedSibs.push(aw);
+              } else {
+                survivingSibs.push({ ...aw, reauthRequired: true });
+              }
+            }
+            cfg.authorizedWorktrees = survivingSibs;
             cfg.updatedAt = now;
+            for (const target of revokedSibs) {
+              this.scrubRevokedSiblingTx(ws.workspaceId, cfg, target, now);
+              revokedEnforcedCount += 1;
+            }
             this.db
               .prepare('UPDATE project_worktree_configs SET config_json = ?, updated_at = ? WHERE workspace_id = ?')
               .run(JSON.stringify(cfg), now, ws.workspaceId);
@@ -1446,7 +1843,7 @@ export class TraceDeskStore {
              import_count = import_count + 1`,
         );
         for (const r of merge([], batch.frame.runs)) {
-          const bodyJson = JSON.stringify(r);
+          const bodyJson = canonicalJson(r);
           upsertRun.run(workspaceId, r.id, sha256(bodyJson), bodyJson, now, now);
         }
 
@@ -2307,7 +2704,7 @@ export class TraceDeskStore {
       };
     }
     try {
-      const actualSha = sha256(readFileSync(lastBackupPath));
+      const actualSha = streamHashAndOptionalCopy(lastBackupPath).sha256;
       if (actualSha !== lastBackupSha256) {
         return {
           verified: false,
@@ -2318,7 +2715,7 @@ export class TraceDeskStore {
           verificationError: 'backup_sha256_mismatch',
         };
       }
-      const manifest = JSON.parse(readFileSync(lastManifestPath, 'utf8')) as BackupManifest;
+      const manifest = readBoundedManifestJson(lastManifestPath);
       if (
         manifest.dbSha256 !== lastBackupSha256 ||
         (manifest.schemaVersion !== SCHEMA_VERSION &&
@@ -2393,26 +2790,63 @@ export class TraceDeskStore {
     dbPath: string,
     backupPath: string,
     manifestPath: string,
+    preStaged?: StagedVerifiedBackup,
   ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
-    const verified = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
-    if (!verified.ok) return verified;
+    const ownedStaging = !preStaged;
+    let staged: StagedVerifiedBackup | null = preStaged ?? null;
+    try {
+      if (!staged) {
+        const res = TraceDeskStore.stageAndVerifyBackup(backupPath, manifestPath, dirname(dbPath));
+        if (!res.ok) return res;
+        staged = { manifest: res.manifest, stagedPath: res.stagedPath };
+      }
+      // Fail-closed BEFORE touching live DB if revocations.json exists and is corrupted!
+      readRevocationLedger(dbPath);
+    } catch (err) {
+      if (ownedStaging && staged && existsSync(staged.stagedPath)) {
+        try { rmSync(staged.stagedPath, { force: true }); } catch { /* ignore */ }
+      }
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+
     mkdirSync(dirname(dbPath), { recursive: true });
     const preRestoreCopy = `${dbPath}.corrupted.${Date.now()}`;
+    let hadExisting = false;
+    let restoredStore: TraceDeskStore | null = null;
     try {
       if (existsSync(dbPath)) {
         copyFileSync(dbPath, preRestoreCopy);
+        hadExisting = true;
       }
       for (const suffix of ['-journal', '-wal', '-shm']) {
         const sidecar = dbPath + suffix;
         if (existsSync(sidecar)) rmSync(sidecar, { force: true });
       }
-      copyFileSync(backupPath, dbPath);
-      const restoredStore = new TraceDeskStore(dbPath);
-      restoredStore.enforcePostRestoreAuthorizationPolicy(verified.manifest.createdAt);
+      copyFileSync(staged.stagedPath, dbPath);
+      restoredStore = new TraceDeskStore(dbPath);
+      restoredStore.enforcePostRestoreAuthorizationPolicy(staged.manifest.createdAt);
       restoredStore.close();
-      return { ok: true, manifest: verified.manifest };
+      restoredStore = null;
+      return { ok: true, manifest: staged.manifest };
     } catch (err) {
+      if (restoredStore) {
+        try { restoredStore.close(); } catch { /* ignore */ }
+        restoredStore = null;
+      }
+      for (const suffix of ['-journal', '-wal', '-shm']) {
+        const sidecar = dbPath + suffix;
+        if (existsSync(sidecar)) {
+          try { rmSync(sidecar, { force: true }); } catch { /* ignore */ }
+        }
+      }
+      if (hadExisting && existsSync(preRestoreCopy)) {
+        try { copyFileSync(preRestoreCopy, dbPath); } catch { /* ignore */ }
+      }
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (ownedStaging && staged && existsSync(staged.stagedPath)) {
+        try { rmSync(staged.stagedPath, { force: true }); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -2532,7 +2966,7 @@ export class TraceDeskStore {
       if (!existsSync(backupPath) || !existsSync(manifestPath)) {
         return { ok: false, reason: 'backup_or_manifest_missing' };
       }
-      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as BackupManifest;
+      const manifest = readBoundedManifestJson(manifestPath);
       if (
         manifest.schemaVersion !== SCHEMA_VERSION &&
         manifest.schemaVersion !== 2 &&
@@ -2540,29 +2974,56 @@ export class TraceDeskStore {
       ) {
         return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
       }
-      const actualSha = sha256(readFileSync(backupPath));
+      const { sha256: actualSha } = streamHashAndOptionalCopy(backupPath);
       if (actualSha !== manifest.dbSha256) {
         return { ok: false, reason: 'backup_sha256_mismatch' };
       }
-      const db = new DatabaseSync(backupPath, { readOnly: true });
-      try {
-        const integrity = db.prepare('PRAGMA integrity_check').get() as {
-          integrity_check: string;
-        };
-        if (integrity.integrity_check !== 'ok') {
-          return { ok: false, reason: `integrity_failed:${integrity.integrity_check}` };
-        }
-        const revCount = Number(
-          (db.prepare('SELECT COUNT(*) AS c FROM reviews').get() as { c: number }).c,
-        );
-        if (revCount !== manifest.reviewCount) {
-          return { ok: false, reason: 'review_count_mismatch' };
-        }
-      } finally {
-        db.close();
-      }
+      const check = verifySqliteSnapshotAllowlistAndIntegrity(backupPath, manifest);
+      if (!check.ok) return check;
       return { ok: true, manifest };
     } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Streams `backupPath` ONCE into a private staging copy while hashing, verifies SHA-256,
+   * integrity, and strict `sqlite_master` allowlist (zero triggers/views/virtual tables).
+   * Eliminates double verification and backup-file TOCTOU before swap.
+   */
+  static stageAndVerifyBackup(
+    backupPath: string,
+    manifestPath: string,
+    stagingDir: string,
+  ): { ok: true; manifest: BackupManifest; stagedPath: string } | { ok: false; reason: string } {
+    const stagedPath = join(stagingDir, `.restore-staging-${process.pid}-${Date.now()}-${randomUUID().slice(0, 6)}.sqlite`);
+    try {
+      if (!existsSync(backupPath) || !existsSync(manifestPath)) {
+        return { ok: false, reason: 'backup_or_manifest_missing' };
+      }
+      const manifest = readBoundedManifestJson(manifestPath);
+      if (
+        manifest.schemaVersion !== SCHEMA_VERSION &&
+        manifest.schemaVersion !== 2 &&
+        manifest.schemaVersion !== 1
+      ) {
+        return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
+      }
+      const { sha256: actualSha } = streamHashAndOptionalCopy(backupPath, stagedPath);
+      if (actualSha !== manifest.dbSha256) {
+        rmSync(stagedPath, { force: true });
+        return { ok: false, reason: 'backup_sha256_mismatch' };
+      }
+      const check = verifySqliteSnapshotAllowlistAndIntegrity(stagedPath, manifest);
+      if (!check.ok) {
+        rmSync(stagedPath, { force: true });
+        return check;
+      }
+      return { ok: true, manifest, stagedPath };
+    } catch (err) {
+      if (existsSync(stagedPath)) {
+        try { rmSync(stagedPath, { force: true }); } catch { /* ignore */ }
+      }
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
   }
@@ -2570,21 +3031,36 @@ export class TraceDeskStore {
   restoreFromVerifiedBackup(
     backupPath: string,
     manifestPath: string,
+    preStaged?: StagedVerifiedBackup,
   ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
-    const verified = TraceDeskStore.verifyBackupArtifact(backupPath, manifestPath);
-    if (!verified.ok) return verified;
-
-    // Preserve any live revocations in the durable ledger BEFORE closing/swapping the DB.
-    for (const ws of this.listWorkspaces()) {
-      if (ws.revoked) {
-        recordRevocationInLedger(this.dbPath, {
-          workspaceId: ws.workspaceId,
-          realRootPathSha256: hashNormalizedRootPath(ws.realRootPath),
-          revokedAt: ws.updatedAt,
-          retainSanitized: ws.retainSanitized,
-          minAuthGeneration: ws.authGeneration,
-        });
+    const ownedStaging = !preStaged;
+    let staged: StagedVerifiedBackup | null = preStaged ?? null;
+    try {
+      if (!staged) {
+        const res = TraceDeskStore.stageAndVerifyBackup(backupPath, manifestPath, dirname(this.dbPath));
+        if (!res.ok) return res;
+        staged = { manifest: res.manifest, stagedPath: res.stagedPath };
       }
+      // Fail-closed BEFORE closing/swapping DB if revocations.json exists and is corrupted!
+      readRevocationLedger(this.dbPath);
+
+      // Preserve any live revocations in the durable ledger BEFORE closing/swapping the DB.
+      for (const ws of this.listWorkspaces()) {
+        if (ws.revoked) {
+          recordRevocationInLedger(this.dbPath, {
+            workspaceId: ws.workspaceId,
+            realRootPathSha256: hashNormalizedRootPath(ws.realRootPath),
+            revokedAt: ws.updatedAt,
+            retainSanitized: ws.retainSanitized,
+            minAuthGeneration: ws.authGeneration,
+          });
+        }
+      }
+    } catch (err) {
+      if (ownedStaging && staged && existsSync(staged.stagedPath)) {
+        try { rmSync(staged.stagedPath, { force: true }); } catch { /* ignore */ }
+      }
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
 
     const preRestoreCopy = `${this.dbPath}.pre-restore.${Date.now()}`;
@@ -2598,20 +3074,35 @@ export class TraceDeskStore {
         const sidecar = this.dbPath + suffix;
         if (existsSync(sidecar)) rmSync(sidecar, { force: true });
       }
-      copyFileSync(backupPath, this.dbPath);
+      copyFileSync(staged.stagedPath, this.dbPath);
       this.db = this.openDatabase(this.dbPath);
       this.initSchema();
-      this.enforcePostRestoreAuthorizationPolicy(verified.manifest.createdAt);
+      this.enforcePostRestoreAuthorizationPolicy(staged.manifest.createdAt);
       rmSync(preRestoreCopy, { force: true });
-      return { ok: true, manifest: verified.manifest };
+      return { ok: true, manifest: staged.manifest };
     } catch (err) {
-      // Attempt rollback to pre-restore copy if restore failed mid-swap.
+      // Close the newly opened DB handle BEFORE overwriting live.sqlite to avoid Windows EPERM handle leaks!
+      try {
+        this.db.close();
+      } catch {
+        // already closed
+      }
+      for (const suffix of ['-journal', '-wal', '-shm']) {
+        const sidecar = this.dbPath + suffix;
+        if (existsSync(sidecar)) {
+          try { rmSync(sidecar, { force: true }); } catch { /* ignore */ }
+        }
+      }
       if (existsSync(preRestoreCopy)) {
         copyFileSync(preRestoreCopy, this.dbPath);
         rmSync(preRestoreCopy, { force: true });
       }
       this.db = this.openDatabase(this.dbPath);
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (ownedStaging && staged && existsSync(staged.stagedPath)) {
+        try { rmSync(staged.stagedPath, { force: true }); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -3044,12 +3535,13 @@ export class TraceDeskStore {
       if (ws.reauthRequired) throw new Error('reauth_required');
 
       const prev = this.getWorktreeConfig(workspaceId);
-      const nextMainline =
-        patch.mainlineRef !== undefined
-          ? isSafeGitRefInput(patch.mainlineRef)
-            ? patch.mainlineRef.trim()
-            : prev.mainlineRef
-          : prev.mainlineRef;
+      let nextMainline = prev.mainlineRef;
+      if (patch.mainlineRef !== undefined) {
+        if (!isSafeGitRefInput(patch.mainlineRef)) {
+          throw new Error('invalid_mainline_ref');
+        }
+        nextMainline = patch.mainlineRef.trim();
+      }
 
       const nextManifests =
         patch.deliveryManifestPaths !== undefined
@@ -3058,25 +3550,33 @@ export class TraceDeskStore {
 
       const nextManualFiles =
         patch.manualDeliveryFiles !== undefined
-          ? patch.manualDeliveryFiles.slice(0, 24).map((mf) => ({
-              ...mf,
-              relativePath: normalizeRelativePath(mf.relativePath),
-              expectedSha256:
-                mf.expectedSha256 && /^[0-9a-f]{64}$/i.test(mf.expectedSha256.trim())
-                  ? mf.expectedSha256.trim().toLowerCase()
-                  : null,
-            }))
+          ? patch.manualDeliveryFiles.slice(0, 24).map((mf) => {
+              let cleanSha: string | null = null;
+              if (mf.expectedSha256 !== null && mf.expectedSha256 !== undefined && mf.expectedSha256.trim() !== '') {
+                if (!/^[0-9a-f]{64}$/i.test(mf.expectedSha256.trim())) {
+                  throw new Error('invalid_expected_sha256');
+                }
+                cleanSha = mf.expectedSha256.trim().toLowerCase();
+              }
+              return {
+                ...mf,
+                relativePath: normalizeRelativePath(mf.relativePath),
+                expectedSha256: cleanSha,
+              };
+            })
           : prev.manualDeliveryFiles;
 
       const nextReceipts =
         patch.remoteReceipts !== undefined
-          ? patch.remoteReceipts
-              .filter((r) => r && /^[0-9a-f]{40}$/i.test(r.fullOid.trim()))
-              .slice(0, 32)
-              .map((r) => ({
+          ? patch.remoteReceipts.slice(0, 32).map((r) => {
+              if (!r || typeof r.fullOid !== 'string' || !/^[0-9a-f]{40}$/i.test(r.fullOid.trim())) {
+                throw new Error('invalid_remote_receipt_oid');
+              }
+              return {
                 ...r,
                 fullOid: r.fullOid.trim().toLowerCase(),
-              }))
+              };
+            })
           : prev.remoteReceipts;
 
       const now = nowIso();
@@ -3154,12 +3654,35 @@ export class TraceDeskStore {
       allowContentRead?: boolean;
       allowDeliveryFiles?: boolean;
       primaryRepoInstanceId?: string | null;
+      registryConstraint?: RegistryWorktreeConstraint;
     },
   ): { config: ProjectWorktreeConfig; added: AuthorizedWorktreeEntry; warning: string | null } {
+    const preWs = this.getWorkspace(workspaceId);
+    if (!preWs) throw new Error('workspace_not_found');
+    if (preWs.workspaceKind !== 'project_p2') throw new Error('not_project_workspace');
+    if (preWs.revoked) throw new Error('workspace_revoked');
+    if (preWs.reauthRequired) throw new Error('reauth_required');
+
     const validated = validateSiblingWorktreeCandidate(
       input.rootPath,
       input.primaryRepoInstanceId ?? null,
     );
+    if (input.registryConstraint) {
+      const rc = input.registryConstraint;
+      const matchesInstance =
+        validated.isGitRepo &&
+        validated.sameRepoInstance &&
+        validated.repoInstanceId === rc.expectedRepoInstanceId;
+      const matchesIdentity = rc.isMainWorktree
+        ? validated.isMainWorktree
+        : !validated.isMainWorktree && validated.adminId === rc.expectedAdminId;
+      if (!matchesInstance || !matchesIdentity) {
+        throw new ScopeSecurityError(
+          'registry_worktree_mismatch',
+          '登记条目指向的目录不属于同一 Git 仓库实例或双向工作树标识不匹配，已拒绝直接授权，请改用「手动选择目录添加…」。',
+        );
+      }
+    }
     return this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
@@ -3237,14 +3760,188 @@ export class TraceDeskStore {
     });
   }
 
+  private scrubRevokedSiblingTx(
+    workspaceId: string,
+    cfg: ProjectWorktreeConfig,
+    target: AuthorizedWorktreeEntry,
+    now: string,
+  ): void {
+    const worktreeKey = target.worktreeKey;
+    cfg.authorizedWorktrees = (cfg.authorizedWorktrees ?? []).filter((a) => a.worktreeKey !== worktreeKey);
+    cfg.manualDeliveryFiles = (cfg.manualDeliveryFiles ?? []).filter((mf) => mf.worktreeKey !== worktreeKey);
+    if (cfg.viewingWorktreeKey === worktreeKey) cfg.viewingWorktreeKey = 'primary';
+    if (cfg.formalBasisWorktreeKey === worktreeKey) cfg.formalBasisWorktreeKey = 'primary';
+    cfg.updatedAt = now;
+
+    // Clear revoked tree from tasks & capture deleted binding notes/IDs before deleting so snapshots are scrubbed without corrupting protocol fields!
+    const doomedBindings = this.db
+      .prepare('SELECT id, note FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?')
+      .all(workspaceId, worktreeKey) as { id: number; note: string }[];
+    const doomedBindingIds = new Set(doomedBindings.map((b) => b.id));
+    const doomedNotes = doomedBindings.map((b) => b.note).filter((n) => Boolean(n && n.length > 0));
+
+    this.db
+      .prepare(
+        'UPDATE project_tasks SET formal_writer_worktree_key = NULL, updated_at = ? WHERE workspace_id = ? AND formal_writer_worktree_key = ?',
+      )
+      .run(now, workspaceId, worktreeKey);
+    this.db
+      .prepare('DELETE FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?')
+      .run(workspaceId, worktreeKey);
+
+    const exactNeedles = [target.rootPath, target.realRootPath, worktreeKey, ...doomedNotes].filter(
+      (s): s is string => Boolean(s && s.length > 0),
+    );
+    const aliasNeedle = target.alias?.trim() ?? '';
+    const scrubProse = (text: string): string => {
+      let out = text;
+      for (const n of exactNeedles) {
+        if (out.includes(n)) out = out.split(n).join('[已撤权工作树]');
+      }
+      if (aliasNeedle) {
+        if (aliasNeedle.length >= 4) {
+          if (out.includes(aliasNeedle)) out = out.split(aliasNeedle).join('[已撤权工作树]');
+        } else if (out === aliasNeedle) {
+          out = '[已撤权工作树]';
+        }
+      }
+      return out;
+    };
+
+    const snapRows = this.db
+      .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
+      .all(workspaceId) as { id: number; overview_json: string }[];
+    const updSnap = this.db.prepare(
+      'UPDATE project_worktree_snapshots SET overview_json = ? WHERE id = ?',
+    );
+    for (const row of snapRows) {
+      const ov = parseJson<ProjectWorktreeOverview>(row.overview_json);
+      ov.worktrees = ov.worktrees.filter((w) => w.worktreeKey !== worktreeKey);
+      ov.bindings = (ov.bindings ?? []).filter(
+        (b) => b.worktreeKey !== worktreeKey && !doomedBindingIds.has(b.id),
+      );
+      ov.deliveries = ov.deliveries.map((d) => {
+        const touched =
+          d.diskChecks.some((c) => c.worktreeKey === worktreeKey) ||
+          d.matchedWorktreeKeys.includes(worktreeKey) ||
+          (aliasNeedle.length >= 4 && d.coverageNote.includes(aliasNeedle));
+        return {
+          ...d,
+          diskChecks: d.diskChecks.filter((c) => c.worktreeKey !== worktreeKey),
+          matchedWorktreeKeys: d.matchedWorktreeKeys.filter((k) => k !== worktreeKey),
+          coverageNote: touched ? '[已撤权工作树记录已移除]' : scrubProse(d.coverageNote),
+        };
+      });
+      ov.deliveryByPackageType = {
+        release: ov.deliveries.filter((d) => d.artifact.packageType === 'release'),
+        testBuild: ov.deliveries.filter((d) => d.artifact.packageType === 'test_build'),
+        other: ov.deliveries.filter(
+          (d) => d.artifact.packageType !== 'release' && d.artifact.packageType !== 'test_build',
+        ),
+      };
+      ov.relations = ov.relations
+        .filter(
+          (r) =>
+            !r.targetId.includes(worktreeKey) &&
+            !r.sourceId.includes(worktreeKey) &&
+            ![...doomedBindingIds].some((id) => r.evidenceLocator === `binding#${id}`),
+        )
+        .map((r) => ({ ...r, note: scrubProse(r.note) }));
+      ov.cluesOnly = ov.cluesOnly
+        .filter((c) => !(aliasNeedle && (c.text === aliasNeedle || (aliasNeedle.length >= 4 && c.text.includes(aliasNeedle)))))
+        .map((c) => ({ ...c, text: scrubProse(c.text), note: scrubProse(c.note) }));
+
+      if (ov.viewingWorktreeKey === worktreeKey) {
+        ov.viewingWorktreeKey = 'primary';
+        ov.primarySummary.viewingLocationLabel = '[原位置已撤权]';
+      } else {
+        ov.primarySummary.viewingLocationLabel = scrubProse(ov.primarySummary.viewingLocationLabel);
+      }
+      if (ov.formalBasisWorktreeKey === worktreeKey) {
+        ov.formalBasisWorktreeKey = 'primary';
+      }
+      if (ov.primarySummary.formalWriterWorktreeKey === worktreeKey) {
+        ov.primarySummary.formalWriterWorktreeKey = null;
+        ov.primarySummary.formalWriterLabel = '[已撤权工作树]';
+      } else {
+        ov.primarySummary.formalWriterLabel = scrubProse(ov.primarySummary.formalWriterLabel);
+      }
+      if (ov.primarySummary.formalWriterConflict) {
+        ov.primarySummary.formalWriterConflict = scrubProse(ov.primarySummary.formalWriterConflict);
+      }
+      ov.primarySummary.uncommittedSummary = scrubProse(ov.primarySummary.uncommittedSummary);
+      ov.primarySummary.relativeToMainlineSummary = scrubProse(ov.primarySummary.relativeToMainlineSummary);
+      ov.primarySummary.latestDeliverySummary = scrubProse(ov.primarySummary.latestDeliverySummary);
+      ov.primarySummary.minimalGaps = ov.primarySummary.minimalGaps.map(scrubProse);
+      ov.primarySummary.nextUserDecisions = ov.primarySummary.nextUserDecisions.map(scrubProse);
+
+      if (ov.primarySummary.recommendedVerifyPackage.worktreeKey === worktreeKey) {
+        ov.primarySummary.recommendedVerifyPackage = {
+          ...ov.primarySummary.recommendedVerifyPackage,
+          worktreeKey: null,
+          worktreeAlias: null,
+          label: '[原位置已撤权]',
+          basis: '[原位置已撤权]',
+          unverifiedGaps: ov.primarySummary.recommendedVerifyPackage.unverifiedGaps.map(scrubProse),
+        };
+      } else {
+        ov.primarySummary.recommendedVerifyPackage = {
+          ...ov.primarySummary.recommendedVerifyPackage,
+          label: scrubProse(ov.primarySummary.recommendedVerifyPackage.label),
+          basis: scrubProse(ov.primarySummary.recommendedVerifyPackage.basis),
+          unverifiedGaps: ov.primarySummary.recommendedVerifyPackage.unverifiedGaps.map(scrubProse),
+        };
+      }
+
+      if (ov.handoffLocator.worktreeAlias === target.alias) {
+        ov.handoffLocator.worktreeAlias = null;
+        ov.handoffLocator.previewText = '[原位置已撤权，需重新核对]';
+      } else {
+        ov.handoffLocator.previewText = scrubProse(ov.handoffLocator.previewText);
+      }
+      ov.handoffLocator.gaps = ov.handoffLocator.gaps.map(scrubProse);
+      ov.handoffLocator.verifiedDigests = ov.handoffLocator.verifiedDigests.filter(
+        (v) => v.worktreeAlias !== target.alias,
+      );
+
+      ov.workflowReason = scrubProse(ov.workflowReason);
+      for (const axisKey of [
+        'versionComparison',
+        'ownerDecision',
+        'mainlineInclusion',
+        'remoteVerification',
+        'releaseStatus',
+        'recoverableBackup',
+      ] as const) {
+        ov.statusAxes[axisKey].detail = scrubProse(ov.statusAxes[axisKey].detail);
+      }
+      if (ov.deliveredVsNow) {
+        ov.deliveredVsNow = {
+          ...ov.deliveredVsNow,
+          summary: scrubProse(ov.deliveredVsNow.summary),
+        };
+      }
+      ov.gaps = ov.gaps.map((g) => ({
+        ...g,
+        title: scrubProse(g.title),
+        reason: scrubProse(g.reason),
+        minimalAction: scrubProse(g.minimalAction),
+      }));
+
+      updSnap.run(JSON.stringify(ov), row.id);
+    }
+  }
+
   /**
-   * Revokes a single authorized sibling worktree, scrubbing its path, alias, bindings,
-   * and derived records from SQLite (with VACUUM) while preserving independent authorized trees!
+   * Revokes a single authorized sibling worktree, recording durable ledger revocation,
+   * invalidating pre-revocation backup metadata, and scrubbing its path, alias, bindings,
+   * and derived prose from SQLite (with VACUUM) without corrupting surviving protocol fields!
    */
   revokeAuthorizedWorktree(workspaceId: string, worktreeKey: string): ProjectWorktreeConfig {
     if (worktreeKey === 'primary') {
       throw new Error('cannot_revoke_primary_via_sibling_method');
     }
+    let ledgerEntry: RevokedWorktreeLedgerEntry | null = null;
     const updatedCfg = this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
       if (!ws) throw new Error('workspace_not_found');
@@ -3255,10 +3952,14 @@ export class TraceDeskStore {
       if (!target) throw new Error('authorized_worktree_not_found');
 
       const now = nowIso();
-      cfg.authorizedWorktrees = cfg.authorizedWorktrees.filter((a) => a.worktreeKey !== worktreeKey);
-      if (cfg.viewingWorktreeKey === worktreeKey) cfg.viewingWorktreeKey = 'primary';
-      if (cfg.formalBasisWorktreeKey === worktreeKey) cfg.formalBasisWorktreeKey = 'primary';
-      cfg.updatedAt = now;
+      ledgerEntry = {
+        workspaceId,
+        worktreeKey,
+        realRootPathSha256: hashNormalizedRootPath(target.realRootPath),
+        revokedAt: now,
+      };
+
+      this.scrubRevokedSiblingTx(workspaceId, cfg, target, now);
 
       const nextGen = ws.authGeneration + 1;
       this.db
@@ -3274,106 +3975,15 @@ export class TraceDeskStore {
         )
         .run(workspaceId, JSON.stringify(cfg), now);
 
-      // Clear revoked tree from tasks & capture deleted binding notes/IDs before deleting so snapshots are 100% scrubbed!
-      const doomedBindings = this.db
-        .prepare('SELECT id, note FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?')
-        .all(workspaceId, worktreeKey) as { id: number; note: string }[];
-      const doomedBindingIds = new Set(doomedBindings.map((b) => b.id));
-      const doomedNotes = doomedBindings.map((b) => b.note).filter((n) => Boolean(n && n.length > 0));
-
-      this.db
-        .prepare(
-          'UPDATE project_tasks SET formal_writer_worktree_key = NULL, updated_at = ? WHERE workspace_id = ? AND formal_writer_worktree_key = ?',
-        )
-        .run(now, workspaceId, worktreeKey);
-      this.db
-        .prepare(
-          'DELETE FROM project_task_bindings WHERE workspace_id = ? AND worktree_key = ?',
-        )
-        .run(workspaceId, worktreeKey);
-
-      // Scrub the revoked sibling worktree's data from stored worktree snapshots while retaining other trees!
-      const snapRows = this.db
-        .prepare('SELECT id, overview_json FROM project_worktree_snapshots WHERE workspace_id = ?')
-        .all(workspaceId) as { id: number; overview_json: string }[];
-      const updSnap = this.db.prepare(
-        'UPDATE project_worktree_snapshots SET overview_json = ? WHERE id = ?',
-      );
-      for (const row of snapRows) {
-        const ov = parseJson<ProjectWorktreeOverview>(row.overview_json);
-        ov.worktrees = ov.worktrees.filter((w) => w.worktreeKey !== worktreeKey);
-        ov.bindings = (ov.bindings ?? []).filter(
-          (b) => b.worktreeKey !== worktreeKey && !doomedBindingIds.has(b.id),
-        );
-        ov.deliveries = ov.deliveries.map((d) => ({
-          ...d,
-          diskChecks: d.diskChecks.filter((c) => c.worktreeKey !== worktreeKey),
-          matchedWorktreeKeys: d.matchedWorktreeKeys.filter((k) => k !== worktreeKey),
-          coverageNote: d.coverageNote.includes(target.alias)
-            ? '[已撤权工作树记录已移除]'
-            : d.coverageNote,
-        }));
-        ov.deliveryByPackageType = {
-          release: ov.deliveries.filter((d) => d.artifact.packageType === 'release'),
-          testBuild: ov.deliveries.filter((d) => d.artifact.packageType === 'test_build'),
-          other: ov.deliveries.filter(
-            (d) => d.artifact.packageType !== 'release' && d.artifact.packageType !== 'test_build',
-          ),
-        };
-        ov.relations = ov.relations.filter(
-          (r) =>
-            !r.targetId.includes(worktreeKey) &&
-            !r.sourceId.includes(worktreeKey) &&
-            ![...doomedBindingIds].some((id) => r.evidenceLocator === `binding#${id}`),
-        );
-        ov.cluesOnly = ov.cluesOnly.filter((c) => !c.text.includes(target.alias));
-        if (ov.primarySummary.formalWriterWorktreeKey === worktreeKey) {
-          ov.primarySummary.formalWriterWorktreeKey = null;
-          ov.primarySummary.formalWriterLabel = '[已撤权工作树]';
-        }
-        if (ov.primarySummary.recommendedVerifyPackage.worktreeKey === worktreeKey) {
-          ov.primarySummary.recommendedVerifyPackage = {
-            ...ov.primarySummary.recommendedVerifyPackage,
-            worktreeKey: null,
-            worktreeAlias: null,
-            label: '[原位置已撤权]',
-            basis: '[原位置已撤权]',
-          };
-        }
-        if (ov.handoffLocator.worktreeAlias === target.alias) {
-          ov.handoffLocator.worktreeAlias = null;
-          ov.handoffLocator.previewText = '[原位置已撤权，需重新核对]';
-        }
-        ov.handoffLocator.verifiedDigests = ov.handoffLocator.verifiedDigests.filter(
-          (v) => v.worktreeAlias !== target.alias,
-        );
-        // Deep-scrub ANY remaining derived string mentions of the revoked sibling's alias, paths, binding notes, or key!
-        const needles = [target.alias, target.rootPath, target.realRootPath, worktreeKey, ...doomedNotes].filter(
-          (s): s is string => Boolean(s && s.length > 0),
-        );
-        const deepScrub = (val: unknown): unknown => {
-          if (typeof val === 'string') {
-            let out = val;
-            for (const n of needles) {
-              if (out.includes(n)) out = out.split(n).join('[已撤权工作树]');
-            }
-            return out;
-          }
-          if (Array.isArray(val)) return val.map(deepScrub);
-          if (val && typeof val === 'object') {
-            const copy: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(val)) {
-              copy[k] = deepScrub(v);
-            }
-            return copy;
-          }
-          return val;
-        };
-        updSnap.run(JSON.stringify(deepScrub(ov)), row.id);
-      }
+      // Pre-revocation backups still contain the revoked sibling path/records and must NOT satisfy backup_required!
+      this.invalidateVerifiedBackupMetaTx();
 
       return cfg;
     });
+
+    if (ledgerEntry) {
+      recordWorktreeRevocationInLedger(this.dbPath, ledgerEntry);
+    }
 
     try {
       this.db.exec('VACUUM');
@@ -3389,6 +3999,16 @@ export class TraceDeskStore {
     inputRootPath: string,
     primaryRepoInstanceId?: string | null,
   ): ProjectWorktreeConfig {
+    // Check workspace & target existence BEFORE probing the filesystem!
+    const preWs = this.getWorkspace(workspaceId);
+    if (!preWs) throw new Error('workspace_not_found');
+    if (preWs.revoked) throw new Error('workspace_revoked');
+    if (preWs.reauthRequired) throw new Error('primary_workspace_reauth_required');
+    const preCfg = this.getWorktreeConfig(workspaceId);
+    if (!preCfg.authorizedWorktrees.some((a) => a.worktreeKey === worktreeKey)) {
+      throw new Error('authorized_worktree_not_found');
+    }
+
     const validated = validateSiblingWorktreeCandidate(inputRootPath, primaryRepoInstanceId ?? null);
     return this.withImmediateTx(() => {
       const ws = this.getWorkspace(workspaceId);
@@ -3978,16 +4598,24 @@ export class TraceDeskStore {
           .all(workspaceId, projectNs, sourceNs, runId, batchId) as Record<string, unknown>[];
 
         const evidence = runEvidenceKey({ contentSha256: contentSha, verdict: input.verdict, loadedArtifacts: loaded });
-        const exactMatch = sameIdRows.find((r) => runEvidenceKey(this.mapDeliveryRun(r)) === evidence);
+        const exactMatch = sameIdRows.find((r) => {
+          const mapped = this.mapDeliveryRun(r);
+          if (runEvidenceKey(mapped) !== evidence) return false;
+          // Preserve distinct cross-tree permission declarations rather than silently discarding them.
+          if (mapped.worktreeReusePermitted !== Boolean(input.worktreeReusePermitted)) return false;
+          if (mapped.candidateId && input.candidateId && mapped.candidateId !== input.candidateId) return false;
+          return true;
+        });
         if (exactMatch) {
           const prevForwarders = parseJson<string[]>(exactMatch.forwarded_by_json);
           const mergedForwarders = [...new Set([...prevForwarders, ...forwarders])];
           const nextCount = Number(exactMatch.import_count ?? 1) + 1;
+          const nextCandidateId = (exactMatch.candidate_id as string | null) ?? input.candidateId ?? null;
           this.db
             .prepare(
-              'UPDATE project_delivery_runs SET forwarded_by_json = ?, import_count = ?, updated_at = ? WHERE id = ?',
+              'UPDATE project_delivery_runs SET candidate_id = ?, forwarded_by_json = ?, import_count = ?, updated_at = ? WHERE id = ?',
             )
-            .run(JSON.stringify(mergedForwarders), nextCount, now, Number(exactMatch.id));
+            .run(nextCandidateId, JSON.stringify(mergedForwarders), nextCount, now, Number(exactMatch.id));
           const updated = this.db
             .prepare('SELECT * FROM project_delivery_runs WHERE id = ?')
             .get(Number(exactMatch.id)) as Record<string, unknown>;
@@ -3995,7 +4623,8 @@ export class TraceDeskStore {
         }
 
         // Preserve all conflicting evidence, including contradictory verdicts for a stated digest.
-        const hasIdentityCollision = sameIdRows.length > 0;
+        // Same identity + same evidence key with only differing cross-tree permission is NOT a content/verdict conflict.
+        const hasIdentityCollision = sameIdRows.some((r) => runEvidenceKey(this.mapDeliveryRun(r)) !== evidence);
         const conflictDetail = hasIdentityCollision
           ? `同身份运行 (${projectNs}/${sourceNs}/${runId}/${batchId}) 的内容摘要、运行结论或加载记录冲突，已隔离。`
           : null;

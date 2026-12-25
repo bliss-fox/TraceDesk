@@ -624,6 +624,65 @@ function evaluateGenesisProject(
         origin: 'rule_derivation',
         citations: [...(m26Row ? [m26Row.citation] : []), ...(m3Row ? [m3Row.citation] : []), handoffCit],
       });
+    } else {
+      // Generalized bidirectional cross-source conflict detection for future stages beyond M2.6/M3 (e.g. M3.1, M4).
+      for (const row of stages) {
+        if (row.stageId === 'M2.6' || row.stageId === 'M3') continue;
+        const escStage = row.stageId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const claimsEntered =
+          new RegExp(`(?:已进入\\s*${escStage}|${escStage}\\s*[^。\\n]*（已进入)`, 'i').test(combinedLead) &&
+          !new RegExp(`${escStage}\\s*保持[「“]?未启动|严禁启动\\s*${escStage}`, 'i').test(combinedLead);
+        const claimsPassed =
+          new RegExp(`${escStage}\\s*(?:均)?通过`, 'i').test(combinedLead) &&
+          !new RegExp(`${escStage}[「“]?待独立(?:验收|复验)|退回\\s*${escStage}`, 'i').test(combinedLead);
+        const saysNotStartedOrPending = new RegExp(
+          `${escStage}\\s*保持[「“]?未启动|严禁启动\\s*${escStage}|${escStage}[^。\\n]*(?:待独立(?:验收|复验)|退回)`,
+          'i',
+        ).test(combinedAll);
+
+        if (claimsEntered && row.status === 'not_started') {
+          hasBlockingConflict = true;
+          promotionBlockedReason = `docs/CURRENT_HANDOFF.md 宣称已进入 ${row.stageId}，但放行表仍为「${row.projectWording}」；停止自动晋级并保留双方出处。`;
+          gaps.push({
+            id: `genesis:handoff-ahead-${row.stageId.toLowerCase()}`,
+            kind: 'cross_source_conflict',
+            severity: 'blocker',
+            title: `跨来源冲突：交接文档超前于阶段放行表（${row.stageId}）`,
+            reason: promotionBlockedReason,
+            origin: 'rule_derivation',
+            citations: [row.citation, handoffCit],
+          });
+          break;
+        }
+        if (claimsPassed && row.status !== 'passed') {
+          hasBlockingConflict = true;
+          promotionBlockedReason = `docs/CURRENT_HANDOFF.md 宣称 ${row.stageId} 已通过，但放行表仍为「${row.projectWording}」；停止自动晋级。`;
+          gaps.push({
+            id: `genesis:handoff-passed-conflict-${row.stageId.toLowerCase()}`,
+            kind: 'cross_source_conflict',
+            severity: 'blocker',
+            title: `跨来源冲突：交接文档与阶段放行表不一致（${row.stageId}）`,
+            reason: promotionBlockedReason,
+            origin: 'rule_derivation',
+            citations: [row.citation, handoffCit],
+          });
+          break;
+        }
+        if ((row.status === 'passed' || row.status === 'in_progress') && saysNotStartedOrPending) {
+          hasBlockingConflict = true;
+          promotionBlockedReason = `阶段放行表已标记 ${row.stageId} 为「${row.projectWording}」，但 docs/CURRENT_HANDOFF.md 仍声明该阶段未启动/待验/退回；双源矛盾，停止自动推进。`;
+          gaps.push({
+            id: `genesis:release-ahead-${row.stageId.toLowerCase()}`,
+            kind: 'cross_source_conflict',
+            severity: 'blocker',
+            title: `跨来源冲突：阶段放行表与当前交接矛盾（${row.stageId}）`,
+            reason: promotionBlockedReason,
+            origin: 'rule_derivation',
+            citations: [row.citation, handoffCit],
+          });
+          break;
+        }
+      }
     }
 
     // Separate distinct version identities (reading vs signoff vs tested vs product source).
@@ -676,8 +735,8 @@ function evaluateGenesisProject(
       }
     }
 
-    // If M2.6 signoff passed at prereqRow and no explicit signoff_commit was stated in handoff (e.g. 89fff27 itself),
-    // record tested_commit from prereqRow.releaseCommit if missing, and note signoff_commit cleanly.
+    // Record tested_commit from prereqRow.releaseCommit if missing, without attributing current localHead as signoff_commit
+    // unless explicitly stated in the handoff (reading a later commit must never fabricate a signoff_commit identity).
     if (prereqRow?.releaseCommit && !versionContext.identities.some((x) => x.role === 'tested_commit')) {
       versionContext.identities.push({
         role: 'tested_commit',
@@ -685,21 +744,6 @@ function evaluateGenesisProject(
         value: prereqRow.releaseCommit,
         origin: 'project_record',
         note: `取自 #genesis-release ${prereqRow.stageId} 独立放行链接。`,
-        citation: prereqRow.citation,
-      });
-    }
-    if (
-      prereqRow?.stageId === 'M2.6' &&
-      prereqRow.status === 'passed' &&
-      !versionContext.identities.some((x) => x.role === 'signoff_commit') &&
-      versionContext.localHead
-    ) {
-      versionContext.identities.push({
-        role: 'signoff_commit',
-        label: '签署记录版本',
-        value: versionContext.localHead,
-        origin: 'local_observation',
-        note: '当前阅读提交即为签署文档所在版本（与受测提交分开记录）。',
         citation: prereqRow.citation,
       });
     }
@@ -2185,7 +2229,7 @@ function evaluateTraceDeskProject(
   let artifactPhase: string | null = null;
   let artifactCand: { candidateNum: number; rev: number | null; line: number } | null = null;
   let artifactCodeCommit: { hash: string; line: number } | null = null;
-  for (const sec of artifactSections) {
+  for (const sec of [...artifactSections, ...evidenceSections]) {
     const titleClean = stripMarkdownFormatting(sec.title);
     const ap = tdExtractPrimaryPhase(titleClean);
     const ac = tdExtractCandidate(titleClean);

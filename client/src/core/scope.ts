@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { decode } from './domain.js';
 import type { EvidenceFileView, Frame, SourceDigests, WorktreeIdentity } from './types.js';
@@ -162,11 +162,31 @@ export function readBoundedFileInScope(
   maxBytes = MAX_EVIDENCE_BYTES,
 ): Buffer {
   const { targetReal } = inspectBoundedFileInScope(rootPath, expectedRealRootPath, relPath, maxBytes);
-  const buf = readFileSync(targetReal);
-  if (buf.length > maxBytes) {
-    throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${relPath}`);
+  const fd = openSync(targetReal, 'r');
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new ScopeSecurityError('non_regular_file_rejected', `目标不是普通文件：${relPath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${relPath}`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    while (true) {
+      const n = readSync(fd, chunkBuf, 0, Math.min(chunkBuf.length, maxBytes + 1 - total), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new ScopeSecurityError('file_too_large', `读取字节数超出上限：${relPath}`);
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
   }
-  return buf;
 }
 
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -201,7 +221,10 @@ function resolveHostAutocrlf(gitExe: string): string | null {
 export function resolveTrustedGitExecutable(): string | null {
   if (cachedTrustedGitExe !== undefined) return cachedTrustedGitExe;
   const pathEnv = process.env.PATH || process.env.Path || '';
-  const pathDirs = pathEnv.split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  const pathDirs = pathEnv
+    .split(process.platform === 'win32' ? ';' : ':')
+    .map((d) => d.trim().replace(/^"+|"+$/g, ''))
+    .filter(Boolean);
   const exeName = process.platform === 'win32' ? 'git.exe' : 'git';
   for (const dir of pathDirs) {
     if (!isAbsolute(dir)) continue;
@@ -231,17 +254,29 @@ export function resolveTrustedGitExecutable(): string | null {
   return null;
 }
 
-export function buildSafeGitEnv(): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: NULL_DEVICE,
-    GIT_ATTR_NOSYSTEM: '1',
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_EXTERNAL_DIFF: '',
-    GIT_PAGER: 'cat',
-  };
+export function buildSafeGitEnv(
+  extraConfigPairs: readonly (readonly [string, string])[] = [],
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toUpperCase().startsWith('GIT_')) continue;
+    cleanEnv[k] = v;
+  }
+  cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
+  cleanEnv.GIT_CONFIG_GLOBAL = NULL_DEVICE;
+  cleanEnv.GIT_ATTR_NOSYSTEM = '1';
+  cleanEnv.GIT_TERMINAL_PROMPT = '0';
+  cleanEnv.GIT_OPTIONAL_LOCKS = '0';
+  cleanEnv.GIT_EXTERNAL_DIFF = '';
+  cleanEnv.GIT_PAGER = 'cat';
+  if (extraConfigPairs.length > 0) {
+    cleanEnv.GIT_CONFIG_COUNT = String(extraConfigPairs.length);
+    for (let i = 0; i < extraConfigPairs.length; i++) {
+      cleanEnv[`GIT_CONFIG_KEY_${i}`] = extraConfigPairs[i][0];
+      cleanEnv[`GIT_CONFIG_VALUE_${i}`] = extraConfigPairs[i][1];
+    }
+  }
+  return cleanEnv;
 }
 
 export const BASE_SAFE_GIT_ARGS = [
@@ -259,18 +294,202 @@ export const BASE_SAFE_GIT_ARGS = [
   '-c',
   'core.pager=cat',
   '-c',
+  'core.sshCommand=',
+  '-c',
+  'core.askPass=',
+  '-c',
+  'core.editor=',
+  '-c',
+  'sequence.editor=',
+  '-c',
+  'gpg.program=',
+  '-c',
   'diff.external=',
 ];
 
+const SAFE_GIT_SUBSECTION_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_GIT_KEY_RE = /^[A-Za-z0-9-]+$/;
+
+type ParsedGitConfigSection = {
+  section: string;
+  subsection: string | null;
+  keys: Set<string>;
+};
+
+/**
+ * Pure-Node lexical Git config scanner modeled after Git's config.c grammar.
+ * Handles multiple section headers per line (`[core] [filter "x"]`), quoted subsections with escapes,
+ * legacy dot subsections (`[diff.evil]`), inline `#`/`;` comments, and backslash line continuations.
+ * Returns `{ ok: false, reason }` (fail-closed) on any malformed header or syntax anomaly.
+ */
+function parseGitConfigLexical(
+  text: string,
+): { ok: true; sections: ParsedGitConfigSection[] } | { ok: false; reason: string } {
+  const sections: ParsedGitConfigSection[] = [];
+  let current: ParsedGitConfigSection | null = null;
+  const len = text.length;
+  let i = 0;
+
+  const skipCommentToEol = () => {
+    while (i < len && text[i] !== '\n') i++;
+    if (i < len && text[i] === '\n') i++;
+  };
+
+  while (i < len) {
+    // Skip whitespace & BOM
+    while (i < len && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n' || text[i] === '\ufeff')) {
+      i++;
+    }
+    if (i >= len) break;
+
+    const ch = text[i];
+    if (ch === '#' || ch === ';') {
+      skipCommentToEol();
+      continue;
+    }
+
+    if (ch === '[') {
+      i++; // consume '['
+      const secStart = i;
+      while (i < len && /[A-Za-z0-9-]/.test(text[i])) i++;
+      if (i === secStart) {
+        return { ok: false, reason: 'git_config_unparseable_section' };
+      }
+      const section = text.slice(secStart, i).toLowerCase();
+      let subsection: string | null = null;
+
+      if (i < len && text[i] === '.') {
+        // Legacy dot-separated subsection `[section.subsection]` (case-insensitive in Git)
+        i++; // consume '.'
+        const subStart = i;
+        while (i < len && text[i] !== ']' && text[i] !== '\n' && text[i] !== '\r') i++;
+        if (i >= len || text[i] !== ']') {
+          return { ok: false, reason: 'git_config_unparseable_section' };
+        }
+        subsection = text.slice(subStart, i).toLowerCase();
+        i++; // consume ']'
+      } else if (i < len && (text[i] === ' ' || text[i] === '\t')) {
+        while (i < len && (text[i] === ' ' || text[i] === '\t')) i++;
+        if (i >= len || text[i] !== '"') {
+          return { ok: false, reason: 'git_config_unparseable_section' };
+        }
+        i++; // consume opening '"'
+        let sub = '';
+        let closed = false;
+        while (i < len) {
+          const c = text[i];
+          if (c === '\n' || c === '\r') {
+            return { ok: false, reason: 'git_config_unparseable_section' };
+          }
+          if (c === '\\') {
+            i++;
+            if (i >= len || text[i] === '\n' || text[i] === '\r') {
+              return { ok: false, reason: 'git_config_unparseable_section' };
+            }
+            sub += text[i++];
+            continue;
+          }
+          if (c === '"') {
+            i++;
+            closed = true;
+            break;
+          }
+          sub += c;
+          i++;
+        }
+        if (!closed || i >= len || text[i] !== ']') {
+          return { ok: false, reason: 'git_config_unparseable_section' };
+        }
+        subsection = sub;
+        i++; // consume ']'
+      } else if (i < len && text[i] === ']') {
+        i++; // consume ']'
+      } else {
+        return { ok: false, reason: 'git_config_unparseable_section' };
+      }
+
+      current = { section, subsection, keys: new Set<string>() };
+      sections.push(current);
+      // Immediately loop: Git allows another `[section]` or a key right after `]` on the same line!
+      continue;
+    }
+
+    // Parse variable key (`key` or `key = value`) until unquoted/unescaped EOL
+    const keyStart = i;
+    while (i < len && /[A-Za-z0-9-]/.test(text[i])) i++;
+    if (i === keyStart) {
+      return { ok: false, reason: 'git_config_unparseable_key' };
+    }
+    const key = text.slice(keyStart, i).toLowerCase();
+    if (current) current.keys.add(key);
+
+    while (i < len && (text[i] === ' ' || text[i] === '\t')) i++;
+    if (i < len && text[i] === '=') {
+      i++; // consume '='
+      let inQuotes = false;
+      while (i < len) {
+        const c = text[i];
+        if (c === '\\') {
+          i++;
+          if (i < len && text[i] === '\r') {
+            i++;
+            if (i < len && text[i] === '\n') i++;
+            continue;
+          }
+          if (i < len && text[i] === '\n') {
+            i++;
+            continue;
+          }
+          if (i < len) i++;
+          continue;
+        }
+        if (c === '"') {
+          inQuotes = !inQuotes;
+          i++;
+          continue;
+        }
+        if (!inQuotes && (c === '#' || c === ';')) {
+          skipCommentToEol();
+          break;
+        }
+        if (c === '\n') {
+          if (inQuotes) {
+            return { ok: false, reason: 'git_config_unclosed_quote' };
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      if (inQuotes) {
+        return { ok: false, reason: 'git_config_unclosed_quote' };
+      }
+    } else if (i < len && (text[i] === '#' || text[i] === ';')) {
+      skipCommentToEol();
+    } else if (i < len && (text[i] === '\r' || text[i] === '\n')) {
+      if (text[i] === '\r') i++;
+      if (i < len && text[i] === '\n') i++;
+    } else if (i < len) {
+      return { ok: false, reason: 'git_config_unparseable_key' };
+    }
+  }
+
+  return { ok: true, sections };
+}
+
 /**
  * Inspects repo-local Git config files in pure Node (read-only, zero command execution)
- * to neutralize any `[filter "<name>"]` or `[diff "<name>"]` drivers via CLI `-c` overrides,
- * and rejects `[include]`/`[includeIf]` sections that could conceal external command hooks.
+ * to neutralize safe allowlisted `[filter "<name>"]`, `[diff "<name>"]`, `[merge "<name>"]`,
+ * `[credential "<name>"]`, `[gpg "<name>"]`, and `[pager]` directives via BOTH CLI `-c` and
+ * `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` overrides, and fails closed on
+ * any `[include]`/`[includeIf]`, unsafe subsection names (e.g. containing `=`), or malformed syntax.
  */
 export function inspectRepoGitConfigSafety(
   gitDir: string,
   commonDir: string | null,
-): { safe: true; overrideArgs: string[] } | { safe: false; reason: string } {
+):
+  | { safe: true; overrideArgs: string[]; overrideConfigPairs: [string, string][] }
+  | { safe: false; reason: string } {
   const candidates = new Set<string>([
     join(gitDir, 'config'),
     join(gitDir, 'config.worktree'),
@@ -281,6 +500,10 @@ export function inspectRepoGitConfigSafety(
 
   const filterNames = new Set<string>();
   const diffDrivers = new Set<string>();
+  const mergeDrivers = new Set<string>();
+  const credentialSubsections = new Set<string>();
+  const gpgSubsections = new Set<string>();
+  const pagerCommands = new Set<string>();
   let repoSetsAutocrlf = false;
 
   for (const cfgPath of candidates) {
@@ -297,70 +520,105 @@ export function inspectRepoGitConfigSafety(
       return { safe: false, reason: 'git_config_too_large' };
     }
     const text = readFileSync(cfgPath, 'utf8');
-    const lines = text.split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#') || line.startsWith(';')) continue;
-      if (/^autocrlf\s*=/i.test(line)) {
+    const parsed = parseGitConfigLexical(text);
+    if (!parsed.ok) {
+      return { safe: false, reason: parsed.reason };
+    }
+
+    for (const sec of parsed.sections) {
+      if (sec.section === 'core' && sec.keys.has('autocrlf')) {
         repoSetsAutocrlf = true;
       }
-      if (!line.startsWith('[')) continue;
-
-      const lower = line.toLowerCase();
-      // Reject config includes that could load external executable directives.
-      if (/^\[include(\s|\])|^\[includeif\b/.test(lower)) {
+      if (sec.section === 'include' || sec.section === 'includeif') {
         return { safe: false, reason: 'git_config_include_rejected' };
       }
-
-      const filterMatch = line.match(/^\[filter\s+"((?:\\.|[^"\\])+)"\]/i);
-      if (filterMatch) {
-        const name = filterMatch[1].replace(/\\(.)/g, '$1');
-        filterNames.add(name);
+      if (sec.section === 'filter') {
+        if (!sec.subsection) {
+          return { safe: false, reason: 'git_config_unparseable_filter_section' };
+        }
+        if (!SAFE_GIT_SUBSECTION_RE.test(sec.subsection)) {
+          return { safe: false, reason: 'git_config_unsafe_filter_subsection' };
+        }
+        filterNames.add(sec.subsection);
         continue;
       }
-      if (/^\[filter\b/i.test(line)) {
-        return { safe: false, reason: 'git_config_unparseable_filter_section' };
-      }
-
-      const diffMatch = line.match(/^\[diff\s+"((?:\\.|[^"\\])+)"\]/i);
-      if (diffMatch) {
-        const name = diffMatch[1].replace(/\\(.)/g, '$1');
-        diffDrivers.add(name);
+      if (sec.section === 'diff' && sec.subsection !== null) {
+        if (!sec.subsection || !SAFE_GIT_SUBSECTION_RE.test(sec.subsection)) {
+          return { safe: false, reason: 'git_config_unsafe_diff_subsection' };
+        }
+        diffDrivers.add(sec.subsection);
         continue;
+      }
+      if (sec.section === 'merge' && sec.subsection !== null && sec.keys.has('driver')) {
+        if (!sec.subsection || !SAFE_GIT_SUBSECTION_RE.test(sec.subsection)) {
+          return { safe: false, reason: 'git_config_unsafe_merge_subsection' };
+        }
+        mergeDrivers.add(sec.subsection);
+        continue;
+      }
+      if (sec.section === 'credential' && sec.subsection !== null && sec.keys.has('helper')) {
+        if (!sec.subsection || !SAFE_GIT_SUBSECTION_RE.test(sec.subsection)) {
+          return { safe: false, reason: 'git_config_unsafe_credential_subsection' };
+        }
+        credentialSubsections.add(sec.subsection);
+        continue;
+      }
+      if (sec.section === 'gpg' && sec.subsection !== null && sec.keys.has('program')) {
+        if (!sec.subsection || !SAFE_GIT_SUBSECTION_RE.test(sec.subsection)) {
+          return { safe: false, reason: 'git_config_unsafe_gpg_subsection' };
+        }
+        gpgSubsections.add(sec.subsection);
+        continue;
+      }
+      if (sec.section === 'pager') {
+        for (const k of sec.keys) {
+          if (!SAFE_GIT_KEY_RE.test(k)) {
+            return { safe: false, reason: 'git_config_unsafe_pager_key' };
+          }
+          pagerCommands.add(k);
+        }
       }
     }
   }
 
   const overrideArgs: string[] = [];
+  const overrideConfigPairs: [string, string][] = [];
+  const pushOverride = (key: string, value: string) => {
+    overrideArgs.push('-c', `${key}=${value}`);
+    overrideConfigPairs.push([key, value]);
+  };
+
   if (!repoSetsAutocrlf) {
     const gitExe = resolveTrustedGitExecutable();
     const hostAutocrlf = gitExe ? resolveHostAutocrlf(gitExe) : null;
     if (hostAutocrlf) {
-      overrideArgs.push('-c', `core.autocrlf=${hostAutocrlf}`);
+      pushOverride('core.autocrlf', hostAutocrlf);
     }
   }
   for (const name of filterNames) {
-    overrideArgs.push(
-      '-c',
-      `filter.${name}.clean=`,
-      '-c',
-      `filter.${name}.smudge=`,
-      '-c',
-      `filter.${name}.process=`,
-      '-c',
-      `filter.${name}.required=false`,
-    );
+    pushOverride(`filter.${name}.clean`, '');
+    pushOverride(`filter.${name}.smudge`, '');
+    pushOverride(`filter.${name}.process`, '');
+    pushOverride(`filter.${name}.required`, 'false');
   }
   for (const name of diffDrivers) {
-    overrideArgs.push(
-      '-c',
-      `diff.${name}.command=`,
-      '-c',
-      `diff.${name}.textconv=`,
-    );
+    pushOverride(`diff.${name}.command`, '');
+    pushOverride(`diff.${name}.textconv`, '');
+  }
+  for (const name of mergeDrivers) {
+    pushOverride(`merge.${name}.driver`, '');
+  }
+  for (const name of credentialSubsections) {
+    pushOverride(`credential.${name}.helper`, '');
+  }
+  for (const name of gpgSubsections) {
+    pushOverride(`gpg.${name}.program`, '');
+  }
+  for (const cmd of pagerCommands) {
+    pushOverride(`pager.${cmd}`, 'false');
   }
 
-  return { safe: true, overrideArgs };
+  return { safe: true, overrideArgs, overrideConfigPairs };
 }
 
 /**
@@ -394,6 +652,22 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
     return { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' };
   }
 
+  // Reject symlinked `.git` entry at authorized root BEFORE invoking Git.
+  try {
+    const dotGitSt = lstatSync(join(realRootPath, '.git'));
+    if (dotGitSt.isSymbolicLink()) {
+      return {
+        ...empty,
+        isGitRepo: true,
+        worktreeRoot: realRootPath,
+        statusDigest: 'git-unsafe-config',
+        error: 'git_admin_dir_symlink_rejected',
+      };
+    }
+  } catch {
+    // `.git` may not exist in non-git directories
+  }
+
   const gitEnv = buildSafeGitEnv();
   let revOut: string;
   try {
@@ -423,11 +697,37 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
     .map((l) => l.trim())
     .filter(Boolean);
   const worktreeRoot = revLines[0] ? resolve(revLines[0]) : null;
-  const gitDir = revLines[1] ? resolve(revLines[1]) : null;
-  const commonDir = revLines[2] ? resolve(realRootPath, revLines[2]) : null;
+  const gitDirRaw = revLines[1] ? resolve(revLines[1]) : null;
+  const commonDirRaw = revLines[2] ? resolve(realRootPath, revLines[2]) : null;
   // Ensure this directory isn't merely inside a parent repo outside the authorized root!
-  if (!worktreeRoot || !gitDir || normalizeForCompare(worktreeRoot) !== normalizeForCompare(realRootPath)) {
+  if (!worktreeRoot || !gitDirRaw || !commonDirRaw || normalizeForCompare(worktreeRoot) !== normalizeForCompare(realRootPath)) {
     return empty;
+  }
+
+  let gitDir: string;
+  let commonDir: string;
+  try {
+    const gst = lstatSync(gitDirRaw);
+    const cst = lstatSync(commonDirRaw);
+    if (gst.isSymbolicLink() || !gst.isDirectory() || cst.isSymbolicLink() || !cst.isDirectory()) {
+      return {
+        ...empty,
+        isGitRepo: true,
+        worktreeRoot,
+        statusDigest: 'git-unsafe-config',
+        error: 'git_admin_dir_symlink_rejected',
+      };
+    }
+    gitDir = realpathSync(gitDirRaw);
+    commonDir = realpathSync(commonDirRaw);
+  } catch {
+    return {
+      ...empty,
+      isGitRepo: true,
+      worktreeRoot,
+      statusDigest: 'git-unsafe-config',
+      error: 'git_admin_dir_unreadable',
+    };
   }
 
   const safety = inspectRepoGitConfigSafety(gitDir, commonDir);
@@ -442,6 +742,7 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
     };
   }
 
+  const statusEnv = buildSafeGitEnv(safety.overrideConfigPairs);
   let statusBuf: Buffer;
   try {
     statusBuf = execFileSync(
@@ -457,7 +758,7 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
       ],
       {
         cwd: realRootPath,
-        env: gitEnv,
+        env: statusEnv,
         windowsHide: true,
         timeout: 4000,
         maxBuffer: 4 * 1024 * 1024,
@@ -594,6 +895,8 @@ export function inspectProjectGitDetails(
     };
   }
 
+  const safeEnv = buildSafeGitEnv(safety.overrideConfigPairs);
+
   // Query local tracking ref ONLY (never contacts remote).
   let trackingRef: { refName: string; oid: string } | null = null;
   if (!worktree.detached && worktree.branch) {
@@ -603,7 +906,7 @@ export function inspectProjectGitDetails(
         [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
         {
           cwd: realRootPath,
-          env: gitEnv,
+          env: safeEnv,
           encoding: 'utf8',
           windowsHide: true,
           timeout: 2000,
@@ -615,7 +918,7 @@ export function inspectProjectGitDetails(
         [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', '@{upstream}'],
         {
           cwd: realRootPath,
-          env: gitEnv,
+          env: safeEnv,
           encoding: 'utf8',
           windowsHide: true,
           timeout: 2000,
@@ -642,7 +945,7 @@ export function inspectProjectGitDetails(
         [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `HEAD:${sub}`],
         {
           cwd: realRootPath,
-          env: gitEnv,
+          env: safeEnv,
           encoding: 'utf8',
           windowsHide: true,
           timeout: 2000,
@@ -670,7 +973,7 @@ export function inspectProjectGitDetails(
         ],
         {
           cwd: realRootPath,
-          env: gitEnv,
+          env: safeEnv,
           windowsHide: true,
           timeout: 2000,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -689,7 +992,7 @@ export function inspectProjectGitDetails(
           [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `${c}:${sub}`],
           {
             cwd: realRootPath,
-            env: gitEnv,
+            env: safeEnv,
             encoding: 'utf8',
             windowsHide: true,
             timeout: 2000,
