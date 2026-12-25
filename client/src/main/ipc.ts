@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
@@ -48,6 +48,7 @@ const IPC_CHANNELS = [
   'tracedesk:reconcileNow',
   'tracedesk:reconcileAll',
   'tracedesk:listSnapshots',
+  'tracedesk:pruneSnapshots',
   'tracedesk:listChecks',
   'tracedesk:diffSnapshots',
   'tracedesk:getEvidence',
@@ -66,6 +67,7 @@ const IPC_CHANNELS = [
   'tracedesk:deleteDecision',
   'tracedesk:listRuns',
   'tracedesk:createRun',
+  'tracedesk:updateRun',
   'tracedesk:markRunResolved',
   'tracedesk:deleteRun',
   'tracedesk:buildHandoffBrief',
@@ -73,6 +75,8 @@ const IPC_CHANNELS = [
   'tracedesk:updatePreferences',
   'tracedesk:createBackup',
   'tracedesk:listBackups',
+  'tracedesk:deleteBackup',
+  'tracedesk:openBackupDir',
   'tracedesk:restoreManagedBackup',
   'tracedesk:pickAndRestoreBackup',
   'tracedesk:restartWorker',
@@ -284,6 +288,16 @@ export function registerIpcHandlers(options: {
 
   handle('tracedesk:listSnapshots', (_e, workspaceId: unknown) =>
     worker.call('listSnapshots', { workspaceId: assertWorkspaceId(workspaceId) }),
+  );
+
+  handle('tracedesk:pruneSnapshots', (_e, workspaceId: unknown, keepLatest?: unknown) =>
+    worker.call('pruneSnapshots', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      keepLatest:
+        typeof keepLatest === 'number' && Number.isFinite(keepLatest)
+          ? Math.max(1, Math.min(200, Math.floor(keepLatest)))
+          : 20,
+    }),
   );
 
   handle('tracedesk:listChecks', (_e, workspaceId: unknown) =>
@@ -521,6 +535,39 @@ export function registerIpcHandlers(options: {
     });
   });
 
+  handle('tracedesk:updateRun', (_e, raw: unknown) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_run_payload');
+    const obj = raw as Record<string, unknown>;
+    return worker.call('updateRun', {
+      workspaceId: assertWorkspaceId(obj.workspaceId),
+      runId: assertBoundedString(obj.runId, 'runId', 80),
+      title: obj.title !== undefined ? assertBoundedString(obj.title, 'title', 200) : undefined,
+      command: obj.command !== undefined ? assertBoundedString(obj.command, 'command', 1000) : undefined,
+      commitOid:
+        obj.commitOid === null
+          ? null
+          : typeof obj.commitOid === 'string'
+            ? assertBoundedString(obj.commitOid, 'commitOid', 60)
+            : undefined,
+      branchName:
+        obj.branchName === null
+          ? null
+          : typeof obj.branchName === 'string'
+            ? assertBoundedString(obj.branchName, 'branchName', 160)
+            : undefined,
+      artifactRef: obj.artifactRef !== undefined ? assertBoundedString(obj.artifactRef, 'artifactRef', 500) : undefined,
+      outputExcerpt:
+        obj.outputExcerpt !== undefined ? assertBoundedString(obj.outputExcerpt, 'outputExcerpt', 8000) : undefined,
+      conclusion: obj.conclusion !== undefined ? assertBoundedString(obj.conclusion, 'conclusion', 4000) : undefined,
+      relatedDecisionId:
+        obj.relatedDecisionId === null
+          ? null
+          : typeof obj.relatedDecisionId === 'string'
+            ? assertBoundedString(obj.relatedDecisionId, 'relatedDecisionId', 80)
+            : undefined,
+    });
+  });
+
   handle('tracedesk:markRunResolved', (_e, raw: unknown) => {
     if (!raw || typeof raw !== 'object') throw new Error('invalid_run_payload');
     const obj = raw as Record<string, unknown>;
@@ -596,6 +643,25 @@ export function registerIpcHandlers(options: {
 
   handle('tracedesk:createBackup', () => worker.call('createBackup', undefined, 60_000));
   handle('tracedesk:listBackups', () => worker.call('listBackups', undefined));
+
+  handle('tracedesk:deleteBackup', (_e, backupFileName: unknown) => {
+    const { backupPath, manifestPath } = resolveManagedBackupPair(worker.initParams.backupDir, backupFileName);
+    for (const p of [backupPath, manifestPath]) {
+      if (!existsSync(p)) continue;
+      const st = lstatSync(p);
+      if (st.isSymbolicLink() || !st.isFile()) throw new Error('unsafe_backup_target');
+      rmSync(p, { force: true });
+    }
+    return { ok: true };
+  });
+
+  handle('tracedesk:openBackupDir', async () => {
+    const dir = worker.initParams.backupDir;
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const errMsg = await shell.openPath(dir);
+    if (errMsg) throw new Error(errMsg);
+    return { ok: true };
+  });
 
   handle('tracedesk:restoreManagedBackup', async (_e, backupFileName: unknown) => {
     const { backupPath, manifestPath } = resolveManagedBackupPair(worker.initParams.backupDir, backupFileName);

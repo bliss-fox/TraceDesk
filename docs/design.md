@@ -27,7 +27,7 @@ flowchart TB
 
 ## 2. 通用项目与 Git 工作树引擎
 
-- **文档自动发现与标题提取**（`project-scope.ts`、`markdown.ts`）：自动扫描根目录与 `docs/`、`adr/`、`docs/adr/`、`plans/`、`design/`、`.github/` 下的 Markdown 文件，提取真实 `H1–H3` 标题列表供界面下拉映射，并解析 `- [ ]` / `- [x]` 复选框任务。
+- **文档自动发现与标题提取**（`project-scope.ts`、`markdown.ts`）：自动扫描根目录、`docs/` 及其一级安全子目录、`adr/`、`plans/`、`design/`、`.github/` 下的 Markdown 文件，并允许在范围页手动添加仓库内任意合法相对路径；提取真实 `H1–H3` 标题列表供下拉映射，并解析 `- [ ]` / `- [x]` 复选框任务。
 - **原子双读与半写防护**：读取前后双检指纹与 Git 状态，拒绝含 NUL 字节或未闭合代码块的半写文件，保留上一份完整快照。
 - **逐行快照 Diff**（`text-diff.ts`、`project-analyzer.ts`）：基于 `project_snapshot_blobs` 实现纯 TypeScript 有界 LCS 统一逐行差异算法，支持任意两个历史快照对比或「最新快照 vs 当前磁盘工作副本」实时对比。
 - **只读 Git 与 Worktrees**（`scope.ts`、`worktree-git.ts`）：单次 `git status --porcelain=v2 -z --branch --untracked-files=all` 提取分支、HEAD、上游同步与具体脏文件清单；结合纯 Node `packed-refs` 与 `commonDir` 探查全部 linked worktrees、相对主线领先/落后提交数、未检出分支与有界提交历史；通过 `--no-ext-diff --no-textconv` 安全读取单提交 Unified Patch 与工作副本实时文件差异（未跟踪文件经 `readBoundedFileInScope` 有界预览并识别二进制 NUL 字节，干净已跟踪文件显式标为无改动）。

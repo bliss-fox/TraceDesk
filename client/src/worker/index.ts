@@ -294,6 +294,13 @@ function dispatch<M extends WorkerMethod>(
       return s.listProjectSnapshots(p.workspaceId) as WorkerMethodMap[M]['result'];
     }
 
+    case 'pruneSnapshots': {
+      const p = params as WorkerMethodMap['pruneSnapshots']['params'];
+      const res = s.pruneSnapshots(p.workspaceId, p.keepLatest);
+      if (res.deletedCount > 0) emitStateChanged('snapshots_pruned', p.workspaceId);
+      return res as WorkerMethodMap[M]['result'];
+    }
+
     case 'listChecks': {
       const p = params as WorkerMethodMap['listChecks']['params'];
       return s.listChecks(p.workspaceId) as WorkerMethodMap[M]['result'];
@@ -417,6 +424,13 @@ function dispatch<M extends WorkerMethod>(
       const created = s.createRun(p);
       emitStateChanged('run_created', p.workspaceId);
       return created as WorkerMethodMap[M]['result'];
+    }
+
+    case 'updateRun': {
+      const p = params as WorkerMethodMap['updateRun']['params'];
+      const updated = s.updateRun(p);
+      emitStateChanged('run_updated', p.workspaceId);
+      return updated as WorkerMethodMap[M]['result'];
     }
 
     case 'markRunResolved': {

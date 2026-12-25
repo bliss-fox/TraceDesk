@@ -108,6 +108,10 @@ export type WorkerMethodMap = {
   reconcileAll: { params: undefined; result: ReconcileResult[] };
 
   listSnapshots: { params: { workspaceId: string }; result: ProjectSnapshot[] };
+  pruneSnapshots: {
+    params: { workspaceId: string; keepLatest?: number };
+    result: { deletedCount: number; remainingCount: number };
+  };
   listChecks: { params: { workspaceId: string }; result: CollectionCheck[] };
   diffSnapshots: {
     params: {
@@ -229,6 +233,21 @@ export type WorkerMethodMap = {
       relatedDecisionId?: string | null;
       resolvedByRunId?: string | null;
       resolvesRunId?: string | null;
+    };
+    result: VerificationRunRecord;
+  };
+  updateRun: {
+    params: {
+      workspaceId: string;
+      runId: string;
+      title?: string;
+      command?: string;
+      commitOid?: string | null;
+      branchName?: string | null;
+      artifactRef?: string;
+      outputExcerpt?: string;
+      conclusion?: string;
+      relatedDecisionId?: string | null;
     };
     result: VerificationRunRecord;
   };

@@ -605,6 +605,39 @@ describe('SQLite v4 store, legacy migration, engineering memory & backups', () =
       assert.match(digest, /BetaTool/);
       assert.match(digest, /Lexical Git Config Scanner/);
       assert.match(digest, /Unblock packaging icon/);
+
+      // 9. updateRun edits metadata while preserving historical verdict & isCounterexample immutably
+      const editedFail = store.updateRun({
+        workspaceId: wsB.workspaceId,
+        runId: runFail.runId,
+        title: 'SQLite WAL recovery test (clarified)',
+        command: 'npm --prefix client test',
+        conclusion: 'WAL sidecar failed checksum after simulated crash',
+      });
+      assert.equal(editedFail.title, 'SQLite WAL recovery test (clarified)');
+      assert.equal(editedFail.command, 'npm --prefix client test');
+      assert.equal(editedFail.verdict, 'fail');
+      assert.equal(editedFail.isCounterexample, true);
+      assert.equal(editedFail.resolvedByRunId, passFollowup.runId);
+
+      // 10. pruneSnapshots retains newest N AND protects any snapshot referenced by a needs_revisit decision
+      const revisitSnapId = store.listDecisions(wsA.workspaceId).find((d) => d.decisionId === dec.decisionId)?.revisitSnapshotId;
+      assert.ok(revisitSnapId && revisitSnapId > 0);
+      for (let i = 3; i <= 5; i++) {
+        writeFileSync(join(repoA, 'docs', 'arch.md'), `# Architecture\n\n## Revision ${i}\n`, 'utf8');
+        reconciler.reconcileNow(wsA.workspaceId, 'manual');
+      }
+      const beforeSnaps = store.listProjectSnapshots(wsA.workspaceId);
+      assert.equal(beforeSnaps.length, 5);
+      const pruned = store.pruneSnapshots(wsA.workspaceId, 2);
+      const afterSnaps = store.listProjectSnapshots(wsA.workspaceId);
+      assert.equal(pruned.deletedCount, 2);
+      assert.equal(pruned.remainingCount, 3);
+      assert.ok(afterSnaps.some((s) => s.id === revisitSnapId), 'Revisit snapshot must remain protected');
+      assert.ok(afterSnaps.some((s) => s.id === beforeSnaps[4].id));
+      assert.ok(afterSnaps.some((s) => s.id === beforeSnaps[3].id));
+      assert.equal(store.listDecisions(wsA.workspaceId).length, 1);
+      assert.equal(store.listTasks(wsA.workspaceId).length, 3);
     } finally {
       reconciler.closeAll();
       store.close();

@@ -27,6 +27,7 @@ export type DiffTabHandlers = {
   onCopyDiff?: (text: string) => void;
   onFilterChange?: (query: string) => void;
   onJumpToMemoryItem?: (itemId: string) => void;
+  onPruneSnapshots?: (keepLatest: number) => void;
 };
 
 function serializeSnapshotDiff(diff: SnapshotDiffResult, files: FileTextDiff[]): string {
@@ -352,6 +353,12 @@ export function renderDiffTab(
     `
     : '<div class="panel"><p class="small muted">正在加载快照差异…</p></div>';
 
+  const keepPruneTarget = snapshots.length > 20 ? 20 : 5;
+  const pruneBtnHtml =
+    snapshots.length > 5 && handlers.onPruneSnapshots
+      ? `<button id="btnPruneSnapshots" class="btn quiet btn-sm" type="button" title="保留最近 ${keepPruneTarget} 份快照及待重审决策引用的快照，释放本地数据库空间">精简旧快照 (共 ${snapshots.length} 份)</button>`
+      : '';
+
   container.innerHTML = `
     <div class="panel">
       <div class="diff-controls">
@@ -363,7 +370,10 @@ export function renderDiffTab(
           <label class="field-label" for="selDiffAfter">对比版本 (After)</label>
           <select id="selDiffAfter">${afterOptions}</select>
         </div>
-        <button id="btnRunDiff" class="btn primary" type="button">对比逐行差异</button>
+        <div class="row">
+          <button id="btnRunDiff" class="btn primary" type="button">对比逐行差异</button>
+          ${pruneBtnHtml}
+        </div>
       </div>
     </div>
     ${summaryHtml}
@@ -371,6 +381,9 @@ export function renderDiffTab(
   `;
 
   wireTimelineEvents();
+  container.querySelector('#btnPruneSnapshots')?.addEventListener('click', () => {
+    handlers.onPruneSnapshots?.(keepPruneTarget);
+  });
 
   const trigger = () => {
     const bVal = (container.querySelector('#selDiffBefore') as HTMLSelectElement).value;

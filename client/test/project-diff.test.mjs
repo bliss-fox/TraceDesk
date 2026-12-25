@@ -35,7 +35,8 @@ after(() => {
 describe('Universal Markdown discovery, analysis, line diff & handoff export', () => {
   it('discovers docs across root, docs/, adr/, plans/ and extracts real Markdown headings', () => {
     const root = makeTemp('td-proj-scan-');
-    mkdirSync(join(root, 'docs'), { recursive: true });
+    mkdirSync(join(root, 'docs', 'specs'), { recursive: true });
+    mkdirSync(join(root, 'docs', 'node_modules'), { recursive: true });
     mkdirSync(join(root, 'adr'), { recursive: true });
     mkdirSync(join(root, 'plans'), { recursive: true });
 
@@ -45,6 +46,8 @@ describe('Universal Markdown discovery, analysis, line diff & handoff export', (
       'utf8',
     );
     writeFileSync(join(root, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.0\n\nInitial release.\n', 'utf8');
+    writeFileSync(join(root, 'docs', 'specs', 'api.md'), '# API Spec\n\n## Endpoints\n', 'utf8');
+    writeFileSync(join(root, 'docs', 'node_modules', 'ignored.md'), '# Ignored\n', 'utf8');
     writeFileSync(join(root, 'adr', '001-sqlite.md'), '# ADR-001 SQLite\n\n## Context\n\nLocal first.\n', 'utf8');
     writeFileSync(join(root, 'plans', 'milestone.md'), '# Milestone 1\n\n## Next Steps\n\n- [ ] Build UI\n', 'utf8');
 
@@ -52,6 +55,8 @@ describe('Universal Markdown discovery, analysis, line diff & handoff export', (
     const paths = preview.availableDocs.map((d) => d.relativePath);
     assert.ok(paths.includes('README.md'));
     assert.ok(paths.includes('CHANGELOG.md'));
+    assert.ok(paths.includes('docs/specs/api.md'));
+    assert.equal(paths.includes('docs/node_modules/ignored.md'), false);
     assert.ok(paths.includes('adr/001-sqlite.md'));
     assert.ok(paths.includes('plans/milestone.md'));
 

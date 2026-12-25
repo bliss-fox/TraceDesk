@@ -1867,6 +1867,110 @@ export class TraceDeskStore {
   }
 
   /**
+   * Edits a verification run's metadata/notes WITHOUT ever mutating its historical `verdict`
+   * or `is_counterexample` flag, preserving counterexample honesty.
+   */
+  updateRun(input: {
+    workspaceId: string;
+    runId: string;
+    title?: string;
+    command?: string;
+    commitOid?: string | null;
+    branchName?: string | null;
+    artifactRef?: string;
+    outputExcerpt?: string;
+    conclusion?: string;
+    relatedDecisionId?: string | null;
+  }): VerificationRunRecord {
+    const existing = this.db
+      .prepare('SELECT * FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
+      .get(input.workspaceId, input.runId) as Record<string, unknown> | undefined;
+    if (!existing) throw new Error(`run_not_found:${input.runId}`);
+    const cur = this.mapRun(existing);
+    const title = input.title !== undefined ? input.title.trim().slice(0, 200) : cur.title;
+    if (!title) throw new Error('empty_run_title');
+
+    this.db
+      .prepare(
+        `UPDATE verification_runs
+         SET title = ?, command = ?, commit_oid = ?, branch_name = ?,
+             artifact_ref = ?, output_excerpt = ?, conclusion = ?, related_decision_id = ?
+         WHERE workspace_id = ? AND run_id = ?`,
+      )
+      .run(
+        title,
+        input.command !== undefined ? input.command.trim().slice(0, 1000) : cur.command,
+        input.commitOid !== undefined ? (input.commitOid?.trim() || null) : cur.commitOid,
+        input.branchName !== undefined ? (input.branchName?.trim() || null) : cur.branchName,
+        input.artifactRef !== undefined ? input.artifactRef.trim().slice(0, 500) : cur.artifactRef,
+        input.outputExcerpt !== undefined ? input.outputExcerpt.trim().slice(0, 8000) : cur.outputExcerpt,
+        input.conclusion !== undefined ? input.conclusion.trim().slice(0, 4000) : cur.conclusion,
+        input.relatedDecisionId !== undefined ? (input.relatedDecisionId || null) : cur.relatedDecisionId,
+        input.workspaceId,
+        input.runId,
+      );
+
+    return this.mapRun(
+      this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(input.runId) as Record<string, unknown>,
+    );
+  }
+
+  /**
+   * Prunes older snapshots for a workspace while ALWAYS keeping the newest `keepLatest`
+   * snapshots and any snapshot currently referenced by a `needs_revisit` decision.
+   * Never touches tasks, decisions, or verification runs.
+   */
+  pruneSnapshots(workspaceId: string, keepLatest = 20): { deletedCount: number; remainingCount: number } {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`workspace_not_found:${workspaceId}`);
+    const keep = Math.max(1, Math.min(200, Math.floor(keepLatest)));
+
+    const allIds = (
+      this.db
+        .prepare('SELECT id FROM project_snapshots WHERE workspace_id = ? ORDER BY id DESC')
+        .all(workspaceId) as { id: number }[]
+    ).map((r) => Number(r.id));
+
+    const protectedIds = new Set<number>(allIds.slice(0, keep));
+    const revisitRows = this.db
+      .prepare(
+        'SELECT revisit_snapshot_id FROM decisions WHERE workspace_id = ? AND revisit_snapshot_id IS NOT NULL',
+      )
+      .all(workspaceId) as { revisit_snapshot_id: number }[];
+    for (const r of revisitRows) protectedIds.add(Number(r.revisit_snapshot_id));
+
+    const toDelete = allIds.filter((id) => !protectedIds.has(id));
+    if (toDelete.length === 0) {
+      return { deletedCount: 0, remainingCount: allIds.length };
+    }
+
+    this.db.exec('BEGIN');
+    try {
+      const delBlobs = this.db.prepare('DELETE FROM project_snapshot_blobs WHERE snapshot_id = ?');
+      const clearCheckRef = this.db.prepare(
+        'UPDATE collection_checks SET snapshot_id = NULL WHERE workspace_id = ? AND snapshot_id = ?',
+      );
+      const delSnap = this.db.prepare('DELETE FROM project_snapshots WHERE workspace_id = ? AND id = ?');
+      for (const id of toDelete) {
+        delBlobs.run(id);
+        clearCheckRef.run(workspaceId, id);
+        delSnap.run(workspaceId, id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    try {
+      this.db.exec('VACUUM');
+    } catch {
+      // non-fatal
+    }
+    return { deletedCount: toDelete.length, remainingCount: allIds.length - toDelete.length };
+  }
+
+  /**
    * Links a historical failed counterexample to a subsequent follow-up pass run
    * WITHOUT deleting, hiding, or mutating the original failure evidence.
    */

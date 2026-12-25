@@ -67,7 +67,13 @@ export function renderDashboardView(
       const openTasks = s.openTaskCount + s.inProgressTaskCount + s.blockedTaskCount;
 
       return `
-        <article class="project-card ${ws.pinned ? 'pinned' : ''}" data-ws-id="${esc(ws.workspaceId)}">
+        <article
+          class="project-card ${ws.pinned ? 'pinned' : ''}"
+          data-ws-id="${esc(ws.workspaceId)}"
+          data-att="${s.needsAttention ? '1' : '0'}"
+          data-dirty="${dirtyCount > 0 ? '1' : '0'}"
+          data-pinned="${ws.pinned ? '1' : '0'}"
+        >
           <div class="between">
             <div class="row">
               ${ws.pinned ? '<span class="pill amber">置顶</span>' : ''}
@@ -187,8 +193,46 @@ export function renderDashboardView(
 
     ${attentionHtml}
 
+    ${
+      workspaces.length > 1
+        ? `
+          <div class="toolbar-row mb-sm">
+            <h3>已接入项目 (${workspaces.length})</h3>
+            <div class="filter-pills">
+              <button type="button" class="filter-pill active" data-dash-filter="all">全部 (${workspaces.length})</button>
+              <button type="button" class="filter-pill" data-dash-filter="attention">待关注 (${workspaces.filter((w) => w.needsAttention).length})</button>
+              <button type="button" class="filter-pill" data-dash-filter="dirty">有脏变更 (${dirtyRepos})</button>
+              <button type="button" class="filter-pill" data-dash-filter="pinned">已置顶 (${workspaces.filter((w) => w.workspace.pinned).length})</button>
+            </div>
+          </div>
+        `
+        : ''
+    }
+
     <div class="project-grid">${cardsHtml}</div>
+    <p id="dashFilterEmpty" class="small muted mt-md hidden">当前筛选下没有匹配的项目。</p>
   `;
+
+  const emptyDashEl = container.querySelector('#dashFilterEmpty');
+  for (const pill of container.querySelectorAll<HTMLButtonElement>('[data-dash-filter]')) {
+    pill.addEventListener('click', () => {
+      const mode = pill.dataset.dashFilter!;
+      for (const b of container.querySelectorAll<HTMLButtonElement>('[data-dash-filter]')) {
+        b.classList.toggle('active', b === pill);
+      }
+      let visible = 0;
+      for (const card of container.querySelectorAll<HTMLElement>('.project-card[data-ws-id]')) {
+        const show =
+          mode === 'all' ||
+          (mode === 'attention' && card.dataset.att === '1') ||
+          (mode === 'dirty' && card.dataset.dirty === '1') ||
+          (mode === 'pinned' && card.dataset.pinned === '1');
+        card.classList.toggle('hidden', !show);
+        if (show) visible++;
+      }
+      emptyDashEl?.classList.toggle('hidden', visible > 0);
+    });
+  }
 
   container.querySelector('#dashGlobalDigest')?.addEventListener('click', handlers.onExportGlobalDigest);
   container.querySelector('#dashRefreshAll')?.addEventListener('click', handlers.onRefreshAll);

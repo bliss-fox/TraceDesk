@@ -627,9 +627,26 @@ dialog::backdrop {
   padding: 5px 10px;
   font-size: 13px;
 }
-.dec-edit-panel {
+.dec-edit-panel,
+.run-edit-panel {
   padding-top: 10px;
   border-top: 1px dashed var(--line);
+}
+.ev-line.ev-match {
+  background: var(--warn-bg);
+}
+.ev-line.ev-match-active {
+  background: var(--accent-bg);
+  outline: 1px solid var(--accent);
+}
+.kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
 }
 .pill-btn {
   cursor: pointer;

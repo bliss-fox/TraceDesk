@@ -323,6 +323,17 @@ export type MemoryTabHandlers = {
     relatedDecisionId: string | null;
     resolvesRunId?: string | null;
   }) => void;
+  onUpdateRun: (input: {
+    runId: string;
+    title?: string;
+    command?: string;
+    commitOid?: string | null;
+    branchName?: string | null;
+    artifactRef?: string;
+    outputExcerpt?: string;
+    conclusion?: string;
+    relatedDecisionId?: string | null;
+  }) => void;
   onMarkRunResolved: (runId: string, resolvedByRunId: string | null) => void;
   onDeleteRun: (runId: string, title: string) => void;
   onFilterChange: (patch: Partial<MemoryFilterState>) => void;
@@ -528,6 +539,7 @@ export function renderMemoryTab(
                     `
                     : ''
                 }
+                <button type="button" class="btn quiet btn-sm run-edit-btn">编辑</button>
                 <button type="button" class="btn danger btn-sm run-del">删除</button>
               </div>
             </div>
@@ -540,6 +552,62 @@ export function renderMemoryTab(
               ${r.artifactRef ? `<span>产物：${esc(r.artifactRef)}</span>` : ''}
               ${relatedDec ? `<span>关联决策：${esc(relatedDec.title)}</span>` : ''}
               <span>记录于 ${esc(fmtTime(r.createdAt))}</span>
+            </div>
+
+            <div class="run-edit-panel hidden mt-sm">
+              <div class="stack">
+                <div class="xs muted">原始判定 <strong>${esc(vLabel)}</strong> 已锁定不可改写（保护历史反证诚实性）；仅允许补充说明、命令或日志摘录。</div>
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label">验证标题 *</label>
+                    <input type="text" class="input run-edit-title" value="${esc(r.title)}" maxlength="200">
+                  </div>
+                  <div>
+                    <label class="field-label">关联工程决策</label>
+                    <select class="run-edit-rel-dec">
+                      <option value="">（不关联）</option>
+                      ${decisions
+                        .map(
+                          (d) =>
+                            `<option value="${esc(d.decisionId)}" ${r.relatedDecisionId === d.decisionId ? 'selected' : ''}>${esc(d.title)}</option>`,
+                        )
+                        .join('')}
+                    </select>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label">执行命令</label>
+                    <input type="text" class="input mono run-edit-cmd" value="${esc(r.command)}">
+                  </div>
+                  <div>
+                    <label class="field-label">关联产物 / 环境</label>
+                    <input type="text" class="input run-edit-art" value="${esc(r.artifactRef)}">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label">分支</label>
+                    <input type="text" class="input mono run-edit-branch" value="${esc(r.branchName ?? '')}">
+                  </div>
+                  <div>
+                    <label class="field-label">提交号</label>
+                    <input type="text" class="input mono run-edit-commit" value="${esc(r.commitOid ?? '')}">
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label">结论与边界说明</label>
+                  <textarea class="run-edit-conclusion">${esc(r.conclusion)}</textarea>
+                </div>
+                <div>
+                  <label class="field-label">关键日志摘录</label>
+                  <textarea class="mono run-edit-output">${esc(r.outputExcerpt)}</textarea>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn primary btn-sm run-save-btn">保存修改</button>
+                  <button type="button" class="btn quiet btn-sm run-cancel-btn">取消</button>
+                </div>
+              </div>
             </div>
           </div>
         `;
@@ -827,6 +895,31 @@ export function renderMemoryTab(
       card.querySelector<HTMLSelectElement>('.run-resolve-sel')?.addEventListener('change', (e) => {
         const val = (e.target as HTMLSelectElement).value;
         handlers.onMarkRunResolved(runId, val || null);
+      });
+      const editPanel = card.querySelector<HTMLElement>('.run-edit-panel')!;
+      card.querySelector('.run-edit-btn')?.addEventListener('click', () => {
+        const willClose = !editPanel.classList.contains('hidden');
+        editPanel.classList.toggle('hidden');
+        if (willClose) handlers.onFormCancel?.();
+      });
+      card.querySelector('.run-cancel-btn')?.addEventListener('click', () => {
+        editPanel.classList.add('hidden');
+        handlers.onFormCancel?.();
+      });
+      card.querySelector('.run-save-btn')?.addEventListener('click', () => {
+        const nextTitle = (card.querySelector('.run-edit-title') as HTMLInputElement).value.trim();
+        if (!nextTitle) return;
+        handlers.onUpdateRun({
+          runId,
+          title: nextTitle,
+          command: (card.querySelector('.run-edit-cmd') as HTMLInputElement).value.trim(),
+          artifactRef: (card.querySelector('.run-edit-art') as HTMLInputElement).value.trim(),
+          branchName: (card.querySelector('.run-edit-branch') as HTMLInputElement).value.trim() || null,
+          commitOid: (card.querySelector('.run-edit-commit') as HTMLInputElement).value.trim() || null,
+          relatedDecisionId: (card.querySelector('.run-edit-rel-dec') as HTMLSelectElement).value || null,
+          conclusion: (card.querySelector('.run-edit-conclusion') as HTMLTextAreaElement).value.trim(),
+          outputExcerpt: (card.querySelector('.run-edit-output') as HTMLTextAreaElement).value.trim(),
+        });
       });
       card.querySelector('.run-del')?.addEventListener('click', () => {
         handlers.onDeleteRun(runId, titleText);

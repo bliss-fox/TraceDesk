@@ -603,15 +603,27 @@ export function renderScopeTab(
                         ${
                           info
                             ? `<span class="xs muted"> · ${fmtBytes(info.sizeBytes)} · ${info.headings.length} 标题 · ${esc(info.purpose)}</span>`
-                            : '<span class="xs muted"> · 当前磁盘未发现</span>'
+                            : '<span class="xs muted"> · 手动添加 / 当前未扫描到</span>'
                         }
                       </span>
                     </label>
                   `;
                 })
                 .join('')
-            : '<p class="small muted">目录中未发现 Markdown 文档。</p>'
+            : '<p id="scopeNoDocsHint" class="small muted">目录中未发现默认 Markdown 文档，可在下方手动添加相对路径。</p>'
         }
+      </div>
+
+      <div class="row mt-sm">
+        <input
+          id="inpCustomScopePath"
+          class="input input-compact mono"
+          type="text"
+          placeholder="手动添加相对路径，如 packages/core/README.md"
+          aria-label="手动添加跟踪文档相对路径"
+        >
+        <button id="btnAddCustomScopePath" class="btn quiet btn-sm" type="button">+ 添加跟踪路径</button>
+        <span id="customScopePathMsg" class="xs muted"></span>
       </div>
 
       <div class="mt-md">
@@ -653,6 +665,54 @@ export function renderScopeTab(
     el.addEventListener('change', () => handlers.onDirty?.());
     if (el.id === 'inpPollSec') el.addEventListener('input', () => handlers.onDirty?.());
   }
+
+  const customPathInput = container.querySelector('#inpCustomScopePath') as HTMLInputElement;
+  const customPathMsg = container.querySelector('#customScopePathMsg') as HTMLElement;
+  const addCustomScopePath = () => {
+    const clean = customPathInput.value
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '');
+    if (!clean) return;
+    const segs = clean.split('/');
+    if (segs.some((s) => !s || s === '.' || s === '..' || s.includes(':'))) {
+      customPathMsg.textContent = '请输入仓库内的合法相对路径（禁止 .. 或绝对路径）。';
+      return;
+    }
+    const existingCb = Array.from(container.querySelectorAll<HTMLInputElement>('.scope-doc-cb')).find(
+      (cb) => cb.value.toLowerCase() === clean.toLowerCase(),
+    );
+    if (existingCb) {
+      existingCb.checked = true;
+      customPathInput.value = '';
+      customPathMsg.textContent = `已勾选现有路径：${existingCb.value}`;
+      handlers.onDirty?.();
+      return;
+    }
+    const checksHost = container.querySelector('#scopeFileChecks')!;
+    checksHost.querySelector('#scopeNoDocsHint')?.remove();
+    const label = document.createElement('label');
+    label.className = 'check-row';
+    label.innerHTML = `<input type="checkbox" class="scope-doc-cb" value="${esc(clean)}" checked><span><code class="mono">${esc(clean)}</code><span class="xs muted"> · 手动添加（保存后生效）</span></span>`;
+    label.querySelector('input')?.addEventListener('change', () => handlers.onDirty?.());
+    checksHost.appendChild(label);
+    allDocPaths.push(clean);
+    allDocPaths.sort();
+    const addMapBtn = container.querySelector('#btnAddMapping') as HTMLButtonElement | null;
+    if (addMapBtn) addMapBtn.disabled = false;
+    renderMappingRows(currentMappings);
+    customPathInput.value = '';
+    customPathMsg.textContent = `已添加：${clean}（点击下方「保存配置并立即核对」生效）`;
+    handlers.onDirty?.();
+  };
+  container.querySelector('#btnAddCustomScopePath')?.addEventListener('click', addCustomScopePath);
+  customPathInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCustomScopePath();
+    }
+  });
 
   container.querySelector('#btnRescanDocs')?.addEventListener('click', handlers.onReloadDiscovery);
   container.querySelector('#btnAddMapping')?.addEventListener('click', () => {

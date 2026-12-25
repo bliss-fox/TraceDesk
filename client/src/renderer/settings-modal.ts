@@ -119,6 +119,8 @@ export async function openSettingsModal(
     onSavePreferences: (patch: Partial<AppPreferences>) => Promise<void>;
     onCreateBackup: () => Promise<void>;
     onRestoreManaged: (backupFileName: string) => Promise<void>;
+    onDeleteBackup: (backupFileName: string) => Promise<void>;
+    onOpenBackupDir: () => Promise<void>;
     onPickRestore: () => Promise<void>;
     onRestartWorker: () => Promise<void>;
     loadBackups: () => Promise<BackupListItem[]>;
@@ -149,7 +151,10 @@ export async function openSettingsModal(
               <td class="xs">项目 ${b.manifest.workspaceCount} · 快照 ${b.manifest.snapshotCount ?? 0} · 决策 ${b.manifest.decisionCount ?? 0}</td>
               <td>${b.valid ? '<span class="pill green">校验通过</span>' : `<span class="pill red">${esc(b.reason ?? '损坏')}</span>`}</td>
               <td>
-                <button type="button" class="btn quiet btn-sm restore-bk-btn" data-bk="${esc(b.manifest.backupFile)}" ${b.valid ? '' : 'disabled'}>恢复</button>
+                <div class="row">
+                  <button type="button" class="btn quiet btn-sm restore-bk-btn" data-bk="${esc(b.manifest.backupFile)}" ${b.valid ? '' : 'disabled'}>恢复</button>
+                  <button type="button" class="btn danger btn-sm del-bk-btn" data-bk="${esc(b.manifest.backupFile)}">删除</button>
+                </div>
               </td>
             </tr>
           `,
@@ -199,6 +204,7 @@ export async function openSettingsModal(
           </div>
           <div class="row">
             <button id="btnCreateBk" type="button" class="btn primary btn-sm" ${isWorkerReady ? '' : 'disabled'}>立即创建备份</button>
+            <button id="btnOpenBkDir" type="button" class="btn quiet btn-sm">打开备份目录</button>
             <button id="btnPickBk" type="button" class="btn quiet btn-sm">从外部文件恢复…</button>
           </div>
         </div>
@@ -223,6 +229,17 @@ export async function openSettingsModal(
           <span>Schema：v${runtime.schemaVersion}</span>
           <span>数据库大小：${fmtBytes(runtime.dbSizeBytes)}</span>
           <span>工作进程：${esc(runtime.workerState)} (PID ${runtime.workerPid ?? '—'})</span>
+        </div>
+      </div>
+
+      <div class="item-card">
+        <h3>键盘快捷键速查</h3>
+        <div class="row small mt-sm">
+          <span><kbd class="kbd">Ctrl+K</kbd> 跨项目全局检索</span>
+          <span><kbd class="kbd">Ctrl+R</kbd> 立即刷新</span>
+          <span><kbd class="kbd">Ctrl+0</kbd> 返回总览首页</span>
+          <span><kbd class="kbd">Ctrl+1–5</kbd> 切换项目页签</span>
+          <span><kbd class="kbd">Esc</kbd> 关闭弹窗 / 清空筛选</span>
         </div>
       </div>
     </div>
@@ -254,6 +271,12 @@ export async function openSettingsModal(
     void guard(async () => {
       await handlers.onCreateBackup();
       if (dlg.open) dlg.close('done');
+    });
+  });
+
+  body.querySelector('#btnOpenBkDir')?.addEventListener('click', () => {
+    void guard(async () => {
+      await handlers.onOpenBackupDir();
     });
   });
 
@@ -289,6 +312,22 @@ export async function openSettingsModal(
         if (!ok) return;
         await handlers.onRestoreManaged(file);
         if (dlg.open) dlg.close('done');
+      });
+    });
+  }
+
+  for (const btn of body.querySelectorAll<HTMLButtonElement>('.del-bk-btn')) {
+    btn.addEventListener('click', () => {
+      const file = btn.dataset.bk!;
+      void guard(async () => {
+        const ok = await askConfirm({
+          title: '删除受管备份',
+          message: `确定永久删除备份文件 ${file} 及其校验清单吗？不会影响当前运行中的数据库。`,
+          confirmLabel: '确认删除',
+        });
+        if (!ok) return;
+        await handlers.onDeleteBackup(file);
+        btn.closest('tr')?.remove();
       });
     });
   }
@@ -462,6 +501,20 @@ export function openEvidenceModal(
           <button id="evReveal" type="button" class="btn quiet btn-sm">在资源管理器定位</button>
         </div>
       </div>
+      ${
+        ev.content !== null
+          ? `
+            <div class="toolbar-row">
+              <div class="row">
+                <input id="evSearchInput" class="input input-compact" type="search" placeholder="在正文内查找关键词…" aria-label="原文内查找">
+                <button id="evPrevMatch" type="button" class="btn quiet btn-sm" disabled>上一处</button>
+                <button id="evNextMatch" type="button" class="btn quiet btn-sm" disabled>下一处</button>
+              </div>
+              <span id="evSearchCount" class="xs muted">输入关键词可快速跳转匹配行</span>
+            </div>
+          `
+          : ''
+      }
       ${ev.warning ? `<div class="banner warn banner-flush">${esc(ev.warning)}</div>` : ''}
       <div class="evidence-lines">${linesHtml}</div>
     </div>
@@ -470,7 +523,58 @@ export function openEvidenceModal(
   body.querySelector('#evCopyPath')?.addEventListener('click', () => onCopyPath(ev.relativePath));
   body.querySelector('#evReveal')?.addEventListener('click', () => onRevealFile(ev.relativePath));
 
-  dlg.showModal();
+  const searchInput = body.querySelector('#evSearchInput') as HTMLInputElement | null;
+  if (searchInput) {
+    const prevBtn = body.querySelector('#evPrevMatch') as HTMLButtonElement;
+    const nextBtn = body.querySelector('#evNextMatch') as HTMLButtonElement;
+    const countEl = body.querySelector('#evSearchCount') as HTMLElement;
+    const lineEls = Array.from(body.querySelectorAll<HTMLElement>('.ev-line'));
+    let matchedEls: HTMLElement[] = [];
+    let activeMatchIdx = 0;
+
+    const focusMatch = (idx: number) => {
+      for (const el of matchedEls) el.classList.remove('ev-match-active');
+      if (matchedEls.length === 0) return;
+      activeMatchIdx = ((idx % matchedEls.length) + matchedEls.length) % matchedEls.length;
+      const target = matchedEls[activeMatchIdx];
+      target.classList.add('ev-match-active');
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      countEl.textContent = `匹配 ${activeMatchIdx + 1} / ${matchedEls.length} 行`;
+    };
+
+    const runFind = () => {
+      const q = searchInput.value.trim().toLowerCase();
+      for (const el of lineEls) el.classList.remove('ev-match', 'ev-match-active');
+      if (!q) {
+        matchedEls = [];
+        prevBtn.disabled = true;
+        nextBtn.disabled = true;
+        countEl.textContent = '输入关键词可快速跳转匹配行';
+        return;
+      }
+      matchedEls = lineEls.filter((el) => (el.textContent ?? '').toLowerCase().includes(q));
+      for (const el of matchedEls) el.classList.add('ev-match');
+      prevBtn.disabled = matchedEls.length === 0;
+      nextBtn.disabled = matchedEls.length === 0;
+      if (matchedEls.length === 0) {
+        countEl.textContent = '未找到匹配行';
+      } else {
+        focusMatch(0);
+      }
+    };
+
+    searchInput.addEventListener('input', runFind);
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && matchedEls.length > 0) {
+        e.preventDefault();
+        focusMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+      }
+    });
+    prevBtn.addEventListener('click', () => focusMatch(activeMatchIdx - 1));
+    nextBtn.addEventListener('click', () => focusMatch(activeMatchIdx + 1));
+  }
+
+  if (!dlg.open) dlg.showModal();
   if (ev.lineStart !== null) {
     body.querySelector(`[data-ln="${ev.lineStart}"]`)?.scrollIntoView({ block: 'center' });
   }

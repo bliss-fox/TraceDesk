@@ -575,6 +575,7 @@ export type TraceDeskApi = {
 
   // Snapshots, diffs, evidence, git worktrees & commits
   listSnapshots: (workspaceId: string) => Promise<ProjectSnapshot[]>;
+  pruneSnapshots: (workspaceId: string, keepLatest?: number) => Promise<{ deletedCount: number; remainingCount: number }>;
   listChecks: (workspaceId: string) => Promise<CollectionCheck[]>;
   diffSnapshots: (input: {
     workspaceId: string;
@@ -666,6 +667,18 @@ export type TraceDeskApi = {
     resolvedByRunId?: string | null;
     resolvesRunId?: string | null;
   }) => Promise<VerificationRunRecord>;
+  updateRun: (input: {
+    workspaceId: string;
+    runId: string;
+    title?: string;
+    command?: string;
+    commitOid?: string | null;
+    branchName?: string | null;
+    artifactRef?: string;
+    outputExcerpt?: string;
+    conclusion?: string;
+    relatedDecisionId?: string | null;
+  }) => Promise<VerificationRunRecord>;
   markRunResolved: (input: {
     workspaceId: string;
     runId: string;
@@ -681,6 +694,8 @@ export type TraceDeskApi = {
   updatePreferences: (patch: Partial<AppPreferences>) => Promise<AppPreferences>;
   createBackup: () => Promise<{ backupPath: string; manifestPath: string; manifest: BackupManifest }>;
   listBackups: () => Promise<BackupListItem[]>;
+  deleteBackup: (backupFileName: string) => Promise<{ ok: boolean }>;
+  openBackupDir: () => Promise<{ ok: boolean }>;
   restoreManagedBackup: (backupFileName: string) => Promise<{ ok: boolean; reason?: string }>;
   pickAndRestoreBackup: () => Promise<{ canceled?: boolean; ok?: boolean; reason?: string }>;
   restartWorker: () => Promise<AppStatePayload>;

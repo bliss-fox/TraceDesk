@@ -26,6 +26,8 @@ const api: TraceDeskApi = Object.freeze({
   reconcileAll: () => ipcRenderer.invoke('tracedesk:reconcileAll'),
 
   listSnapshots: (workspaceId) => ipcRenderer.invoke('tracedesk:listSnapshots', workspaceId),
+  pruneSnapshots: (workspaceId, keepLatest) =>
+    ipcRenderer.invoke('tracedesk:pruneSnapshots', workspaceId, keepLatest),
   listChecks: (workspaceId) => ipcRenderer.invoke('tracedesk:listChecks', workspaceId),
   diffSnapshots: (input) => ipcRenderer.invoke('tracedesk:diffSnapshots', input),
   getEvidence: (input) => ipcRenderer.invoke('tracedesk:getEvidence', input),
@@ -49,6 +51,7 @@ const api: TraceDeskApi = Object.freeze({
 
   listRuns: (workspaceId) => ipcRenderer.invoke('tracedesk:listRuns', workspaceId),
   createRun: (input) => ipcRenderer.invoke('tracedesk:createRun', input),
+  updateRun: (input) => ipcRenderer.invoke('tracedesk:updateRun', input),
   markRunResolved: (input) => ipcRenderer.invoke('tracedesk:markRunResolved', input),
   deleteRun: (workspaceId, runId) => ipcRenderer.invoke('tracedesk:deleteRun', workspaceId, runId),
 
@@ -58,6 +61,8 @@ const api: TraceDeskApi = Object.freeze({
   updatePreferences: (patch) => ipcRenderer.invoke('tracedesk:updatePreferences', patch),
   createBackup: () => ipcRenderer.invoke('tracedesk:createBackup'),
   listBackups: () => ipcRenderer.invoke('tracedesk:listBackups'),
+  deleteBackup: (backupFileName) => ipcRenderer.invoke('tracedesk:deleteBackup', backupFileName),
+  openBackupDir: () => ipcRenderer.invoke('tracedesk:openBackupDir'),
   restoreManagedBackup: (backupFileName) => ipcRenderer.invoke('tracedesk:restoreManagedBackup', backupFileName),
   pickAndRestoreBackup: () => ipcRenderer.invoke('tracedesk:pickAndRestoreBackup'),
   restartWorker: () => ipcRenderer.invoke('tracedesk:restartWorker'),

@@ -78,6 +78,7 @@ function hasActiveFormEdit(): boolean {
   } else if (activeTab === 'memory') {
     if (document.querySelector('#panel-memory details[open]')) return true;
     if (document.querySelector('#panel-memory .dec-edit-panel:not(.hidden)')) return true;
+    if (document.querySelector('#panel-memory .run-edit-panel:not(.hidden)')) return true;
   } else if (activeTab === 'scope') {
     if (scopeFormDirty) return true;
   }
@@ -391,6 +392,25 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
           renderActiveProjectTab(summary);
           highlightItemCard(itemId);
         },
+        onPruneSnapshots: (keepLatest) =>
+          void runAction(async () => {
+            const ok = await askConfirm({
+              title: '精简历史快照',
+              message: `将保留最近 ${keepLatest} 份快照（并自动保护所有待重审决策引用的快照），清理其余历史快照以释放本地 SQLite 空间。任务、工程决策和验证记录不会受任何影响。是否继续？`,
+              confirmLabel: '确认精简',
+              danger: false,
+            });
+            if (!ok) return;
+            const res = await api.pruneSnapshots(ws.workspaceId, keepLatest);
+            diffUserCustomized = false;
+            showBanner(
+              'ok',
+              res.deletedCount > 0
+                ? `已精简 ${res.deletedCount} 份旧快照，当前保留 ${res.remainingCount} 份快照。`
+                : `无需清理，当前全部 ${res.remainingCount} 份快照均在保留范围内。`,
+            );
+            await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: true });
+          }),
       },
     );
   } else if (activeTab === 'tasks') {
@@ -468,6 +488,12 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
               ? `已登记后续通过验证并关联原失败反证：${input.title}`
               : `已登记验证记录：${input.title}`,
           );
+          await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
+        }),
+      onUpdateRun: (input) =>
+        void runAction(async () => {
+          await api.updateRun({ workspaceId: ws.workspaceId, ...input });
+          showBanner('ok', '已保存验证记录修改（原始 verdict 保持不变）。');
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
       onMarkRunResolved: (runId, resolvedByRunId) =>
@@ -988,6 +1014,14 @@ function wireEvents(): void {
         selectedWorkspaceId = null;
         await refreshAppState();
         showBanner('ok', `已成功恢复备份：${fileName}`);
+      },
+      onDeleteBackup: async (fileName) => {
+        await api.deleteBackup(fileName);
+        await refreshAppState();
+        showBanner('ok', `已删除备份：${fileName}`);
+      },
+      onOpenBackupDir: async () => {
+        await api.openBackupDir();
       },
       onPickRestore: async () => {
         const res = await api.pickAndRestoreBackup();

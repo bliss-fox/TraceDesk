@@ -25,6 +25,7 @@ export const MAX_PROJECT_DOC_BYTES = 512 * 1024; // 512 KiB per tracked Markdown
 export const MAX_ALLOWED_PROJECT_PATHS = 32;
 const MAX_CANDIDATE_DOCS = 64;
 const SCAN_SUBDIRS = ['', 'docs', 'docs/adr', 'adr', 'plans', 'design', '.github'];
+const IGNORED_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', 'target', '.venv', '__pycache__']);
 
 const HIGH_PRIORITY_DOCS = new Set([
   'README.md',
@@ -111,6 +112,23 @@ function listSafeDocsInSubdir(realRootPath: string, subdir: string): string[] {
   }
 }
 
+function listSafeChildSubdirs(realRootPath: string, parentSubdir: string): string[] {
+  let dir = realRootPath;
+  try {
+    for (const segment of parentSubdir.split('/').filter(Boolean)) {
+      dir = join(dir, segment);
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    }
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.') && !IGNORED_SCAN_DIRS.has(entry.name))
+      .map((entry) => `${parentSubdir}/${entry.name}`)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
 function describeDocPurpose(relPath: string): { recommended: boolean; purpose: string } {
   const lower = relPath.toLowerCase();
   if (lower === 'readme.md') return { recommended: true, purpose: '项目总览与核心说明' };
@@ -142,7 +160,8 @@ export function previewProjectScope(inputRootPath: string): ProjectScopePreview 
   }
 
   const discoveredSet = new Set<string>();
-  for (const sub of SCAN_SUBDIRS) {
+  const scanDirs = [...SCAN_SUBDIRS, ...listSafeChildSubdirs(realRootPath, 'docs')];
+  for (const sub of scanDirs) {
     for (const rel of listSafeDocsInSubdir(realRootPath, sub)) {
       discoveredSet.add(rel);
       if (discoveredSet.size >= MAX_CANDIDATE_DOCS) break;
