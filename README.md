@@ -52,13 +52,15 @@ Tested with Node.js 24.20.0. The demo uses temporary fixture directories and a l
 node examples/client/demo.mts
 node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
 
-# Windows 桌面客户端构建及 P1 兼容性回归。仅在独立构建目录运行，保留冻结产物。
-# Build the Windows client and run P1 regression tests in a separate checkout to preserve frozen packages.
+# Windows 桌面客户端构建及 P1 / P2.1-A / P2.1-B 回归。仅在独立构建目录运行，保留既有冻结产物。
+# Build the Windows client and run P1 / P2.1-A / P2.1-B regression suites in an isolated output directory to preserve frozen packages.
 npm --prefix client install
 npm --prefix client run typecheck
 npm --prefix client test
 npm --prefix client run package
 npm --prefix client run test:packaged
+npm --prefix client run test:packaged:p2
+npm --prefix client run test:packaged:p2b
 ```
 
 **已验收范围**　P0 提供合成回放。P1（`8eb7e6b`）交付了 Windows 单用户离线[桌面客户端](client/package.json)，在合成工程环境验证了托盘、沙箱窗口、SQLite 历史、撤权和恢复后重新授权。该版本固定使用 Electron `45.8.2` 和安全熔丝，由 `utilityProcess` 单独写入内建的 `node:sqlite`（`3.54.1`）。本地正式包已剥离测试桥。P2.1-A（`39aa927`）增加只读项目概况、依据追溯和本机确认。核对使用 Genesis、ReplayDelta 和 TraceDesk 的固定公开版本及合成对照，覆盖 A 候选 #2 和 #3 rev 2 到 rev 3 的升级。私人项目实测和跨项目协作不在本次验收范围内。未发布二进制 Release。详见[当前交接与限制](docs/CURRENT_HANDOFF.md)。

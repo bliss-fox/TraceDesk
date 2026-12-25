@@ -2,7 +2,7 @@
 
 [愿景](PROJECT_VISION.md) · [设计取舍](design.md) · [当前交接](CURRENT_HANDOFF.md) · [协作约定](../AGENTS.md) · [迁移与核对](#move) · [怎样记录](#record)
 
-本页保留会影响下一次工程选择的理由、反例和重审条件。P0 与 P1 的验收依据来自合成工程环境。P2.1-A 增加了对 Genesis、ReplayDelta 与 TraceDesk 固定公开材料的只读核对。私人项目实测与跨项目联动仍在该范围之外。当前阶段和停点见[当前交接](CURRENT_HANDOFF.md)。
+本页保留会影响下一次工程选择的理由、反例和重审条件。P0 与 P1 的验收依据来自合成工程环境。P2.1-A 增加了对 Genesis、ReplayDelta 与 TraceDesk 固定公开材料的只读核对并已限定接受；P2.1-B 正开发多工作树对照与交付核对（尚未完成阶段验收）。私人项目实测与跨项目联动仍在该范围之外。当前阶段和停点见[当前交接](CURRENT_HANDOFF.md)。
 
 <a id="creative-freedom"></a>
 
@@ -18,7 +18,7 @@
 | 一次通过就把旧方案重新推荐给所有人 | 先确认新证据是否真正触及搁置理由，按需向人解释变化。保留历史决定，用户可继续搁置。 | 用同名测试、缺失观察和多重限制做反例。重复排查多于有用发现时，退回手动查询。 |
 | 从项目提交与测试推断个人掌握程度 | 个人认知记忆自愿开启，使用隔离的脱敏问题和未见变体。人可拒绝、删除或稍后再学。放弃全量统计，换取独立交付和私人探索空间。 | 若练习记录会外泄或影响放行，停止接入。若只能答对原题，重审[迁移实验](product-form.md#transfer)。 |
 
-**决定继续有效的范围。** 独立 Windows 客户端、人工签署权、代理可选、事实与索引分离的取舍延续第 4 版。[P1 离线打包验证](client-study.md)已由负责人按候选 #3 rev 2（Windows 本地单用户、合成工程环境）验收归档。P2.1-A 的只读识别也已限定接受，当时尚未启动 P2.1-B。私人练习工具、旧方案重审提示与跨项目自动衔接均未实现，留在当前范围之外。每次考虑增加功能，我都想先问一遍，付出记录和维护成本之后，人有没有更多时间思考与创造？
+**决定继续有效的范围。** 独立 Windows 客户端、人工签署权、代理可选、事实与索引分离的取舍延续第 4 版。[P1 离线打包验证](client-study.md)已由负责人按候选 #3 rev 2（Windows 本地单用户、合成工程环境）验收归档；P2.1-A 只读识别已按候选 #3 rev 3 限定接受；P2.1-B 多工作树与交付核对正在开发与安全加固中，尚未阶段验收。私人练习工具、旧方案重审提示与跨项目自动衔接均未实现，留在当前范围之外。每次考虑增加功能，我都想先问一遍，付出记录和维护成本之后，人有没有更多时间思考与创造？
 
 ## 先分开三个问题
 
@@ -148,6 +148,17 @@ Genesis 的公开交接由 `c198164` 更新到 `89fff27`，受测提交、产品
 2026-12-24 · P2.1-B · [合成仓库与清单对照](../client/test/worktrees-delivery.test.mjs)和[Windows 打包对照](../client/test/packaged-p2b.test.mjs)。同一个候选只改变查看位置，旧实现会从“已包含”变成“未包含”。工作树比较可随位置变化，主线包含关系单独对准冻结提交。缺对象时保留未知，代价是可能需要接手者先补齐历史。
 
 文件摘要命中只能说明记录加载了哪个文件。运行阻断、失败或未验仍按原结论处理。清单和数据库重复转交时保留来源许可，反查中的历史命中不能直接沿用到本轮。同一标识和内容摘要下若裁决或加载集合有矛盾，保留冲突并要求核对。接受决定跨过有效期时保留历史原文，按采样时刻重新判断。以后改动去重、反查或快照规则时重跑这些对照。
+
+### 只读核对、外部备份与单树撤权为什么不能依赖行首正则或黑名单清洗
+
+2026-12-25 · P2.1-B 安全加固 · [核心安全回归](../client/test/core.test.mjs)、[存储安全回归](../client/test/storage.test.mjs)与[工作树安全回归](../client/test/worktrees-delivery.test.mjs)。本轮安全审计在隔离环境实测复现了六类会击穿只读与撤权边界的反例，后续所有涉及 Git 探查、备份恢复、撤权擦除或渲染的改动都须保留并重跑这组对抗回归：
+
+1. **Git 配置扫描不能用行首正则与 `-c` 任意子节名拼接**：Git 合法接受同行多节头（`[core] [filter "same"]`、`[core] [include]`）、旧式点分子节（`[diff.evil]`）以及含 `=` 的子节名（`[filter "x=y"]` 会使 `-c filter.x=y.clean=` 在首个 `=` 处截断而失效），从而在只读 `git status` 期间零点击执行任意命令。改为纯 Node 词法状态机扫描全文件、fail-closed 拒绝 `include`/`includeIf` 与非白名单子节名、同时用 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` 与 `-c` 双重中和白名单驱动，并在 `buildSafeGitEnv()` 剥离宿主 `GIT_*` 环境变量与校验 `.git`/`commonDir` 非符号链接。
+2. **外部 SQLite 备份必须白名单校验 `sqlite_master` 并单次流式暂存**：仅校验 SHA-256 与 `PRAGMA integrity_check` 无法阻止外部备份夹带 `AFTER UPDATE` 触发器绕过 `reauth_required` 断权，且热恢复回滚前漏关 `this.db` 会在 Windows 泄漏句柄锁死数据库。改为单次有界流式暂存校验、严禁 `trigger`/`view`/虚拟表与未知表、回滚前先关闭 `this.db`、冷恢复同样回滚，且 `revocations.json` 损坏时 fail-closed 阻断恢复。
+3. **单棵兄弟工作树撤权必须入持久化台账且禁止全局盲替换 `deepScrub`**：仅删库内行而不写 `revocations.json` 与作废备份元信息，恢复旧备份会直接复活已撤权兄弟树路径；而按短别名（如 `"main"`、`"a"`）对整份 `overview_json` 全局子串替换会破坏存活快照的 `mainlineRef`、`authorizationState` 与 `worktreeKey`。改为写入持久化 `revocations.json`（`worktreeEntries`）、作废旧备份元数据，并对自由文本展示字段按白名单定向擦除，同时以白名单结构重建替代脱敏保留的黑名单置空。
+4. **登记工作树授权须双向校验同仓实例并展示完整路径**：恶意 `.git/worktrees/<id>/gitdir` 可指向本机任意目录。改为预览表显式展示 `registeredPath`、一次性消费缓存，并强校验目标目录满足 `isGitRepo && sameRepoInstance && (isMainWorktree || adminId === expectedAdminId)`，不满足则硬拒绝。
+5. **Worker 写操作停监听必须配 `try/finally` 恢复**：写前 `stopWorkspace` 缺异常恢复时，单次业务校验报错即可永久瘫痪该工作区的全部 `fs.watch` 与轮询，且 `paused` 仍显示为 `0`。统一封装 `withWorkspaceWatchPaused` 保证任何报错后存活工作区均恢复监听。
+6. **渲染层禁止未转义插值并收窄 `file://` 放行**：补齐 `samePathHashCollisions`、`uncheckedOutBranches` 与 `row.step` 转义，将主进程 `onBeforeRequest` 的 `file://` 放行收窄到应用本地渲染目录且拒绝非空主机名（阻断 Windows UNC SMB 泄漏）。
 
 <a id="move"></a>
 
