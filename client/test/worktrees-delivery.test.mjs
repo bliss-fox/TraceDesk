@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import {
   existsSync,
@@ -47,6 +48,7 @@ import {
   detectProjectWorkflowMode,
   isSafeGitRefInput,
   previewWorktreeRegistry,
+  resolveCommitOidInRepo,
   resolveSafeGitDirs,
 } from '../dist/core/worktree-git.js';
 
@@ -1846,4 +1848,92 @@ test('P2B-09 · 安全与正确性回归：伪造登记拦截、短别名撤权�
     firstListener,
     'Root-file-only reconciler must not thrash watchedRootFiles on every reconcileNow',
   );
+
+  // 7. Regressions from Candidate #1 independent audit (H-1 large packed-refs, H-2 ambiguous short hash, M-2 double-read parity)
+  const advRepo = mkdtempSync(join(tmpdir(), 'td-p2b-adv-c1r2-'));
+  t.after(() => rmSync(advRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  gitRun(advRepo, 'init', '-b', 'main');
+  gitRun(advRepo, 'config', 'user.email', 'adv@example.invalid');
+  gitRun(advRepo, 'config', 'user.name', 'Adv Test');
+  writeFiles(advRepo, {
+    'docs/CURRENT_HANDOFF.md': '# TraceDesk 当前交接｜P2.1-B 开发中\n\n## 当前状态\n- 开发中\n',
+    'docs/m.json': JSON.stringify({
+      schemaVersion: 1,
+      kind: 'tracedesk-delivery-manifest',
+      taskId: 'P2.1-B',
+      round: 'r1',
+      candidate: 'C1',
+      artifacts: [],
+    }),
+  });
+  gitRun(advRepo, 'add', '.');
+  gitRun(advRepo, 'commit', '-m', 'init');
+  const initOid = gitRun(advRepo, 'rev-parse', 'HEAD').trim();
+  const advDirs = resolveSafeGitDirs(advRepo);
+  assert.equal(advDirs.isGitRepo, true);
+
+  // 7a. H-1: >128 KiB packed-refs (sorted, >140 KiB) MUST still resolve main & HEAD!
+  const packedLines = [
+    '# pack-refs with: peeled fully-peeled sorted',
+    `${initOid} refs/heads/main`,
+  ];
+  for (let i = 0; i < 2200; i++) {
+    packedLines.push(`${initOid} refs/tags/bulk-tag-${String(i).padStart(5, '0')}`);
+  }
+  writeFileSync(join(advRepo, '.git', 'packed-refs'), `${packedLines.join('\n')}\n`);
+  unlinkSync(join(advRepo, '.git', 'refs', 'heads', 'main'));
+  assert.ok(readFileSync(join(advRepo, '.git', 'packed-refs')).length > 140 * 1024);
+  const resMainPacked = resolveCommitOidInRepo(advRepo, advDirs.overrideArgs, 'main');
+  assert.equal(resMainPacked.ok, true);
+  if (resMainPacked.ok) assert.equal(resMainPacked.oid, initOid);
+  const resHeadPacked = resolveCommitOidInRepo(advRepo, advDirs.overrideArgs, 'HEAD');
+  assert.equal(resHeadPacked.ok, true);
+  if (resHeadPacked.ok) assert.equal(resHeadPacked.oid, initOid);
+
+  // 7b. H-2: Two distinct commits sharing a 7-char prefix MUST return `ambiguous_short_hash` (not `not_found`)!
+  const treeOid = gitRun(advRepo, 'rev-parse', 'HEAD^{tree}').trim();
+  let prefix = '';
+  const seen = new Map();
+  for (let nonce = 0; nonce < 120000; nonce++) {
+    const rawCommit = `tree ${treeOid}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\ncollide ${nonce}\n`;
+    const bodyBuf = Buffer.from(rawCommit, 'utf8');
+    const fullOid = createHash('sha1')
+      .update(`commit ${bodyBuf.length}\0`)
+      .update(bodyBuf)
+      .digest('hex');
+    const p7 = fullOid.slice(0, 7);
+    if (seen.has(p7)) {
+      execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: advRepo, input: seen.get(p7), windowsHide: true });
+      execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: advRepo, input: rawCommit, windowsHide: true });
+      prefix = p7;
+      break;
+    }
+    seen.set(p7, rawCommit);
+  }
+  assert.equal(prefix.length, 7, 'Must synthesize a 7-char colliding commit pair');
+  const ambRes = resolveCommitOidInRepo(advRepo, advDirs.overrideArgs, prefix);
+  assert.equal(ambRes.ok, false);
+  if (!ambRes.ok) assert.equal(ambRes.reason, 'ambiguous_short_hash');
+
+  // 7c. M-2: Empty `mainlineRef: ''` and unnormalized `docs//m.json` MUST NOT cause false `inconsistent_cross_tree_read`!
+  const wsAdv = store.authorizeProjectWorkspace({
+    rootPath: advRepo,
+    label: 'Adv-M2',
+    sourceClass: 'synthetic_sample',
+    profile: 'tracedesk',
+    allowedPaths: ['docs/CURRENT_HANDOFF.md'],
+    permissions: { allowRetainHistory: false, allowGit: true },
+  });
+  const baseCfg = store.getWorktreeConfig(wsAdv.workspaceId);
+  const dblEmptyMain = evaluateProjectWorktreeDoubleCheck({
+    workspace: wsAdv,
+    config: { ...baseCfg, mainlineRef: '', allowDeliveryFiles: true, deliveryManifestPaths: ['docs//m.json'] },
+    latestProjectSnapshot: null,
+    tasks: [],
+    bindings: [],
+    candidates: [],
+    runs: [],
+    backupStatus: store.getBackupStatus(),
+  });
+  assert.equal(dblEmptyMain.ok, true, `Expected double-check to pass cleanly, got: ${dblEmptyMain.ok ? '' : dblEmptyMain.reason}`);
 });

@@ -696,9 +696,20 @@ export function resolveGitAdminDirsPureNode(realRootPath: string): PureNodeGitDi
     };
   }
 
+  // Resolve realpath of gitDir FIRST and reject any intermediate symlink/junction traversal!
+  let gitDir: string;
+  try {
+    gitDir = realpathSync(gitDirRaw);
+  } catch {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+  }
+  if (normalizeForCompare(resolve(gitDirRaw)) !== normalizeForCompare(gitDir)) {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+  }
+
   // Valid Git admin directories must contain a non-symlink regular HEAD file.
   try {
-    const headSt = lstatSync(join(gitDirRaw, 'HEAD'));
+    const headSt = lstatSync(join(gitDir, 'HEAD'));
     if (headSt.isSymbolicLink()) {
       return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
     }
@@ -709,25 +720,39 @@ export function resolveGitAdminDirsPureNode(realRootPath: string): PureNodeGitDi
     return { ok: false, isGitRepo: false, error: null };
   }
 
-  let commonDirRaw = gitDirRaw;
-  const commonDirFile = join(gitDirRaw, 'commondir');
+  // Resolve optional commondir strictly relative to post-realpath `gitDir`, distinguishing ENOENT from invalid/unreadable!
+  let commonDirRaw = gitDir;
+  const commonDirFile = join(gitDir, 'commondir');
+  let cmSt = null;
   try {
-    const cmSt = lstatSync(commonDirFile);
+    cmSt = lstatSync(commonDirFile);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+    }
+  }
+  if (cmSt !== null) {
     if (cmSt.isSymbolicLink()) {
       return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
     }
-    if (cmSt.isFile() && cmSt.size > 0 && cmSt.size <= MAX_DOTGIT_FILE_BYTES) {
-      const cmBuf = readFileSync(commonDirFile);
-      if (cmBuf.includes(0)) {
-        return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
-      }
-      const cmText = cmBuf.toString('utf8').trim();
-      if (cmText) {
-        commonDirRaw = resolve(gitDirRaw, cmText);
-      }
+    if (!cmSt.isFile() || cmSt.size <= 0 || cmSt.size > MAX_DOTGIT_FILE_BYTES) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
     }
-  } catch {
-    // No commondir file -> main worktree (commonDir === gitDir).
+    let cmBuf: Buffer;
+    try {
+      cmBuf = readFileSync(commonDirFile);
+    } catch {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+    }
+    if (cmBuf.includes(0)) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+    }
+    const cmText = cmBuf.toString('utf8').trim();
+    if (!cmText) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+    }
+    commonDirRaw = resolve(gitDir, cmText);
   }
 
   let cst;
@@ -744,13 +769,30 @@ export function resolveGitAdminDirsPureNode(realRootPath: string): PureNodeGitDi
     };
   }
 
+  let commonDir: string;
   try {
-    const gitDir = realpathSync(gitDirRaw);
-    const commonDir = realpathSync(commonDirRaw);
-    return { ok: true, isGitRepo: true, worktreeRoot: realRootPath, gitDir, commonDir };
+    commonDir = realpathSync(commonDirRaw);
   } catch {
     return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
   }
+  if (normalizeForCompare(resolve(commonDirRaw)) !== normalizeForCompare(commonDir)) {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+  }
+
+  // Valid Git repositories must also have a non-symlink `objects` directory inside commonDir.
+  try {
+    const objSt = lstatSync(join(commonDir, 'objects'));
+    if (objSt.isSymbolicLink()) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+    }
+    if (!objSt.isDirectory()) {
+      return { ok: false, isGitRepo: false, error: null };
+    }
+  } catch {
+    return { ok: false, isGitRepo: false, error: null };
+  }
+
+  return { ok: true, isGitRepo: true, worktreeRoot: realRootPath, gitDir, commonDir };
 }
 
 function resolveRefOidPureNode(commonDir: string, refPath: string, depth = 0): string | null {

@@ -32,6 +32,7 @@ const SAFE_REF_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const SAFE_SUBPATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const MAX_STATUS_PATHS = 50;
 const MAX_ADMIN_FILE_BYTES = 128 * 1024;
+const MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024;
 const MAX_HISTORY_LIMIT = 500;
 const MIN_HISTORY_LIMIT = 5;
 
@@ -199,10 +200,25 @@ function readSafeAdminText(filePath: string): string | null {
   }
 }
 
-function parsePackedRefs(commonDir: string): Map<string, string> {
-  const out = new Map<string, string>();
-  const raw = readSafeAdminText(join(commonDir, 'packed-refs'));
-  if (!raw) return out;
+function parsePackedRefs(commonDir: string): { map: Map<string, string>; incomplete: boolean } {
+  const map = new Map<string, string>();
+  const packedPath = join(commonDir, 'packed-refs');
+  let st;
+  try {
+    st = lstatSync(packedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { map, incomplete: code !== 'ENOENT' };
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PACKED_REFS_BYTES) {
+    return { map, incomplete: true };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(packedPath, 'utf8');
+  } catch {
+    return { map, incomplete: true };
+  }
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim();
     if (!t || t.startsWith('#') || t.startsWith('^')) continue;
@@ -211,10 +227,10 @@ function parsePackedRefs(commonDir: string): Map<string, string> {
     const oid = t.slice(0, 40).toLowerCase();
     const ref = t.slice(41).trim();
     if (FULL_OID_RE.test(oid) && ref) {
-      out.set(ref, oid);
+      map.set(ref, oid);
     }
   }
-  return out;
+  return { map, incomplete: false };
 }
 
 function resolveRefPureNode(commonDir: string, refName: string, packed: Map<string, string>, depth = 0): string | null {
@@ -414,7 +430,7 @@ export function previewWorktreeRegistry(
     };
   }
 
-  const packed = parsePackedRefs(dirs.commonDir);
+  const { map: packed } = parsePackedRefs(dirs.commonDir);
   const allBranches = collectLocalBranchesPureNode(dirs.commonDir, packed);
   const checkedOutBranches = new Set<string>();
   const entries: WorktreeRegistryEntry[] = [];
@@ -552,7 +568,7 @@ function unknownWorkingCopy(note: string): WorktreeWorkingCopy {
 
 type BatchCheckItem =
   | { found: true; type: string; oid: string }
-  | { found: false; ambiguous: boolean };
+  | { found: false };
 
 function execSafeGitBatchCheck(
   realRootPath: string,
@@ -586,7 +602,7 @@ function execSafeGitBatchCheck(
       if (parts.length === 2 && FULL_OID_RE.test(parts[1])) {
         out.push({ found: true, type: parts[0], oid: parts[1].toLowerCase() });
       } else {
-        out.push({ found: false, ambiguous: /\bambiguous$/i.test(line) });
+        out.push({ found: false });
       }
     }
     return out;
@@ -616,24 +632,14 @@ export function resolveCommitOidInRepo(
   }
 
   if (SHORT_HEX_RE.test(raw)) {
-    // Check uniqueness explicitly via disambiguate!
-    const batch = execSafeGitBatchCheck(realRootPath, overrideArgs, [`${raw}^{commit}`], 2000);
-    const item = batch?.[0];
-    if (item?.found && item.type === 'commit') {
-      return { ok: true, oid: item.oid };
+    // Must use `rev-parse --verify` so ambiguous short prefixes report `ambiguous` on stderr
+    // (whereas `cat-file --batch-check` writes `<short>^{commit} missing` to stdout).
+    const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${raw}^{commit}`], 2000);
+    if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
+      return { ok: true, oid: res.stdout.trim().toLowerCase() };
     }
-    if (item && !item.found && item.ambiguous) {
+    if (!res.ok && /ambiguous/i.test(res.stderr)) {
       return { ok: false, reason: 'ambiguous_short_hash' };
-    }
-    // Fallback to rev-parse if batch-check itself failed to execute
-    if (!batch) {
-      const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${raw}^{commit}`], 2000);
-      if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
-        return { ok: true, oid: res.stdout.trim().toLowerCase() };
-      }
-      if (!res.ok && /ambiguous/i.test(res.stderr)) {
-        return { ok: false, reason: 'ambiguous_short_hash' };
-      }
     }
     return { ok: false, reason: 'not_found' };
   }
@@ -642,33 +648,37 @@ export function resolveCommitOidInRepo(
     return { ok: false, reason: 'invalid_ref' };
   }
 
-  // Fast pure-Node resolution for HEAD, refs/heads/*, refs/remotes/* (0 git.exe spawns!).
+  // Fast pure-Node resolution for HEAD, refs/heads/*, refs/remotes/* (0 git.exe spawns).
+  // Falls through to Git whenever packed-refs is oversized/unreadable or repo uses reftable!
   const pureDirs = resolveGitAdminDirsPureNode(realRootPath);
   if (pureDirs.ok) {
-    const packed = parsePackedRefs(pureDirs.commonDir);
+    const { map: packed, incomplete: packedIncomplete } = parsePackedRefs(pureDirs.commonDir);
+    const isReftable = existsSync(join(pureDirs.commonDir, 'reftable'));
+    const pureCanProveAbsence = !packedIncomplete && !isReftable;
     if (raw === 'HEAD') {
       const head = parseHeadFilePureNode(pureDirs.commonDir, join(pureDirs.gitDir, 'HEAD'), packed);
       if (head.headOid) return { ok: true, oid: head.headOid };
-      return { ok: false, reason: 'not_found' };
-    }
-    if (raw.startsWith('refs/heads/') || raw.startsWith('refs/remotes/')) {
+      if (pureCanProveAbsence && head.headRef !== 'refs/heads/.invalid') {
+        return { ok: false, reason: 'not_found' };
+      }
+    } else if (raw.startsWith('refs/heads/') || raw.startsWith('refs/remotes/')) {
       const oid = resolveRefPureNode(pureDirs.commonDir, raw, packed);
       if (oid) return { ok: true, oid };
-      return { ok: false, reason: 'not_found' };
-    }
-    if (!raw.startsWith('refs/')) {
+      if (pureCanProveAbsence) return { ok: false, reason: 'not_found' };
+    } else if (!raw.startsWith('refs/')) {
       const headOid = resolveRefPureNode(pureDirs.commonDir, `refs/heads/${raw}`, packed);
       if (headOid) return { ok: true, oid: headOid };
       const remOid = resolveRefPureNode(pureDirs.commonDir, `refs/remotes/${raw}`, packed);
       if (remOid) return { ok: true, oid: remOid };
-      // Check if a tag exists before spawning git (peels annotated tags accurately via batch-check).
       const tagOid = resolveRefPureNode(pureDirs.commonDir, `refs/tags/${raw}`, packed);
-      if (!tagOid) return { ok: false, reason: 'not_found' };
-      const peeled = execSafeGitBatchCheck(realRootPath, overrideArgs, [`refs/tags/${raw}^{commit}`], 2000);
-      if (peeled?.[0]?.found && peeled[0].type === 'commit') {
-        return { ok: true, oid: peeled[0].oid };
+      if (tagOid) {
+        const peeled = execSafeGitBatchCheck(realRootPath, overrideArgs, [`refs/tags/${raw}^{commit}`], 2000);
+        if (peeled?.[0]?.found && peeled[0].type === 'commit') {
+          return { ok: true, oid: peeled[0].oid };
+        }
+        return { ok: false, reason: 'not_found' };
       }
-      return { ok: false, reason: 'not_found' };
+      if (pureCanProveAbsence) return { ok: false, reason: 'not_found' };
     }
   }
 

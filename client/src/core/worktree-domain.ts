@@ -9,6 +9,7 @@ import {
   verifyDeliveryArtifacts,
   type VerifyWorktreeTarget,
 } from './delivery-verify.js';
+import { normalizeRelativePath } from './project-scope.js';
 import { readBoundedFileInScope, sha256 } from './scope.js';
 import {
   clampHistoryLimit,
@@ -197,8 +198,9 @@ function snapshotConsistencyToken(
   primaryDirs: ResolvedGitDirs,
 ): { ok: true; token: string } | { ok: false; reason: string } {
   const parts: string[] = [`gen:${ws.authGeneration}`];
+  const mainlineRef = config.mainlineRef || 'main';
   if (ws.projectScope?.permissions.allowGit && primaryDirs.isGitRepo && !primaryDirs.error) {
-    const mainRes = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, config.mainlineRef);
+    const mainRes = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, mainlineRef);
     parts.push(`main:${mainRes.ok ? mainRes.oid : mainRes.reason}`);
   }
 
@@ -218,7 +220,8 @@ function snapshotConsistencyToken(
     if (sample.authorizationState !== 'authorized' || e.worktreeKey !== (config.formalBasisWorktreeKey ?? 'primary')) continue;
     for (const rel of deliveryPaths(ws, config, e)) {
       try {
-        const buf = readBoundedFileInScope(e.rootPath, e.realRootPath, rel, MAX_DELIVERY_MANIFEST_BYTES);
+        const cleanRel = normalizeRelativePath(rel);
+        const buf = readBoundedFileInScope(e.rootPath, e.realRootPath, cleanRel, MAX_DELIVERY_MANIFEST_BYTES);
         parts.push(`mf:${rel}:${sha256(buf)}`);
       } catch {
         parts.push(`mf:${rel}:missing`);
@@ -326,14 +329,6 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     consistencyParts.push(`main:${resolvedMain.ok ? resolvedMain.oid : resolvedMain.reason}`);
     if (resolvedMain.ok) mainlineOid = resolvedMain.oid;
   }
-
-  // Detect workflow mode from approved project docs if config is unspecified
-  const detectedWf = detectProjectWorkflowMode(ws.rootPath, ws.realRootPath, allowedPaths);
-  const workflowMode = config.workflowMode !== 'unspecified' ? config.workflowMode : detectedWf.mode;
-  const workflowReason =
-    config.workflowMode !== 'unspecified'
-      ? `由本人显式选择的工作流模式（${config.workflowMode}）。`
-      : detectedWf.reason;
 
   // 1. Inspect primary & explicitly authorized sibling worktrees
   const primaryEntry = buildPrimaryEntry(ws, primaryDirs, config);
@@ -452,6 +447,15 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     }
   }
   const consistencyToken = sha256(consistencyParts.join('\n'));
+
+  // Detect workflow mode AFTER Pass-1 worktree/manifest capture so any mid-read mutation is bracketed by Pass 2.
+  const detectedWf = detectProjectWorkflowMode(ws.rootPath, ws.realRootPath, allowedPaths);
+  const workflowMode = config.workflowMode !== 'unspecified' ? config.workflowMode : detectedWf.mode;
+  const workflowReason =
+    config.workflowMode !== 'unspecified'
+      ? `由本人显式选择的工作流模式（${config.workflowMode}）。`
+      : detectedWf.reason;
+
   const gaps: ProjectWorktreeOverview['gaps'] = [];
   for (const err of errors) {
     gaps.push({

@@ -32,6 +32,7 @@ import {
   readAuthorizedEvidencePreview,
   readBoundedFileInScope,
   readScopeDoubleCheck,
+  resolveGitAdminDirsPureNode,
   sha256,
   validateAuthorizedRoot,
 } from '../dist/core/scope.js';
@@ -391,4 +392,38 @@ test('C5 · 安全回归：Git 配置 4 类 RCE 绕过拦截、宿主 GIT_* 剥�
   if (process.platform === 'win32') {
     assert.deepEqual(validateProjectAllowedPaths(['docs/A.md', 'docs/a.md']), ['docs/A.md']);
   }
+
+  // 10. Pure-Node .git resolution rejects intermediate NTFS junctions, directory commondir, and fake .git/HEAD!
+  const pureBase = mkdtempSync(join(tmpdir(), 'td-pure-gitdir-'));
+  t.after(() => rmSync(pureBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const realRepo = join(pureBase, 'real-repo');
+  mkdirSync(realRepo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: realRepo, windowsHide: true });
+
+  // 10a. Fake directory containing only .git/HEAD without objects/ is NOT a Git repo
+  const fakeDir = join(pureBase, 'fake-git');
+  mkdirSync(join(fakeDir, '.git'), { recursive: true });
+  writeFileSync(join(fakeDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const fakeRes = resolveGitAdminDirsPureNode(fakeDir);
+  assert.equal(fakeRes.ok, false);
+  assert.equal(fakeRes.isGitRepo, false);
+
+  // 10b. Directory `commondir` inside .git returns git_admin_dir_unreadable (never silently downgraded)
+  const badCommonDir = join(pureBase, 'bad-commondir');
+  mkdirSync(join(badCommonDir, '.git', 'objects'), { recursive: true });
+  writeFileSync(join(badCommonDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  mkdirSync(join(badCommonDir, '.git', 'commondir'), { recursive: true });
+  const badCmRes = resolveGitAdminDirsPureNode(badCommonDir);
+  assert.equal(badCmRes.ok, false);
+  assert.equal(badCmRes.error, 'git_admin_dir_unreadable');
+
+  // 10c. Intermediate symlink/junction in `.git` gitdir path MUST be rejected!
+  const juncHolder = join(pureBase, 'junc-holder');
+  mkdirSync(juncHolder, { recursive: true });
+  const juncTarget = join(juncHolder, 'juncMain');
+  symlinkSync(realRepo, juncTarget, process.platform === 'win32' ? 'junction' : 'dir');
+  writeFileSync(join(juncHolder, '.git'), 'gitdir: ./juncMain/.git\n');
+  const juncRes = resolveGitAdminDirsPureNode(juncHolder);
+  assert.equal(juncRes.ok, false);
+  assert.equal(juncRes.error, 'git_admin_dir_symlink_rejected');
 });
