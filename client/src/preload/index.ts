@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AppStatePayload, TraceDeskApi } from '../core/types.js';
+import type { AppStatePayload, NavigateEventPayload, TraceDeskApi } from '../core/types.js';
 
 const api: TraceDeskApi = Object.freeze({
   getState: () => ipcRenderer.invoke('tracedesk:getState'),
@@ -7,6 +7,11 @@ const api: TraceDeskApi = Object.freeze({
     const handler = (_event: Electron.IpcRendererEvent, state: AppStatePayload) => listener(state);
     ipcRenderer.on('tracedesk:stateUpdated', handler);
     return () => ipcRenderer.removeListener('tracedesk:stateUpdated', handler);
+  },
+  onNavigate: (listener: (payload: NavigateEventPayload) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: NavigateEventPayload) => listener(payload);
+    ipcRenderer.on('tracedesk:navigate', handler);
+    return () => ipcRenderer.removeListener('tracedesk:navigate', handler);
   },
 
   pickFolderForPreview: () => ipcRenderer.invoke('tracedesk:pickFolderForPreview'),
@@ -35,6 +40,7 @@ const api: TraceDeskApi = Object.freeze({
   createTask: (input) => ipcRenderer.invoke('tracedesk:createTask', input),
   updateTask: (input) => ipcRenderer.invoke('tracedesk:updateTask', input),
   deleteTask: (workspaceId, taskId) => ipcRenderer.invoke('tracedesk:deleteTask', workspaceId, taskId),
+  importChecklistTasks: (input) => ipcRenderer.invoke('tracedesk:importChecklistTasks', input),
 
   listDecisions: (workspaceId) => ipcRenderer.invoke('tracedesk:listDecisions', workspaceId),
   createDecision: (input) => ipcRenderer.invoke('tracedesk:createDecision', input),
@@ -47,6 +53,7 @@ const api: TraceDeskApi = Object.freeze({
   deleteRun: (workspaceId, runId) => ipcRenderer.invoke('tracedesk:deleteRun', workspaceId, runId),
 
   buildHandoffBrief: (workspaceId, options) => ipcRenderer.invoke('tracedesk:buildHandoffBrief', workspaceId, options),
+  buildGlobalHandoffDigest: (options) => ipcRenderer.invoke('tracedesk:buildGlobalHandoffDigest', options),
 
   updatePreferences: (patch) => ipcRenderer.invoke('tracedesk:updatePreferences', patch),
   createBackup: () => ipcRenderer.invoke('tracedesk:createBackup'),

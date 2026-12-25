@@ -5,6 +5,7 @@ import type {
   ProjectScopePreview,
   ProjectSnapshot,
   RepoGitOverview,
+  TaskRecord,
   WorkspaceSummary,
 } from '../shared/types.js';
 import { esc, fmtBytes, fmtTime, ROLE_LABELS, shortHash } from './shared.js';
@@ -14,6 +15,7 @@ export type OverviewHandlers = {
   onOpenExplorer: (opts: { relativePath?: string; worktreePath?: string }) => void;
   onOpenEvidence: (snapshotId: number, citation: EvidenceCitation) => void;
   onConvertChecklistToTask: (item: { title: string; sourceFile: string; sourceLine: number }) => void;
+  onBatchImportChecklists: (items: Array<{ title: string; sourceFile: string; sourceLine: number }>) => void;
   onLoadMoreCommits: () => void;
   onInspectDirtyFile: (relativePath: string) => void;
   onInspectCommit: (oid: string) => void;
@@ -23,6 +25,7 @@ export function renderOverviewTab(
   container: HTMLElement,
   summary: WorkspaceSummary,
   gitOverview: RepoGitOverview | null,
+  existingTasks: TaskRecord[],
   handlers: OverviewHandlers,
 ): void {
   const ws = summary.workspace;
@@ -51,7 +54,7 @@ export function renderOverviewTab(
                 : 'amber';
         const isDeleted = f.code[1] === 'D' || (f.code[0] === 'D' && f.code[1] === '.');
         return `
-          <tr>
+          <tr data-dirty-path="${esc(`${f.path} ${f.originalPath ?? ''} ${f.status}`.toLowerCase())}">
             <td><span class="pill ${tone} mono">${esc(f.code.trim() || f.status)}</span></td>
             <td class="mono">${esc(f.path)}${f.originalPath ? ` <span class="muted">← ${esc(f.originalPath)}</span>` : ''}</td>
             <td>
@@ -65,12 +68,19 @@ export function renderOverviewTab(
       })
       .join('');
     return `
-      <div class="row small muted mb-sm">
-        <span>暂存 ${wt.stagedCount}</span>
-        <span>未暂存 ${wt.unstagedCount}</span>
-        <span>未跟踪 ${wt.untrackedCount}</span>
-        ${wt.conflictedCount ? `<span class="text-danger">冲突 ${wt.conflictedCount}</span>` : ''}
-        ${wt.dirtyFilesTruncated ? '<span>（列表已截断显示前 200 项）</span>' : ''}
+      <div class="toolbar-row small muted mb-sm">
+        <div class="row">
+          <span>暂存 ${wt.stagedCount}</span>
+          <span>未暂存 ${wt.unstagedCount}</span>
+          <span>未跟踪 ${wt.untrackedCount}</span>
+          ${wt.conflictedCount ? `<span class="text-danger">冲突 ${wt.conflictedCount}</span>` : ''}
+          ${wt.dirtyFilesTruncated ? '<span>（前 200 项）</span>' : ''}
+        </div>
+        ${
+          wt.dirtyFiles.length > 5
+            ? '<input id="dirtyFilterInput" class="input input-compact mono" type="search" placeholder="筛选脏文件路径…" aria-label="筛选脏文件路径">'
+            : ''
+        }
       </div>
       <div class="scroll-260">
         <table class="data-table">
@@ -174,7 +184,7 @@ export function renderOverviewTab(
     const rows = gitOverview.commits
       .map(
         (c) => `
-          <tr>
+          <tr data-commit-search="${esc(`${c.shortOid} ${c.oid} ${c.subject} ${c.authorName}`.toLowerCase())}">
             <td class="col-w-90">
               <button type="button" class="link-btn mono" data-copy="${esc(c.oid)}" data-copy-label="完整提交号" title="点击复制完整提交号">${esc(c.shortOid)}</button>
             </td>
@@ -191,6 +201,11 @@ export function renderOverviewTab(
       )
       .join('');
     return `
+      ${
+        gitOverview.commits.length > 5
+          ? '<div class="mb-sm"><input id="commitFilterInput" class="input input-compact" type="search" placeholder="筛选提交说明、作者或 SHA…" aria-label="筛选提交历史"></div>'
+          : ''
+      }
       <div class="scroll-300">
         <table class="data-table">
           <thead><tr><th>提交</th><th>说明</th><th>作者</th><th>时间</th><th>差异</th></tr></thead>
@@ -268,13 +283,25 @@ export function renderOverviewTab(
           .join('')
       : '<p class="small muted">暂未捕获到已跟踪文档，请检查「范围与映射」。</p>';
 
+  const activeTasks = existingTasks.filter((t) => t.status !== 'archived');
+  const importedLocs = new Set(
+    activeTasks.filter((t) => t.sourceFile && t.sourceLine !== null).map((t) => `${t.sourceFile}#${t.sourceLine}`),
+  );
+  const importedTitles = new Set(activeTasks.map((t) => t.title.trim().toLowerCase()));
+  const isChecklistImported = (c: { relativePath: string; line: number; text: string }) =>
+    importedLocs.has(`${c.relativePath}#${c.line}`) || importedTitles.has(c.text.trim().toLowerCase());
+
+  const unimportedChecklists =
+    snap?.overview.checklists.filter((c) => !c.checked && !isChecklistImported(c)) ?? [];
+
   const checklistsHtml =
     snap && snap.overview.checklists.length > 0
       ? `
         <div class="stack scroll-320">
           ${snap.overview.checklists
-            .map(
-              (c) => `
+            .map((c) => {
+              const alreadyImported = !c.checked && isChecklistImported(c);
+              return `
                 <div class="between item-card">
                   <div class="row">
                     <span class="pill ${c.checked ? 'green' : 'gray'}">${c.checked ? '✓' : '○'}</span>
@@ -286,14 +313,16 @@ export function renderOverviewTab(
                   <div class="row">
                     <button type="button" class="link-btn" data-ev-rel="${esc(c.relativePath)}" data-ev-loc="${esc(c.citation.locator)}" data-ev-ls="${c.line}" data-ev-le="${c.line}">原文</button>
                     ${
-                      !c.checked
-                        ? `<button type="button" class="btn quiet btn-sm" data-to-task-title="${esc(c.text)}" data-to-task-file="${esc(c.relativePath)}" data-to-task-line="${c.line}">转为任务</button>`
-                        : ''
+                      c.checked
+                        ? ''
+                        : alreadyImported
+                          ? '<span class="pill blue">已转任务</span>'
+                          : `<button type="button" class="btn quiet btn-sm" data-to-task-title="${esc(c.text)}" data-to-task-file="${esc(c.relativePath)}" data-to-task-line="${c.line}">转为任务</button>`
                     }
                   </div>
                 </div>
-              `,
-            )
+              `;
+            })
             .join('')}
         </div>
       `
@@ -362,7 +391,14 @@ export function renderOverviewTab(
       <div class="panel">
         <div class="between">
           <h3>文档复选框清单</h3>
-          <span class="pill gray">${snap ? `${snap.overview.checklistDone}/${snap.overview.checklistTotal}` : '0/0'}</span>
+          <div class="row">
+            ${
+              unimportedChecklists.length > 0
+                ? `<button id="btnBatchImportChecklists" type="button" class="btn quiet btn-sm">批量转入未导入项 (${unimportedChecklists.length})</button>`
+                : ''
+            }
+            <span class="pill gray">${snap ? `${snap.overview.checklistDone}/${snap.overview.checklistTotal}` : '0/0'}</span>
+          </div>
         </div>
         <div class="mt-sm">${checklistsHtml}</div>
       </div>
@@ -408,6 +444,33 @@ export function renderOverviewTab(
       }),
     );
   }
+  container.querySelector('#btnBatchImportChecklists')?.addEventListener('click', () => {
+    if (unimportedChecklists.length === 0) return;
+    handlers.onBatchImportChecklists(
+      unimportedChecklists.map((c) => ({
+        title: c.text,
+        sourceFile: c.relativePath,
+        sourceLine: c.line,
+      })),
+    );
+  });
+
+  const dirtyFilter = container.querySelector('#dirtyFilterInput') as HTMLInputElement | null;
+  dirtyFilter?.addEventListener('input', () => {
+    const q = dirtyFilter.value.trim().toLowerCase();
+    for (const tr of container.querySelectorAll<HTMLTableRowElement>('tr[data-dirty-path]')) {
+      tr.classList.toggle('hidden', Boolean(q) && !(tr.dataset.dirtyPath ?? '').includes(q));
+    }
+  });
+
+  const commitFilter = container.querySelector('#commitFilterInput') as HTMLInputElement | null;
+  commitFilter?.addEventListener('input', () => {
+    const q = commitFilter.value.trim().toLowerCase();
+    for (const tr of container.querySelectorAll<HTMLTableRowElement>('tr[data-commit-search]')) {
+      tr.classList.toggle('hidden', Boolean(q) && !(tr.dataset.commitSearch ?? '').includes(q));
+    }
+  });
+
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-diff-dirty]')) {
     btn.addEventListener('click', () => handlers.onInspectDirtyFile(btn.dataset.diffDirty!));
   }

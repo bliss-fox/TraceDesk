@@ -530,9 +530,21 @@ export type HandoffExportOptions = {
   includeDoneTasks?: boolean;
 };
 
+export type GlobalDigestOptions = {
+  includeCleanRepos?: boolean;
+  includeDoneTasks?: boolean;
+};
+
+export type NavigateEventPayload = {
+  workspaceId: string | null;
+  targetTab?: 'overview' | 'diff' | 'tasks' | 'memory' | 'scope';
+  itemId?: string | null;
+};
+
 export type TraceDeskApi = {
   getState: () => Promise<AppStatePayload>;
   onStateUpdated: (listener: (state: AppStatePayload) => void) => () => void;
+  onNavigate: (listener: (payload: NavigateEventPayload) => void) => () => void;
 
   // Project lifecycle
   pickFolderForPreview: () => Promise<{ canceled: boolean; previewToken?: string; preview?: ProjectScopePreview }>;
@@ -607,6 +619,10 @@ export type TraceDeskApi = {
     commitOid?: string | null;
   }) => Promise<TaskRecord>;
   deleteTask: (workspaceId: string, taskId: string) => Promise<{ ok: boolean }>;
+  importChecklistTasks: (input: {
+    workspaceId: string;
+    items: Array<{ title: string; sourceFile: string; sourceLine: number }>;
+  }) => Promise<{ created: TaskRecord[]; skippedCount: number }>;
 
   // Engineering decisions
   listDecisions: (workspaceId: string) => Promise<DecisionRecord[]>;
@@ -648,6 +664,7 @@ export type TraceDeskApi = {
     isCounterexample?: boolean;
     relatedDecisionId?: string | null;
     resolvedByRunId?: string | null;
+    resolvesRunId?: string | null;
   }) => Promise<VerificationRunRecord>;
   markRunResolved: (input: {
     workspaceId: string;
@@ -658,6 +675,7 @@ export type TraceDeskApi = {
 
   // Handoff brief generator
   buildHandoffBrief: (workspaceId: string, options?: HandoffExportOptions) => Promise<{ markdown: string }>;
+  buildGlobalHandoffDigest: (options?: GlobalDigestOptions) => Promise<{ markdown: string }>;
 
   // Settings & backups
   updatePreferences: (patch: Partial<AppPreferences>) => Promise<AppPreferences>;

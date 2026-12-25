@@ -360,6 +360,46 @@ describe('Universal Markdown discovery, analysis, line diff & handoff export', (
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
+      worktrees: [
+        {
+          adminId: 'main',
+          path: 'E:/alpha',
+          exists: true,
+          isMain: true,
+          isCurrent: true,
+          branch: 'main',
+          headOid: '1234567890abcdef',
+          shortHead: '1234567',
+          detached: false,
+          locked: false,
+          dirty: true,
+          stagedCount: 0,
+          unstagedCount: 1,
+          untrackedCount: 0,
+          aheadOfMain: 0,
+          behindMain: 0,
+          note: null,
+        },
+        {
+          adminId: 'wt-exp',
+          path: 'E:/alpha-exp',
+          exists: true,
+          isMain: false,
+          isCurrent: false,
+          branch: 'feat/exp',
+          headOid: 'fedcba9876543210',
+          shortHead: 'fedcba9',
+          detached: false,
+          locked: false,
+          dirty: false,
+          stagedCount: 0,
+          unstagedCount: 0,
+          untrackedCount: 0,
+          aheadOfMain: 2,
+          behindMain: 0,
+          note: null,
+        },
+      ],
     });
 
     assert.match(md, /# Alpha — 工程交接简报/);
@@ -370,6 +410,8 @@ describe('Universal Markdown discovery, analysis, line diff & handoff export', (
     assert.match(md, /WAL mode without checkpointing/);
     assert.match(md, /未解决的失败反证/);
     assert.match(md, /Symlink escape check/);
+    assert.match(md, /## 关联 Git Worktrees/);
+    assert.match(md, /`feat\/exp`/);
     assert.match(md, /`1234567` feat: initial core/);
   });
 });

@@ -321,6 +321,7 @@ export type MemoryTabHandlers = {
     conclusion: string;
     isCounterexample: boolean;
     relatedDecisionId: string | null;
+    resolvesRunId?: string | null;
   }) => void;
   onMarkRunResolved: (runId: string, resolvedByRunId: string | null) => void;
   onDeleteRun: (runId: string, title: string) => void;
@@ -508,6 +509,11 @@ export function renderMemoryTab(
               </div>
               <div class="row">
                 ${
+                  r.verdict === 'fail' && !r.resolvedByRunId
+                    ? '<button type="button" class="btn primary btn-sm run-followup-btn">登记后续验证</button>'
+                    : ''
+                }
+                ${
                   r.verdict === 'fail' && passRuns.length > 0
                     ? `
                       <select class="run-resolve-sel select-inline" aria-label="关联后续通过验证">
@@ -655,9 +661,14 @@ export function renderMemoryTab(
         </div>
       </div>
 
-      <details class="mt-sm memory-create-details">
+      <details id="createRunDetails" class="mt-sm memory-create-details">
         <summary class="link-btn">+ 登记验证运行 / 失败反证</summary>
         <form id="createRunForm" class="stack mt-sm">
+          <div id="runFollowupNotice" class="followup-banner hidden">
+            <span id="runFollowupText" class="small"></span>
+            <button id="runFollowupClear" type="button" class="btn quiet btn-sm">取消关联</button>
+          </div>
+          <input id="runResolvesId" type="hidden" value="">
           <div class="form-grid">
             <div>
               <label class="field-label" for="runTitle">验证标题 *</label>
@@ -782,7 +793,37 @@ export function renderMemoryTab(
   const wireRunEvents = () => {
     for (const card of runListEl.querySelectorAll<HTMLElement>('[data-run-id]')) {
       const runId = card.dataset.runId!;
+      const runObj = runs.find((r) => r.runId === runId);
       const titleText = card.querySelector('strong')?.textContent ?? '';
+      card.querySelector('.run-followup-btn')?.addEventListener('click', () => {
+        if (!runObj) return;
+        const det = container.querySelector('#createRunDetails') as HTMLDetailsElement | null;
+        if (det) {
+          det.open = true;
+          det.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        const titleInput = container.querySelector('#runTitle') as HTMLInputElement;
+        const verdictEl = container.querySelector('#runVerdict') as HTMLSelectElement;
+        const counterEl = container.querySelector('#runCounterex') as HTMLInputElement;
+        const cmdEl = container.querySelector('#runCommand') as HTMLInputElement;
+        const artEl = container.querySelector('#runArtifact') as HTMLInputElement;
+        const relDecEl = container.querySelector('#runRelatedDec') as HTMLSelectElement;
+        const resolvesInput = container.querySelector('#runResolvesId') as HTMLInputElement;
+        const noticeEl = container.querySelector('#runFollowupNotice') as HTMLElement;
+        const noticeText = container.querySelector('#runFollowupText') as HTMLElement;
+
+        titleInput.value = `复测：${runObj.title}`.slice(0, 200);
+        verdictEl.value = 'pass';
+        counterEl.checked = false;
+        cmdEl.value = runObj.command;
+        artEl.value = runObj.artifactRef;
+        relDecEl.value = runObj.relatedDecisionId ?? '';
+        resolvesInput.value = runObj.runId;
+        noticeText.textContent = `提交 PASS 后将自动关联为原失败反证「${runObj.title}」的后续通过记录（原失败反证完整保留，绝不覆写）。`;
+        noticeEl.classList.remove('hidden');
+        titleInput.focus();
+        titleInput.select();
+      });
       card.querySelector<HTMLSelectElement>('.run-resolve-sel')?.addEventListener('change', (e) => {
         const val = (e.target as HTMLSelectElement).value;
         handlers.onMarkRunResolved(runId, val || null);
@@ -861,10 +902,16 @@ export function renderMemoryTab(
     if (counterCb) counterCb.checked = verdictSel.value === 'fail';
   });
 
+  container.querySelector('#runFollowupClear')?.addEventListener('click', () => {
+    (container.querySelector('#runResolvesId') as HTMLInputElement).value = '';
+    container.querySelector('#runFollowupNotice')?.classList.add('hidden');
+  });
+
   container.querySelector('#createRunForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const title = (container.querySelector('#runTitle') as HTMLInputElement).value.trim();
     if (!title) return;
+    const resolvesId = (container.querySelector('#runResolvesId') as HTMLInputElement).value.trim() || null;
     handlers.onCreateRun({
       title,
       verdict: (container.querySelector('#runVerdict') as HTMLSelectElement).value as RunVerdict,
@@ -876,6 +923,7 @@ export function renderMemoryTab(
       conclusion: (container.querySelector('#runConclusion') as HTMLTextAreaElement).value.trim(),
       outputExcerpt: (container.querySelector('#runOutput') as HTMLTextAreaElement).value.trim(),
       isCounterexample: (container.querySelector('#runCounterex') as HTMLInputElement).checked,
+      resolvesRunId: resolvesId,
     });
   });
 }

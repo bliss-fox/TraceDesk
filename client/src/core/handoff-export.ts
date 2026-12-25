@@ -1,12 +1,16 @@
 import type {
+  AttentionFeedItem,
   CommitHistoryEntry,
   DecisionRecord,
+  GlobalDigestOptions,
   HandoffExportOptions,
+  LinkedWorktreeInfo,
   ProjectSnapshot,
   SnapshotDiffResult,
   TaskRecord,
   VerificationRunRecord,
   WorkspaceRecord,
+  WorkspaceSummary,
 } from './types.js';
 
 export type HandoffBriefInput = {
@@ -14,6 +18,7 @@ export type HandoffBriefInput = {
   latestSnapshot: ProjectSnapshot | null;
   recentDiff: SnapshotDiffResult | null;
   commits: CommitHistoryEntry[];
+  worktrees?: LinkedWorktreeInfo[];
   tasks: TaskRecord[];
   decisions: DecisionRecord[];
   runs: VerificationRunRecord[];
@@ -222,6 +227,27 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
     lines.push('');
   }
 
+  // Linked worktrees (when multiple worktrees exist)
+  if (input.worktrees && input.worktrees.length > 1) {
+    lines.push('## 关联 Git Worktrees');
+    lines.push('');
+    for (const w of input.worktrees) {
+      const br = w.branch ?? (w.detached ? 'detached' : 'unborn');
+      const ab =
+        w.aheadOfMain !== null && w.behindMain !== null ? ` (+${w.aheadOfMain}/-${w.behindMain} vs 主线)` : '';
+      const dirtyBit =
+        w.dirty === null
+          ? '状态未知'
+          : w.dirty
+            ? `脏 (${w.stagedCount + w.unstagedCount + w.untrackedCount})`
+            : '干净';
+      lines.push(
+        `- \`${br}\`${w.isCurrent ? ' *(当前)*' : ''}${w.isMain ? ' *(主树)*' : ''} · \`${w.shortHead ?? '—'}\`${ab} · ${dirtyBit} · \`${w.path}\``,
+      );
+    }
+    lines.push('');
+  }
+
   // Recent Git commits
   if (opts.includeRecentCommits && commits.length > 0) {
     lines.push('## 最近提交历史');
@@ -241,6 +267,143 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
       lines.push(`- **[${g.severity.toUpperCase()}]** ${g.title}：${g.detail}`);
     }
     lines.push('');
+  }
+
+  return lines.join('\n').trim() + '\n';
+}
+
+export type GlobalHandoffDigestInput = {
+  summaries: WorkspaceSummary[];
+  attentionFeed: AttentionFeedItem[];
+  tasksByWorkspace: Map<string, TaskRecord[]>;
+  decisionsByWorkspace: Map<string, DecisionRecord[]>;
+  options?: GlobalDigestOptions;
+};
+
+const ATTENTION_KIND_LABEL: Record<AttentionFeedItem['kind'], string> = {
+  unresolved_fail: '未解反证',
+  check_error: '采集异常',
+  revisit_decision: '建议重审',
+  blocked_task: '阻塞任务',
+};
+
+/**
+ * Generates a cross-project daily standup / multi-repository Markdown handoff digest
+ * summarizing all workspaces, global attention items, active tasks, and revisit decisions.
+ */
+export function buildGlobalHandoffDigest(input: GlobalHandoffDigestInput): string {
+  const { summaries, attentionFeed, tasksByWorkspace, decisionsByWorkspace } = input;
+  const opts = {
+    includeCleanRepos: input.options?.includeCleanRepos ?? true,
+    includeDoneTasks: input.options?.includeDoneTasks ?? false,
+  };
+
+  const lines: string[] = [];
+  const now = new Date().toISOString();
+  const dirtyCount = summaries.filter((s) => s.workspace.lastWorktree?.dirty).length;
+  const activeTasks = summaries.reduce(
+    (sum, s) => sum + s.openTaskCount + s.inProgressTaskCount + s.blockedTaskCount,
+    0,
+  );
+  const revisitTotal = summaries.reduce((sum, s) => sum + s.revisitDecisionCount, 0);
+  const failTotal = summaries.reduce((sum, s) => sum + s.unresolvedFailCount, 0);
+
+  lines.push('# TraceDesk — 跨项目工程总览简报 (Global Engineering Digest)');
+  lines.push('');
+  lines.push(`- **生成时间**：${now}`);
+  lines.push(
+    `- **全局概览**：已接入项目 ${summaries.length} · 有未提交变更 ${dirtyCount} · 活跃任务 ${activeTasks} · 待重审决策 ${revisitTotal} · 未解决反证 ${failTotal}`,
+  );
+  lines.push('');
+
+  if (summaries.length === 0) {
+    lines.push('当前工作台尚未接入本地项目。');
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  lines.push('## 跨项目优先待处理清单');
+  lines.push('');
+  if (attentionFeed.length === 0) {
+    lines.push('- 当前所有项目无未解反证、待重审决策、阻塞任务或采集异常。');
+  } else {
+    for (const item of attentionFeed) {
+      lines.push(
+        `- **[${ATTENTION_KIND_LABEL[item.kind]} · ${item.workspaceLabel}]** ${item.title} — ${item.detail}`,
+      );
+    }
+  }
+  lines.push('');
+
+  lines.push('## 全部项目状态矩阵');
+  lines.push('');
+  lines.push('| 项目 | 分支 / HEAD | 工作副本 | 活跃任务 | 待重审 | 未解反证 | 文档清单 |');
+  lines.push('| --- | --- | --- | ---: | ---: | ---: | --- |');
+  for (const s of summaries) {
+    const ws = s.workspace;
+    const wt = s.latestSnapshot?.worktree ?? ws.lastWorktree;
+    const branchCol = wt?.isGitRepo
+      ? `\`${wt.detached ? 'detached' : wt.branch ?? 'unborn'}\` @ \`${wt.head ? wt.head.slice(0, 7) : '—'}\``
+      : '纯文件';
+    const dirtyCol = !wt?.isGitRepo
+      ? '—'
+      : wt.dirty
+        ? `脏 (${wt.stagedCount + wt.unstagedCount + wt.untrackedCount + wt.conflictedCount})`
+        : '干净';
+    const tasksCol = s.openTaskCount + s.inProgressTaskCount + s.blockedTaskCount;
+    const checkCol = s.latestSnapshot
+      ? `${s.latestSnapshot.overview.checklistDone}/${s.latestSnapshot.overview.checklistTotal}`
+      : '—';
+    const pinPrefix = ws.pinned ? '★ ' : '';
+    lines.push(
+      `| ${pinPrefix}${ws.label} | ${branchCol} | ${dirtyCol} | ${tasksCol} | ${s.revisitDecisionCount} | ${s.unresolvedFailCount} | ${checkCol} |`,
+    );
+  }
+  lines.push('');
+
+  const detailSummaries = opts.includeCleanRepos
+    ? summaries
+    : summaries.filter(
+        (s) =>
+          s.needsAttention ||
+          Boolean(s.workspace.lastWorktree?.dirty) ||
+          s.openTaskCount + s.inProgressTaskCount + s.blockedTaskCount > 0,
+      );
+
+  if (detailSummaries.length > 0) {
+    lines.push('## 分项目进展与待办摘要');
+    lines.push('');
+    for (const s of detailSummaries) {
+      const ws = s.workspace;
+      const tasks = (tasksByWorkspace.get(ws.workspaceId) ?? []).filter(
+        (t) =>
+          t.status === 'blocked' ||
+          t.status === 'in_progress' ||
+          t.status === 'open' ||
+          (opts.includeDoneTasks && t.status === 'done'),
+      );
+      const revisits = (decisionsByWorkspace.get(ws.workspaceId) ?? []).filter(
+        (d) => d.status === 'needs_revisit',
+      );
+      lines.push(`### ${ws.label} (\`${ws.rootPath}\`)`);
+      lines.push('');
+      if (revisits.length > 0) {
+        for (const d of revisits) {
+          lines.push(`- **[待重审决策]** ${d.title}${d.revisitReason ? ` — ${d.revisitReason}` : ''}`);
+        }
+      }
+      if (tasks.length > 0) {
+        for (const t of tasks.slice(0, 8)) {
+          lines.push(`- **[${TASK_STATUS_LABEL[t.status]}]** ${t.title}`);
+        }
+        if (tasks.length > 8) {
+          lines.push(`- *（另有 ${tasks.length - 8} 项任务，详见单项目简报）*`);
+        }
+      } else if (revisits.length === 0) {
+        lines.push('- 无待处理任务或待重审决策。');
+      }
+      lines.push('');
+    }
   }
 
   return lines.join('\n').trim() + '\n';

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import { buildProjectHandoffBrief } from '../dist/core/handoff-export.js';
+import { buildGlobalHandoffDigest, buildProjectHandoffBrief } from '../dist/core/handoff-export.js';
 import { readProjectScopeDoubleCheck } from '../dist/core/project-scope.js';
 import { WorkspaceReconciler } from '../dist/core/reconciler.js';
 import { TraceDeskStore } from '../dist/core/store.js';
@@ -551,6 +551,60 @@ describe('SQLite v4 store, legacy migration, engineering memory & backups', () =
       assert.ok(decHits.some((h) => h.kind === 'decision' && h.itemId === dec.decisionId && h.severity === 'warn'));
       const taskHits = store.searchGlobal('ico buffer', 20);
       assert.ok(taskHits.some((h) => h.kind === 'task' && h.itemId === taskBlocked.taskId));
+
+      // 6. Batch checklist import deduplicates by (sourceFile, sourceLine) and title
+      const batch1 = store.importChecklistTasks({
+        workspaceId: wsA.workspaceId,
+        items: [
+          { title: 'Add CSP check', sourceFile: 'docs/arch.md', sourceLine: 10 },
+          { title: 'Add CSP check', sourceFile: 'docs/arch.md', sourceLine: 12 },
+          { title: 'Verify fuses', sourceFile: 'docs/arch.md', sourceLine: 15 },
+        ],
+      });
+      assert.equal(batch1.created.length, 2);
+      assert.equal(batch1.skippedCount, 1);
+      const batch2 = store.importChecklistTasks({
+        workspaceId: wsA.workspaceId,
+        items: [
+          { title: 'Renamed at same line', sourceFile: 'docs/arch.md', sourceLine: 10 },
+          { title: 'verify fuses', sourceFile: 'docs/arch.md', sourceLine: 99 },
+          { title: 'New fresh task', sourceFile: 'docs/arch.md', sourceLine: 20 },
+        ],
+      });
+      assert.equal(batch2.created.length, 1);
+      assert.equal(batch2.skippedCount, 2);
+
+      // 7. Follow-up PASS run with resolvesRunId links original fail WITHOUT altering original counterexample
+      const passFollowup = store.createRun({
+        workspaceId: wsB.workspaceId,
+        title: 'Re-verify WAL recovery after fix',
+        verdict: 'pass',
+        command: 'npm test',
+        conclusion: 'Passed after switching to DELETE/FULL mode',
+        isCounterexample: false,
+        resolvesRunId: runFail.runId,
+      });
+      const runsAfter = store.listRuns(wsB.workspaceId);
+      const origFail = runsAfter.find((r) => r.runId === runFail.runId);
+      assert.ok(origFail);
+      assert.equal(origFail.verdict, 'fail');
+      assert.equal(origFail.isCounterexample, true);
+      assert.equal(origFail.conclusion, 'WAL sidecar failed checksum after crash');
+      assert.equal(origFail.resolvedByRunId, passFollowup.runId);
+
+      // 8. Global multi-project handoff digest aggregates all workspaces & attention items
+      const summaries = store.buildWorkspaceSummaries();
+      const digest = buildGlobalHandoffDigest({
+        summaries,
+        attentionFeed: store.listAttentionFeed(20),
+        tasksByWorkspace: new Map(summaries.map((s) => [s.workspace.workspaceId, store.listTasks(s.workspace.workspaceId)])),
+        decisionsByWorkspace: new Map(summaries.map((s) => [s.workspace.workspaceId, store.listDecisions(s.workspace.workspaceId)])),
+      });
+      assert.match(digest, /# TraceDesk — 跨项目工程总览简报/);
+      assert.match(digest, /AlphaCore/);
+      assert.match(digest, /BetaTool/);
+      assert.match(digest, /Lexical Git Config Scanner/);
+      assert.match(digest, /Unblock packaging icon/);
     } finally {
       reconciler.closeAll();
       store.close();

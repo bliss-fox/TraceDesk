@@ -17,6 +17,7 @@ import { isRegisteredWorktreeOfRepo } from '../core/worktree-git.js';
 import type {
   AppPreferences,
   DecisionStatus,
+  GlobalDigestOptions,
   HandoffExportOptions,
   ManualDocMapping,
   ProjectScopePreview,
@@ -58,6 +59,7 @@ const IPC_CHANNELS = [
   'tracedesk:createTask',
   'tracedesk:updateTask',
   'tracedesk:deleteTask',
+  'tracedesk:importChecklistTasks',
   'tracedesk:listDecisions',
   'tracedesk:createDecision',
   'tracedesk:updateDecision',
@@ -67,6 +69,7 @@ const IPC_CHANNELS = [
   'tracedesk:markRunResolved',
   'tracedesk:deleteRun',
   'tracedesk:buildHandoffBrief',
+  'tracedesk:buildGlobalHandoffDigest',
   'tracedesk:updatePreferences',
   'tracedesk:createBackup',
   'tracedesk:listBackups',
@@ -511,6 +514,10 @@ export function registerIpcHandlers(options: {
         typeof obj.resolvedByRunId === 'string' && obj.resolvedByRunId.trim()
           ? assertBoundedString(obj.resolvedByRunId, 'resolvedByRunId', 80)
           : null,
+      resolvesRunId:
+        typeof obj.resolvesRunId === 'string' && obj.resolvesRunId.trim()
+          ? assertBoundedString(obj.resolvesRunId, 'resolvesRunId', 80)
+          : null,
     });
   });
 
@@ -534,6 +541,23 @@ export function registerIpcHandlers(options: {
     }),
   );
 
+  handle('tracedesk:importChecklistTasks', (_e, raw: unknown) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_checklist_import_payload');
+    const obj = raw as Record<string, unknown>;
+    const workspaceId = assertWorkspaceId(obj.workspaceId);
+    if (!Array.isArray(obj.items)) throw new Error('invalid_checklist_items');
+    const items = obj.items.slice(0, 100).map((it) => {
+      if (!it || typeof it !== 'object') throw new Error('invalid_checklist_item');
+      const rec = it as Record<string, unknown>;
+      return {
+        title: assertBoundedString(rec.title, 'title', 200),
+        sourceFile: normalizeRelativePath(assertBoundedString(rec.sourceFile, 'sourceFile', 260)),
+        sourceLine: assertPositiveInt(rec.sourceLine, 'sourceLine'),
+      };
+    });
+    return worker.call('importChecklistTasks', { workspaceId, items });
+  });
+
   // Handoff brief
   handle('tracedesk:buildHandoffBrief', (_e, workspaceId: unknown, optionsArg?: unknown) => {
     const opts = (optionsArg && typeof optionsArg === 'object' ? optionsArg : {}) as HandoffExportOptions;
@@ -542,6 +566,16 @@ export function registerIpcHandlers(options: {
       options: {
         includeRecentCommits: opts.includeRecentCommits !== false,
         includeResolvedRuns: opts.includeResolvedRuns !== false,
+        includeDoneTasks: Boolean(opts.includeDoneTasks),
+      },
+    });
+  });
+
+  handle('tracedesk:buildGlobalHandoffDigest', (_e, optionsArg?: unknown) => {
+    const opts = (optionsArg && typeof optionsArg === 'object' ? optionsArg : {}) as GlobalDigestOptions;
+    return worker.call('buildGlobalHandoffDigest', {
+      options: {
+        includeCleanRepos: opts.includeCleanRepos !== false,
         includeDoneTasks: Boolean(opts.includeDoneTasks),
       },
     });

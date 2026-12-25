@@ -13,7 +13,7 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import { isPathStrictlyInside } from '../core/scope.js';
-import type { AppStatePayload, WindowBoundsSetting } from '../core/types.js';
+import type { AppStatePayload, NavigateEventPayload, WindowBoundsSetting } from '../core/types.js';
 import type { WorkerChangeNotice } from '../worker/protocol.js';
 import { registerIpcHandlers } from './ipc.js';
 import { buildTrayIconPng, type TrayVisualTone } from './tray-icon.js';
@@ -66,6 +66,7 @@ let currentTrayTooltip = 'TraceDesk · 启动中';
 let isQuitting = false;
 let workerHost: WorkerHost | null = null;
 let saveBoundsTimer: NodeJS.Timeout | undefined;
+let pendingNavigate: NavigateEventPayload | null = null;
 
 const distRoot = resolve(__dirname, '..');
 const workerEntryPath = join(distRoot, 'worker', 'index.js');
@@ -115,6 +116,28 @@ function updateTrayPresentation(state: AppStatePayload): void {
   tray.setToolTip(currentTrayTooltip.slice(0, 127));
   tray.setImage(nativeImage.createFromBuffer(buildTrayIconPng(computeTrayTone(state))));
 
+  const workspaceSubmenu: MenuItemConstructorOptions[] = state.workspaces.slice(0, 12).map((s) => {
+    const ws = s.workspace;
+    const tag =
+      ws.lastCheckState === 'unknown' || s.unresolvedFailCount > 0
+        ? '[!]'
+        : s.revisitDecisionCount > 0 || s.blockedTaskCount > 0
+          ? '[*]'
+          : ws.pinned
+            ? '[★]'
+            : '   ';
+    const targetTab: NavigateEventPayload['targetTab'] =
+      s.revisitDecisionCount > 0 || s.unresolvedFailCount > 0
+        ? 'memory'
+        : s.blockedTaskCount > 0
+          ? 'tasks'
+          : 'overview';
+    return {
+      label: `${tag} ${ws.label}`.trim(),
+      click: () => void openAndNavigate({ workspaceId: ws.workspaceId, targetTab }),
+    };
+  });
+
   const menuItems: MenuItemConstructorOptions[] = [
     { label: `TraceDesk (${state.runtime.appVersion})`, enabled: false },
     { label: `已接入项目：${total} · 待关注：${attentionCount}`, enabled: false },
@@ -123,6 +146,13 @@ function updateTrayPresentation(state: AppStatePayload): void {
       label: mainWindow && !mainWindow.isDestroyed() ? '聚焦工作台窗口' : '打开工作台窗口',
       click: () => void openMainWindow(),
     },
+    {
+      label: '多项目总览首页',
+      click: () => void openAndNavigate({ workspaceId: null }),
+    },
+    ...(workspaceSubmenu.length > 0
+      ? [{ label: '快速切换项目', submenu: workspaceSubmenu } as MenuItemConstructorOptions]
+      : []),
     {
       label: '立即刷新全部项目',
       enabled: state.runtime.workerState === 'ready' && total > 0,
@@ -149,14 +179,31 @@ function maybeNotifyChange(notice: WorkerChangeNotice): void {
       : `TraceDesk · ${notice.workspaceLabel} 检测到变更`;
   const body =
     notice.decisionsFlaggedForRevisit > 0
-      ? `${notice.decisionsFlaggedForRevisit} 条工程决策的关联文件已更新，点击查看差异并重审。`
-      : '已记录新的项目快照，点击查看逐行差异。';
+      ? `${notice.decisionsFlaggedForRevisit} 条工程决策的关联文件已更新，点击直达决策重审。`
+      : '已记录新的项目快照，点击直达逐行差异。';
 
   const n = new Notification({ title, body });
   n.on('click', () => {
-    void openMainWindow();
+    void openAndNavigate({
+      workspaceId: notice.workspaceId,
+      targetTab: notice.decisionsFlaggedForRevisit > 0 ? 'memory' : 'diff',
+    });
   });
   n.show();
+}
+
+async function openAndNavigate(payload: NavigateEventPayload): Promise<void> {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    await openMainWindow();
+    try {
+      mainWindow.webContents.send('tracedesk:navigate', payload);
+    } catch {
+      // window closing
+    }
+    return;
+  }
+  pendingNavigate = payload;
+  await openMainWindow();
 }
 
 function broadcastState(state: AppStatePayload, _reason: string, changeNotice?: WorkerChangeNotice): void {
@@ -272,6 +319,15 @@ async function openMainWindow(): Promise<BrowserWindow> {
   win.show();
   if (workerHost) {
     win.webContents.send('tracedesk:stateUpdated', workerHost.getCachedState());
+  }
+  if (pendingNavigate) {
+    const nextNav = pendingNavigate;
+    pendingNavigate = null;
+    try {
+      win.webContents.send('tracedesk:navigate', nextNav);
+    } catch {
+      // ignore
+    }
   }
   return win;
 }

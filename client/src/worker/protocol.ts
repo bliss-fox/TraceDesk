@@ -8,6 +8,7 @@ import type {
   DecisionRecord,
   DecisionStatus,
   GitPatchView,
+  GlobalDigestOptions,
   GlobalSearchHit,
   HandoffExportOptions,
   ManualDocMapping,
@@ -174,6 +175,13 @@ export type WorkerMethodMap = {
     result: TaskRecord;
   };
   deleteTask: { params: { workspaceId: string; taskId: string }; result: { ok: boolean } };
+  importChecklistTasks: {
+    params: {
+      workspaceId: string;
+      items: Array<{ title: string; sourceFile: string; sourceLine: number }>;
+    };
+    result: { created: TaskRecord[]; skippedCount: number };
+  };
 
   listDecisions: { params: { workspaceId: string }; result: DecisionRecord[] };
   createDecision: {
@@ -220,6 +228,7 @@ export type WorkerMethodMap = {
       isCounterexample?: boolean;
       relatedDecisionId?: string | null;
       resolvedByRunId?: string | null;
+      resolvesRunId?: string | null;
     };
     result: VerificationRunRecord;
   };
@@ -231,6 +240,10 @@ export type WorkerMethodMap = {
 
   buildHandoffBrief: {
     params: { workspaceId: string; options?: HandoffExportOptions };
+    result: { markdown: string };
+  };
+  buildGlobalHandoffDigest: {
+    params: { options?: GlobalDigestOptions };
     result: { markdown: string };
   };
 

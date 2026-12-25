@@ -1,12 +1,11 @@
 import { existsSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { buildProjectHandoffBrief } from '../core/handoff-export.js';
+import { buildGlobalHandoffDigest, buildProjectHandoffBrief } from '../core/handoff-export.js';
 import { previewProjectScope } from '../core/project-scope.js';
 import { WorkspaceReconciler } from '../core/reconciler.js';
 import { TraceDeskStore } from '../core/store.js';
 import {
   inspectRepoGitOverview,
-  readBoundedCommitHistory,
   readBoundedCommitPatch,
   readBoundedDirtyFileDiff,
 } from '../core/worktree-git.js';
@@ -375,6 +374,13 @@ function dispatch<M extends WorkerMethod>(
       return { ok } as WorkerMethodMap[M]['result'];
     }
 
+    case 'importChecklistTasks': {
+      const p = params as WorkerMethodMap['importChecklistTasks']['params'];
+      const res = s.importChecklistTasks(p);
+      if (res.created.length > 0) emitStateChanged('tasks_batch_imported', p.workspaceId);
+      return res as WorkerMethodMap[M]['result'];
+    }
+
     case 'listDecisions': {
       const p = params as WorkerMethodMap['listDecisions']['params'];
       return s.listDecisions(p.workspaceId) as WorkerMethodMap[M]['result'];
@@ -442,18 +448,38 @@ function dispatch<M extends WorkerMethod>(
               afterSnapshotId: latestSnapshot.id,
             })
           : null;
+      const gitInfo = ws.projectScope.allowGit
+        ? inspectRepoGitOverview(ws.realRootPath, true, p.options?.includeRecentCommits === false ? 1 : 10)
+        : null;
       const commits =
-        ws.projectScope.allowGit && (p.options?.includeRecentCommits ?? true)
-          ? readBoundedCommitHistory(ws.realRootPath, 'HEAD', 10).commits
-          : [];
+        gitInfo && (p.options?.includeRecentCommits ?? true) ? gitInfo.commits : [];
       const markdown = buildProjectHandoffBrief({
         workspace: ws,
         latestSnapshot,
         recentDiff,
         commits,
+        worktrees: gitInfo?.worktrees,
         tasks: s.listTasks(p.workspaceId),
         decisions: s.listDecisions(p.workspaceId),
         runs: s.listRuns(p.workspaceId),
+        options: p.options,
+      });
+      return { markdown } as WorkerMethodMap[M]['result'];
+    }
+
+    case 'buildGlobalHandoffDigest': {
+      const p = params as WorkerMethodMap['buildGlobalHandoffDigest']['params'];
+      const summaries = s.buildWorkspaceSummaries();
+      const attentionFeed = s.listAttentionFeed(50);
+      const tasksByWorkspace = new Map(summaries.map((sm) => [sm.workspace.workspaceId, s.listTasks(sm.workspace.workspaceId)]));
+      const decisionsByWorkspace = new Map(
+        summaries.map((sm) => [sm.workspace.workspaceId, s.listDecisions(sm.workspace.workspaceId)]),
+      );
+      const markdown = buildGlobalHandoffDigest({
+        summaries,
+        attentionFeed,
+        tasksByWorkspace,
+        decisionsByWorkspace,
         options: p.options,
       });
       return { markdown } as WorkerMethodMap[M]['result'];

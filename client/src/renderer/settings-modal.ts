@@ -1,6 +1,7 @@
 import type {
   AppPreferences,
   BackupListItem,
+  GlobalDigestOptions,
   HandoffExportOptions,
   ProjectEvidenceView,
   ProjectScopePreview,
@@ -301,7 +302,9 @@ export async function openHandoffModal(
   onError: (message: string) => void,
 ): Promise<void> {
   const dlg = document.getElementById('handoffDialog') as HTMLDialogElement;
+  const titleEl = document.getElementById('handoffTitle')!;
   const body = document.getElementById('handoffBody')!;
+  titleEl.textContent = `导出工程交接简报 · ${projectLabel}`;
 
   let currentMarkdown = '';
   const render = async (opts: HandoffExportOptions) => {
@@ -354,8 +357,70 @@ export async function openHandoffModal(
     });
   };
 
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
   await render({ includeRecentCommits: true, includeResolvedRuns: true, includeDoneTasks: false });
+}
+
+export async function openGlobalDigestModal(
+  fetchMarkdown: (opts: GlobalDigestOptions) => Promise<string>,
+  onCopy: (text: string) => Promise<void>,
+  onExport: (defaultFileName: string, content: string) => Promise<void>,
+  onError: (message: string) => void,
+): Promise<void> {
+  const dlg = document.getElementById('handoffDialog') as HTMLDialogElement;
+  const titleEl = document.getElementById('handoffTitle')!;
+  const body = document.getElementById('handoffBody')!;
+  titleEl.textContent = '导出跨项目工程总览简报 (Global Digest)';
+
+  let currentMarkdown = '';
+  const render = async (opts: GlobalDigestOptions) => {
+    body.innerHTML = '<p class="small muted">正在汇总全部项目生成跨项目简报…</p>';
+    try {
+      currentMarkdown = await fetchMarkdown(opts);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      body.innerHTML = `<div class="banner error banner-flush">生成跨项目简报失败：${esc(msg)}</div>`;
+      onError(msg);
+      return;
+    }
+    const defaultName = `tracedesk-global-digest-${new Date().toISOString().slice(0, 10)}.md`;
+
+    body.innerHTML = `
+      <div class="stack">
+        <div class="between">
+          <div class="row small">
+            <label class="check-row"><input id="gdClean" type="checkbox" ${opts.includeCleanRepos !== false ? 'checked' : ''}> 包含干净且无待办的项目明细</label>
+            <label class="check-row"><input id="gdDone" type="checkbox" ${opts.includeDoneTasks ? 'checked' : ''}> 包含已完成任务</label>
+          </div>
+          <div class="row">
+            <button id="btnCopyHandoff" type="button" class="btn primary">一键复制到剪贴板</button>
+            <button id="btnExportHandoff" type="button" class="btn quiet">导出为 .md 文件</button>
+          </div>
+        </div>
+        <pre class="code-box code-box-tall">${esc(currentMarkdown)}</pre>
+      </div>
+    `;
+
+    const reload = () => {
+      void render({
+        includeCleanRepos: (body.querySelector('#gdClean') as HTMLInputElement).checked,
+        includeDoneTasks: (body.querySelector('#gdDone') as HTMLInputElement).checked,
+      });
+    };
+    body.querySelector('#gdClean')?.addEventListener('change', reload);
+    body.querySelector('#gdDone')?.addEventListener('change', reload);
+    body.querySelector('#btnCopyHandoff')?.addEventListener('click', () => {
+      void onCopy(currentMarkdown).catch((err) => onError(err instanceof Error ? err.message : String(err)));
+    });
+    body.querySelector('#btnExportHandoff')?.addEventListener('click', () => {
+      void onExport(defaultName, currentMarkdown).catch((err) =>
+        onError(err instanceof Error ? err.message : String(err)),
+      );
+    });
+  };
+
+  if (!dlg.open) dlg.showModal();
+  await render({ includeCleanRepos: true, includeDoneTasks: false });
 }
 
 export function openEvidenceModal(

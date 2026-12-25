@@ -1,5 +1,12 @@
-import type { FileTextDiff, ProjectSnapshot, SnapshotDiffResult } from '../shared/types.js';
-import { esc, fmtTime, shortHash } from './shared.js';
+import type {
+  CollectionCheck,
+  DecisionRecord,
+  FileTextDiff,
+  ProjectSnapshot,
+  SnapshotDiffResult,
+  VerificationRunRecord,
+} from '../shared/types.js';
+import { DECISION_STATUS_LABELS, esc, fmtTime, shortHash, VERDICT_LABELS } from './shared.js';
 
 export type DiffViewState = {
   beforeId: number | null;
@@ -9,10 +16,17 @@ export type DiffViewState = {
   fileFilter?: string;
 };
 
+export type DiffTimelineData = {
+  checks: CollectionCheck[];
+  decisions: DecisionRecord[];
+  runs: VerificationRunRecord[];
+};
+
 export type DiffTabHandlers = {
   onSelectCompare: (beforeId: number | null, afterId: number | null, compareLive: boolean) => void;
   onCopyDiff?: (text: string) => void;
   onFilterChange?: (query: string) => void;
+  onJumpToMemoryItem?: (itemId: string) => void;
 };
 
 function serializeSnapshotDiff(diff: SnapshotDiffResult, files: FileTextDiff[]): string {
@@ -43,15 +57,170 @@ export function renderDiffTab(
   container: HTMLElement,
   snapshots: ProjectSnapshot[],
   state: DiffViewState,
+  timeline: DiffTimelineData,
   handlers: DiffTabHandlers,
 ): void {
+  const unknownChecks = timeline.checks.filter((c) => c.state !== 'readable');
+  const timelineHtml = (() => {
+    type TimelineEntry = {
+      group: 'snapshot' | 'memory' | 'check_error';
+      time: string;
+      badge: string;
+      tone: string;
+      title: string;
+      detail: string;
+      actionHtml: string;
+    };
+    const entries: TimelineEntry[] = [];
+
+    for (let i = 0; i < snapshots.length; i++) {
+      const s = snapshots[i];
+      const prev = i > 0 ? snapshots[i - 1] : null;
+      const headLabel = s.worktree.isGitRepo
+        ? `${s.worktree.branch ?? 'detached'} @ ${shortHash(s.worktree.head)}`
+        : '纯文件快照';
+      entries.push({
+        group: 'snapshot',
+        time: s.createdAt,
+        badge: `快照 #${s.id}`,
+        tone: 'blue',
+        title: `${headLabel} · 捕获 ${s.overview.docs.length} 份文档`,
+        detail: `触发：${s.via} · 复选框 ${s.overview.checklistDone}/${s.overview.checklistTotal}${s.worktree.dirty ? ` · 脏文件 ${s.worktree.dirtyFiles.length}` : ''}`,
+        actionHtml: `<button type="button" class="btn quiet btn-sm" data-tl-diff-before="${prev ? prev.id : ''}" data-tl-diff-after="${s.id}">对比此快照</button>`,
+      });
+    }
+
+    for (const d of timeline.decisions) {
+      const [label, tone] = DECISION_STATUS_LABELS[d.status];
+      entries.push({
+        group: 'memory',
+        time: d.updatedAt,
+        badge: `决策 · ${label}`,
+        tone,
+        title: d.title,
+        detail: d.revisitReason || d.rationale.slice(0, 110),
+        actionHtml: handlers.onJumpToMemoryItem
+          ? `<button type="button" class="btn quiet btn-sm" data-tl-mem="${esc(d.decisionId)}">定位决策</button>`
+          : '',
+      });
+    }
+
+    for (const r of timeline.runs) {
+      const [label, tone] = VERDICT_LABELS[r.verdict];
+      entries.push({
+        group: 'memory',
+        time: r.createdAt,
+        badge: `验证 · ${label}`,
+        tone,
+        title: r.title,
+        detail: r.conclusion || r.command || (r.resolvedByRunId ? '已关联后续通过记录' : '已登记运行记录'),
+        actionHtml: handlers.onJumpToMemoryItem
+          ? `<button type="button" class="btn quiet btn-sm" data-tl-mem="${esc(r.runId)}">定位验证</button>`
+          : '',
+      });
+    }
+
+    for (const c of unknownChecks) {
+      entries.push({
+        group: 'check_error',
+        time: c.checkedAt,
+        badge: '核对异常',
+        tone: 'red',
+        title: `读取失败 (${c.via})`,
+        detail: c.reason || '未知读取错误',
+        actionHtml: '',
+      });
+    }
+
+    entries.sort((a, b) => b.time.localeCompare(a.time));
+    const shown = entries.slice(0, 40);
+    const checkSummary = `核对记录 ${timeline.checks.length} 次（异常 ${unknownChecks.length} 次）`;
+
+    return `
+      <div class="panel mt-md">
+        <div class="toolbar-row">
+          <div>
+            <h3>项目活动时间线与核对诊断</h3>
+            <p class="xs muted mt-xs">${esc(checkSummary)} · 统一按时间倒序汇总快照、工程决策、验证反证与读取异常。</p>
+          </div>
+          <div class="filter-pills">
+            <button type="button" class="filter-pill active" data-tl-filter="all">全部 (${shown.length})</button>
+            <button type="button" class="filter-pill" data-tl-filter="snapshot">快照 (${snapshots.length})</button>
+            <button type="button" class="filter-pill" data-tl-filter="memory">决策与验证 (${timeline.decisions.length + timeline.runs.length})</button>
+            <button type="button" class="filter-pill" data-tl-filter="check_error">核对异常 (${unknownChecks.length})</button>
+          </div>
+        </div>
+        ${
+          shown.length === 0
+            ? '<p class="small muted mt-sm">暂无活动记录。</p>'
+            : `
+              <div class="timeline-list">
+                ${shown
+                  .map(
+                    (e) => `
+                      <div class="timeline-row" data-tl-group="${e.group}">
+                        <div>
+                          <div class="row">
+                            <span class="pill ${e.tone}">${esc(e.badge)}</span>
+                            <strong>${esc(e.title)}</strong>
+                            <span class="xs muted mono">${esc(fmtTime(e.time))}</span>
+                          </div>
+                          ${e.detail ? `<div class="small muted mt-xs">${esc(e.detail)}</div>` : ''}
+                        </div>
+                        <div class="row">${e.actionHtml}</div>
+                      </div>
+                    `,
+                  )
+                  .join('')}
+              </div>
+              <p id="tlFilterEmpty" class="small muted mt-sm hidden">该分类下暂无活动记录。</p>
+            `
+        }
+      </div>
+    `;
+  })();
+
+  const wireTimelineEvents = () => {
+    const emptyEl = container.querySelector('#tlFilterEmpty');
+    for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-tl-filter]')) {
+      btn.addEventListener('click', () => {
+        const group = btn.dataset.tlFilter!;
+        for (const b of container.querySelectorAll<HTMLButtonElement>('[data-tl-filter]')) {
+          b.classList.toggle('active', b === btn);
+        }
+        let visible = 0;
+        for (const row of container.querySelectorAll<HTMLElement>('[data-tl-group]')) {
+          const show = group === 'all' || row.dataset.tlGroup === group;
+          row.classList.toggle('hidden', !show);
+          if (show) visible++;
+        }
+        emptyEl?.classList.toggle('hidden', visible > 0);
+      });
+    }
+    for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-tl-diff-after]')) {
+      btn.addEventListener('click', () => {
+        const bStr = btn.dataset.tlDiffBefore;
+        const aId = Number(btn.dataset.tlDiffAfter);
+        handlers.onSelectCompare(bStr ? Number(bStr) : null, aId, false);
+        container.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+    for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-tl-mem]')) {
+      btn.addEventListener('click', () => {
+        handlers.onJumpToMemoryItem?.(btn.dataset.tlMem!);
+      });
+    }
+  };
+
   if (snapshots.length === 0) {
     container.innerHTML = `
       <div class="panel">
         <h3>快照与逐行差异</h3>
         <p class="small muted mt-sm">尚未生成项目快照。点击顶部「立即刷新」生成首份快照即可开始对比。</p>
       </div>
+      ${timelineHtml}
     `;
+    wireTimelineEvents();
     return;
   }
 
@@ -198,7 +367,10 @@ export function renderDiffTab(
       </div>
     </div>
     ${summaryHtml}
+    ${timelineHtml}
   `;
+
+  wireTimelineEvents();
 
   const trigger = () => {
     const bVal = (container.querySelector('#selDiffBefore') as HTMLSelectElement).value;

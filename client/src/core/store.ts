@@ -1547,6 +1547,63 @@ export class TraceDeskStore {
     return Number(res.changes) > 0;
   }
 
+  /**
+   * Batch-imports unchecked Markdown checklist items as tasks while skipping any item already
+   * tracked by (sourceFile, sourceLine) or matching title among non-archived tasks.
+   */
+  importChecklistTasks(input: {
+    workspaceId: string;
+    items: Array<{ title: string; sourceFile: string; sourceLine: number }>;
+  }): { created: TaskRecord[]; skippedCount: number } {
+    const ws = this.getWorkspace(input.workspaceId);
+    if (!ws) throw new Error(`workspace_not_found:${input.workspaceId}`);
+    const existing = this.listTasks(input.workspaceId).filter((t) => t.status !== 'archived');
+    const seenLoc = new Set<string>();
+    const seenTitles = new Set<string>();
+    for (const t of existing) {
+      if (t.sourceFile && t.sourceLine !== null) {
+        seenLoc.add(`${t.sourceFile}#${t.sourceLine}`);
+      }
+      seenTitles.add(t.title.trim().toLowerCase());
+    }
+
+    const wt = ws.lastWorktree;
+    const created: TaskRecord[] = [];
+    let skippedCount = 0;
+
+    for (const rawItem of input.items.slice(0, 100)) {
+      const title = rawItem.title.trim().slice(0, 200);
+      if (!title) {
+        skippedCount++;
+        continue;
+      }
+      const sourceFile = normalizeRelativePath(rawItem.sourceFile);
+      const sourceLine = Number.isInteger(rawItem.sourceLine) && rawItem.sourceLine > 0 ? rawItem.sourceLine : 1;
+      const locKey = `${sourceFile}#${sourceLine}`;
+      const titleKey = title.toLowerCase();
+      if (seenLoc.has(locKey) || seenTitles.has(titleKey)) {
+        skippedCount++;
+        continue;
+      }
+      seenLoc.add(locKey);
+      seenTitles.add(titleKey);
+      created.push(
+        this.createTask({
+          workspaceId: input.workspaceId,
+          title,
+          status: 'open',
+          priority: 'normal',
+          branchName: wt?.branch ?? null,
+          commitOid: wt?.head ?? null,
+          sourceFile,
+          sourceLine,
+        }),
+      );
+    }
+
+    return { created, skippedCount };
+  }
+
   // ── Engineering Decisions ───────────────────────────────────────────────────
 
   private mapDecision(row: Record<string, unknown>): DecisionRecord {
@@ -1757,6 +1814,7 @@ export class TraceDeskStore {
     isCounterexample?: boolean;
     relatedDecisionId?: string | null;
     resolvedByRunId?: string | null;
+    resolvesRunId?: string | null;
   }): VerificationRunRecord {
     const ws = this.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`workspace_not_found:${input.workspaceId}`);
@@ -1790,6 +1848,18 @@ export class TraceDeskStore {
         input.resolvedByRunId || null,
         now,
       );
+
+    // If this follow-up PASS run resolves a prior failed counterexample, link it WITHOUT altering the original failure.
+    if (input.resolvesRunId && input.verdict === 'pass') {
+      const target = this.db
+        .prepare('SELECT run_id, verdict FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
+        .get(input.workspaceId, input.resolvesRunId) as { run_id: string; verdict: string } | undefined;
+      if (target && target.verdict === 'fail') {
+        this.db
+          .prepare('UPDATE verification_runs SET resolved_by_run_id = ? WHERE workspace_id = ? AND run_id = ?')
+          .run(runId, input.workspaceId, target.run_id);
+      }
+    }
 
     return this.mapRun(
       this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(runId) as Record<string, unknown>,

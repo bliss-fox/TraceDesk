@@ -1,5 +1,6 @@
 import type {
   AppStatePayload,
+  CollectionCheck,
   DecisionRecord,
   ProjectScopePreview,
   ProjectSnapshot,
@@ -17,6 +18,7 @@ import { renderOverviewTab, renderScopeTab } from './overview-view.js';
 import {
   openAddProjectModal,
   openEvidenceModal,
+  openGlobalDigestModal,
   openHandoffModal,
   openSettingsModal,
 } from './settings-modal.js';
@@ -41,6 +43,7 @@ let memoryFilters: MemoryFilterState = {
 let commitLimit = 40;
 
 let cachedSnapshots: ProjectSnapshot[] = [];
+let cachedChecks: CollectionCheck[] = [];
 let cachedGitOverview: RepoGitOverview | null = null;
 let cachedScopePreview: ProjectScopePreview | null = null;
 let cachedTasks: TaskRecord[] = [];
@@ -298,7 +301,7 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
   syncTabSelection();
 
   if (activeTab === 'overview') {
-    renderOverviewTab(document.getElementById('panel-overview')!, summary, cachedGitOverview, {
+    renderOverviewTab(document.getElementById('panel-overview')!, summary, cachedGitOverview, cachedTasks, {
       onCopyText: (text, label) => void copyWithToast(text, label),
       onOpenExplorer: (opts) =>
         void runAction(async () => {
@@ -339,6 +342,15 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
           showBanner('ok', `已将文档项转入跟踪任务：${item.title}`);
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
+      onBatchImportChecklists: (items) =>
+        void runAction(async () => {
+          const res = await api.importChecklistTasks({ workspaceId: ws.workspaceId, items });
+          showBanner(
+            'ok',
+            `已批量转入 ${res.created.length} 项文档任务${res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项已存在任务）` : ''}。`,
+          );
+          await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
+        }),
       onLoadMoreCommits: () =>
         void runAction(async () => {
           commitLimit = Math.min(200, commitLimit + 40);
@@ -349,26 +361,38 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
       onInspectCommit: (oid) => void openCommitDiffFlow(ws.workspaceId, oid),
     });
   } else if (activeTab === 'diff') {
-    renderDiffTab(document.getElementById('panel-diff')!, cachedSnapshots, diffState, {
-      onSelectCompare: (beforeId, afterId, compareLive) =>
-        void runAction(async () => {
-          diffUserCustomized = true;
-          diffState = { beforeId, afterId, compareLive, result: null, fileFilter: diffState.fileFilter };
+    renderDiffTab(
+      document.getElementById('panel-diff')!,
+      cachedSnapshots,
+      diffState,
+      { checks: cachedChecks, decisions: cachedDecisions, runs: cachedRuns },
+      {
+        onSelectCompare: (beforeId, afterId, compareLive) =>
+          void runAction(async () => {
+            diffUserCustomized = true;
+            diffState = { beforeId, afterId, compareLive, result: null, fileFilter: diffState.fileFilter };
+            renderActiveProjectTab(summary);
+            const result = await api.diffSnapshots({
+              workspaceId: ws.workspaceId,
+              beforeSnapshotId: beforeId,
+              afterSnapshotId: afterId,
+              compareLive,
+            });
+            diffState = { beforeId, afterId, compareLive, result, fileFilter: diffState.fileFilter };
+            renderActiveProjectTab(summary);
+          }),
+        onCopyDiff: (text) => void copyWithToast(text, '快照差异'),
+        onFilterChange: (q) => {
+          diffState = { ...diffState, fileFilter: q };
+        },
+        onJumpToMemoryItem: (itemId) => {
+          activeTab = 'memory';
+          memoryFilters = { decisionStatus: 'all', decisionQuery: '', runFilter: 'all', runQuery: '' };
           renderActiveProjectTab(summary);
-          const result = await api.diffSnapshots({
-            workspaceId: ws.workspaceId,
-            beforeSnapshotId: beforeId,
-            afterSnapshotId: afterId,
-            compareLive,
-          });
-          diffState = { beforeId, afterId, compareLive, result, fileFilter: diffState.fileFilter };
-          renderActiveProjectTab(summary);
-        }),
-      onCopyDiff: (text) => void copyWithToast(text, '快照差异'),
-      onFilterChange: (q) => {
-        diffState = { ...diffState, fileFilter: q };
+          highlightItemCard(itemId);
+        },
       },
-    });
+    );
   } else if (activeTab === 'tasks') {
     renderTasksTab(document.getElementById('panel-tasks')!, summary, cachedTasks, taskStatusFilter, taskSearchQuery, {
       onCreateTask: (input) =>
@@ -438,7 +462,12 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
       onCreateRun: (input) =>
         void runAction(async () => {
           await api.createRun({ workspaceId: ws.workspaceId, ...input });
-          showBanner('ok', `已登记验证记录：${input.title}`);
+          showBanner(
+            'ok',
+            input.resolvesRunId && input.verdict === 'pass'
+              ? `已登记后续通过验证并关联原失败反证：${input.title}`
+              : `已登记验证记录：${input.title}`,
+          );
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
       onMarkRunResolved: (runId, resolvedByRunId) =>
@@ -513,6 +542,18 @@ function renderAll(options: { preserveActiveForm?: boolean } = {}): void {
           } else {
             showBanner('ok', '已完成全部项目刷新。');
           }
+        }),
+      onExportGlobalDigest: () =>
+        void runAction(async () => {
+          await openGlobalDigestModal(
+            async (opts) => (await api.buildGlobalHandoffDigest(opts)).markdown,
+            async (text) => copyWithToast(text, '跨项目总览简报 Markdown'),
+            async (fileName, content) => {
+              const res = await api.exportMarkdown({ defaultFileName: fileName, content });
+              if (!res.canceled) showBanner('ok', `已导出跨项目总览简报：${res.filePath}`);
+            },
+            (msg) => showBanner('error', msg),
+          );
         }),
       onSelectWorkspace: (id) => void selectWorkspace(id),
       onOpenAttentionItem: (item) =>
@@ -653,6 +694,7 @@ async function navigateToTarget(target: {
     selectedWorkspaceId = target.workspaceId;
     commitLimit = 40;
     cachedSnapshots = [];
+    cachedChecks = [];
     cachedGitOverview = null;
     cachedScopePreview = null;
     cachedTasks = [];
@@ -780,8 +822,9 @@ async function loadWorkspaceDetails(
   const includeDiff = options.includeDiff ?? (activeTab === 'diff' || !diffState.result);
   const mySeq = ++detailsLoadSeq;
 
-  const [snapshots, tasks, decisions, runs, gitOverview] = await Promise.all([
+  const [snapshots, checks, tasks, decisions, runs, gitOverview] = await Promise.all([
     api.listSnapshots(workspaceId),
+    api.listChecks(workspaceId),
     api.listTasks(workspaceId),
     api.listDecisions(workspaceId),
     api.listRuns(workspaceId),
@@ -790,6 +833,7 @@ async function loadWorkspaceDetails(
   if (selectedWorkspaceId !== workspaceId || mySeq !== detailsLoadSeq) return false;
 
   cachedSnapshots = snapshots;
+  cachedChecks = checks;
   cachedTasks = tasks;
   cachedDecisions = decisions;
   cachedRuns = runs;
@@ -840,6 +884,7 @@ async function selectWorkspace(workspaceId: string): Promise<void> {
   activeTab = 'overview';
   commitLimit = 40;
   cachedSnapshots = [];
+  cachedChecks = [];
   cachedGitOverview = null;
   cachedScopePreview = null;
   cachedTasks = [];
@@ -1023,19 +1068,44 @@ function wireEvents(): void {
     void activateTab(tabButtons[nextIdx]);
   });
 
-  // Global keyboard shortcuts: Ctrl+K global search, Ctrl+R refresh, Esc clear sidebar filter
+  // Global keyboard shortcuts: Ctrl+K global search, Ctrl+R refresh, Ctrl+0 dashboard, Ctrl+1..5 tabs, Esc clear filter
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openGlobalSearchFlow();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
+    } else if (mod && e.key.toLowerCase() === 'r') {
       e.preventDefault();
       void refreshCurrentWorkspace();
+    } else if (mod && e.key === '0') {
+      e.preventDefault();
+      selectedWorkspaceId = null;
+      renderAll();
+    } else if (mod && ['1', '2', '3', '4', '5'].includes(e.key) && selectedWorkspaceId) {
+      const idx = Number(e.key) - 1;
+      const targetBtn = tabButtons[idx];
+      if (targetBtn) {
+        e.preventDefault();
+        void activateTab(targetBtn);
+      }
     } else if (e.key === 'Escape' && document.activeElement === searchInput && searchInput.value) {
       searchInput.value = '';
       sidebarSearchQuery = '';
       renderSidebar();
     }
+  });
+
+  api.onNavigate((payload) => {
+    if (!payload.workspaceId) {
+      selectedWorkspaceId = null;
+      renderAll();
+      return;
+    }
+    void navigateToTarget({
+      workspaceId: payload.workspaceId,
+      targetTab: payload.targetTab ?? 'overview',
+      itemId: payload.itemId,
+    });
   });
 
   api.onStateUpdated((nextState) => {

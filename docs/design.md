@@ -31,7 +31,7 @@ flowchart TB
 - **原子双读与半写防护**：读取前后双检指纹与 Git 状态，拒绝含 NUL 字节或未闭合代码块的半写文件，保留上一份完整快照。
 - **逐行快照 Diff**（`text-diff.ts`、`project-analyzer.ts`）：基于 `project_snapshot_blobs` 实现纯 TypeScript 有界 LCS 统一逐行差异算法，支持任意两个历史快照对比或「最新快照 vs 当前磁盘工作副本」实时对比。
 - **只读 Git 与 Worktrees**（`scope.ts`、`worktree-git.ts`）：单次 `git status --porcelain=v2 -z --branch --untracked-files=all` 提取分支、HEAD、上游同步与具体脏文件清单；结合纯 Node `packed-refs` 与 `commonDir` 探查全部 linked worktrees、相对主线领先/落后提交数、未检出分支与有界提交历史；通过 `--no-ext-diff --no-textconv` 安全读取单提交 Unified Patch 与工作副本实时文件差异（未跟踪文件经 `readBoundedFileInScope` 有界预览并识别二进制 NUL 字节，干净已跟踪文件显式标为无改动）。
-- **跨项目全局检索与提醒聚合**（`store.ts`、`inspect-modals.ts`）：按多词 AND 语义跨全部项目检索工作区、工程决策、验证反证、任务及最新快照文档标题/正文摘要（`Ctrl+K` 一键直达对应项目页签或原文行号），并在总览首页聚合跨项目待处理提醒流。
+- **跨项目全局检索、提醒聚合与简报导出**（`store.ts`、`handoff-export.ts`、`inspect-modals.ts`）：按多词 AND 语义跨全部项目检索工作区、工程决策、验证反证、任务及最新快照文档标题/正文摘要（`Ctrl+K` 一键直达对应项目页签或原文行号），在总览首页聚合跨项目待处理提醒流，并支持一键生成单项目（含关联 Worktrees）与跨项目全局 Markdown 简报；系统通知与托盘右键菜单均支持直达目标项目与对应页签。
 
 ## 3. SQLite Schema v4 与工程记忆闭环
 

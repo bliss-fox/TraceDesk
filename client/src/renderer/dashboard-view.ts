@@ -4,6 +4,7 @@ import { esc, fmtTime, shortHash } from './shared.js';
 export type DashboardHandlers = {
   onAddProject: () => void;
   onRefreshAll: () => void;
+  onExportGlobalDigest: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onOpenAttentionItem: (item: AttentionFeedItem) => void;
   onPinWorkspace: (workspaceId: string, pinned: boolean) => void;
@@ -152,9 +153,10 @@ export function renderDashboardView(
     <div class="between mb-md">
       <div>
         <h2>多项目总览</h2>
-        <p class="small muted">快捷键：Ctrl+K 全局检索 · Ctrl+R 立即刷新全部</p>
+        <p class="small muted">快捷键：Ctrl+K 全局检索 · Ctrl+R 立即刷新 · Ctrl+0 返回总览 · Ctrl+1–5 切换项目标签页</p>
       </div>
       <div class="row">
+        <button id="dashGlobalDigest" class="btn quiet" type="button">导出全局简报</button>
         <button id="dashRefreshAll" class="btn quiet" type="button">全部立即刷新</button>
         <button id="dashAddProject" class="btn primary" type="button">+ 添加项目</button>
       </div>
@@ -188,6 +190,7 @@ export function renderDashboardView(
     <div class="project-grid">${cardsHtml}</div>
   `;
 
+  container.querySelector('#dashGlobalDigest')?.addEventListener('click', handlers.onExportGlobalDigest);
   container.querySelector('#dashRefreshAll')?.addEventListener('click', handlers.onRefreshAll);
   container.querySelector('#dashAddProject')?.addEventListener('click', handlers.onAddProject);
 

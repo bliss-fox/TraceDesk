@@ -17,11 +17,11 @@ TraceDesk is a local-first, zero-runtime-dependency personal engineering workben
 
 | 模块 / Feature | 说明 | What it does |
 | --- | --- | --- |
-| **多项目总览与待处理提醒** | 一屏汇总全部已接入项目、分支/HEAD、脏文件数、活跃任务、待重审决策与未解反证；聚合跨项目待处理提醒流，支持 `Ctrl+K` 跨项目全局检索直达、置顶、重命名与安全移出。 | Dashboard across all local repos with a cross-project attention feed, `Ctrl+K` global search command palette, pin, rename, and safe removal (never touches repo files). |
-| **通用 Markdown + Git 工作树与补丁预览** | 自动扫描根目录、`docs/`、`adr/`、`plans/`、`design/` 下的文档并提取真实标题下拉列表；支持点击脏文件预览实时 `git diff`（含未跟踪预览与二进制识别）、点击任意提交查看改动补丁，以及关联 Worktrees 领先/落后状态。 | Auto-discovers Markdown docs with real heading dropdowns, inspects live dirty-file diffs and commit patches read-only (`--no-ext-diff --no-textconv`), and tracks linked worktrees. |
-| **逐行快照 Diff 与文件导航** | 基于本地 SQLite 版本化快照正文，支持任意两个历史快照或「快照 vs 当前磁盘副本」的逐行红绿差异对比，附带路径筛选、文件快跳芯片与一键复制差异。 | Line-by-line unified diffs between any two snapshots or against the live working tree, with path filtering, file jump chips, and one-click diff copy. |
-| **工程记忆与失败反证** | 记录任务全周期、工程决策（支持内联编辑与理由/放弃方案/约束完整留存）与验证运行；关联文件修改自动高亮「建议重审」且支持一键直达文件差异；历史失败反证永久保留，支持页签内检索与状态筛选。 | Tracks tasks, editable engineering decisions (auto-flagged `needs_revisit` with direct jump to changed-file diffs), and verification runs preserving failed counterexamples with instant in-tab filtering. |
-| **一键交接简报与桌面集成** | 自动汇总仓库状态、变更、任务、决策与反证，一键复制到剪贴板或导出 `.md`；支持资源管理器定位、窗口位置记忆、系统通知与 SQLite 一致性备份恢复。 | Generates copy/export-ready Markdown handoff briefs plus Explorer reveal, persisted window bounds, desktop notifications, and verified SQLite backup/restore. |
+| **多项目总览与待处理提醒** | 一屏汇总全部已接入项目、分支/HEAD、脏文件数、活跃任务、待重审决策与未解反证；聚合跨项目待处理提醒流，支持 `Ctrl+K` 跨项目全局检索直达、一键导出跨项目总览简报、置顶、重命名与安全移出。 | Dashboard across all local repos with a cross-project attention feed, `Ctrl+K` global search command palette, global multi-repo digest export, pin, rename, and safe removal. |
+| **通用 Markdown + Git 工作树与补丁预览** | 自动扫描根目录、`docs/`、`adr/`、`plans/`、`design/` 下的文档并提取真实标题下拉列表；支持脏文件与提交历史实时筛选、点击预览 `git diff` / 提交补丁，以及清单去重批量转入任务。 | Auto-discovers Markdown docs with heading dropdowns, filters and inspects live dirty-file diffs & commit patches read-only (`--no-ext-diff --no-textconv`), and batch-imports checklists without duplicates. |
+| **逐行快照 Diff 与活动时间线** | 支持任意两份历史快照或「快照 vs 当前磁盘副本」逐行红绿差异对比（路径筛选、文件快跳芯片与一键复制），并整合项目活动时间线与核对诊断历史。 | Line-by-line unified diffs between snapshots or live disk (with path filter, jump chips & copy), plus a unified activity timeline and check-error diagnostic log. |
+| **工程记忆与失败反证** | 记录任务全周期、可内联编辑的工程决策（关联文件变更自动标「建议重审」并一键直达差异）与验证运行；失败反证永久保留，支持一键「登记后续验证」自动关联通过记录与页签内检索筛选。 | Tracks tasks, editable decisions (auto-flagged `needs_revisit` with direct diff jump), and verification runs preserving failed counterexamples with one-click follow-up re-verification. |
+| **一键交接简报与桌面深度集成** | 支持单项目交接简报（含关联 Worktrees）与跨项目全局简报预览/复制/导出 `.md`；支持系统通知点击直达目标项目页签、系统托盘快速切换项目、窗口位置记忆、快捷键（`Ctrl+0` / `Ctrl+1–5`）与 SQLite 一致性备份恢复。 | Generates single-repo (with linked worktrees) and cross-repo Markdown handoff briefs plus deep-linked desktop notifications, tray quick-switch menu, tab shortcuts (`Ctrl+0` / `Ctrl+1–5`), and verified SQLite backup/restore. |
 
 ## 本地运行与打包 · Quick Start
 
