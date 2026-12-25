@@ -4,7 +4,6 @@ import type {
   BackupManifest,
   BackupStatus,
   CollectionCheck,
-  CommitComparison,
   CommitDecisionResult,
   DecisionDraft,
   DecisionKind,
@@ -160,7 +159,6 @@ export type WorkerMethodMap = {
     result: WorkspaceRecord;
   };
   listReviews: { params: { workspaceId: string }; result: ReviewSnapshot[] };
-  getReview: { params: { workspaceId: string; reviewId: number }; result: ReviewSnapshot | null };
   diffReviews: {
     params: { workspaceId: string; beforeId: number | null; afterId: number };
     result: SnapshotDiff | null;
@@ -288,15 +286,6 @@ export type WorkerMethodMap = {
   reconcileWorktrees: {
     params: { workspaceId: string };
     result: ProjectWorktreeSnapshot | null;
-  };
-  compareCommits: {
-    params: {
-      workspaceId: string;
-      baseRef: string;
-      targetRef: string;
-      subpaths?: string[];
-    };
-    result: CommitComparison;
   };
   reverseLookupDeliveryFile: {
     params: {

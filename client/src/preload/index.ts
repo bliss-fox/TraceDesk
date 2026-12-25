@@ -5,7 +5,6 @@ import type {
   BackupManifest,
   BackupStatus,
   CollectionCheck,
-  CommitComparison,
   CommitDecisionResult,
   DecisionDraft,
   DecisionKind,
@@ -140,8 +139,6 @@ const api = Object.freeze({
     ipcRenderer.invoke('tracedesk:revokeWorkspace', workspaceId, retainSanitized),
   listReviews: (workspaceId: string): Promise<ReviewSnapshot[]> =>
     ipcRenderer.invoke('tracedesk:listReviews', workspaceId),
-  getReview: (workspaceId: string, reviewId: number): Promise<ReviewSnapshot | null> =>
-    ipcRenderer.invoke('tracedesk:getReview', workspaceId, reviewId),
   diffReviews: (
     workspaceId: string,
     beforeId: number | null,
@@ -249,12 +246,6 @@ const api = Object.freeze({
     ipcRenderer.invoke('tracedesk:listWorktreeSnapshots', workspaceId),
   reconcileWorktrees: (workspaceId: string): Promise<ProjectWorktreeSnapshot | null> =>
     ipcRenderer.invoke('tracedesk:reconcileWorktrees', workspaceId),
-  compareCommits: (payload: {
-    workspaceId: string;
-    baseRef: string;
-    targetRef: string;
-    subpaths?: string[];
-  }): Promise<CommitComparison> => ipcRenderer.invoke('tracedesk:compareCommits', payload),
   reverseLookupDeliveryFile: (payload: {
     workspaceId: string;
     worktreeKey: string;

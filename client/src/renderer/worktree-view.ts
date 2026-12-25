@@ -50,19 +50,19 @@
     undo_binding: '撤销关联',
   };
 
-  function esc(v: unknown): string {
-    return String(v ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
-  function fmtTime(iso: string | null | undefined): string {
-    if (!iso) return '—';
-    return iso.replace('T', ' ').replace(/\.\d+Z$/, 'Z');
-  }
+  const { esc, fmtTime, captureActiveFocus, bindAndRestoreDrafts } = (window as unknown as {
+    __tdShared: {
+      esc: (v: unknown) => string;
+      fmtTime: (iso: string | null | undefined) => string;
+      captureActiveFocus: (container: HTMLElement) => { id: string; start: number | null; end: number | null } | null;
+      bindAndRestoreDrafts: (
+        container: HTMLElement,
+        drafts: Map<string, string | boolean>,
+        prevFocus: { id: string; start: number | null; end: number | null } | null,
+        ids?: string[],
+      ) => void;
+    };
+  }).__tdShared;
 
   function epiPill(level: EpistemicLevel): string {
     const [label, tone] = EPISTEMIC_LABELS[level] ?? [level, 'gray'];
@@ -73,7 +73,6 @@
   let wtSnapshotsCache: Record<string, unknown>[] = [];
   let wtRegistryPreview: Record<string, unknown> | null = null;
   let reverseLookupCache: Record<string, unknown> | null = null;
-  let commitCompareCache: Record<string, unknown> | null = null;
 
   /**
    * Compact 30-second summary strip rendered right inside P2.1-A's Project Overview!
@@ -182,62 +181,6 @@
     const m = dirtyDraftsByWs.get(wsId);
     if (!m) return;
     for (const id of ids) m.delete(id);
-  }
-
-  function captureActiveFocus(container: HTMLElement): { id: string; start: number | null; end: number | null } | null {
-    const ae = document.activeElement;
-    if (ae && container.contains(ae) && ae.id) {
-      const inp = ae as HTMLInputElement;
-      return {
-        id: ae.id,
-        start: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
-        end: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
-      };
-    }
-    return null;
-  }
-
-  function bindAndRestoreDrafts(
-    container: HTMLElement,
-    wsId: string,
-    prevFocus: { id: string; start: number | null; end: number | null } | null,
-  ): void {
-    const drafts = getWsDrafts(wsId);
-    container.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-      'input[id], select[id], textarea[id]',
-    ).forEach((ctrl) => {
-      if (drafts.has(ctrl.id)) {
-        const saved = drafts.get(ctrl.id);
-        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
-          ctrl.checked = Boolean(saved);
-        } else {
-          ctrl.value = String(saved);
-        }
-      }
-      const record = () => {
-        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
-          drafts.set(ctrl.id, ctrl.checked);
-        } else {
-          drafts.set(ctrl.id, ctrl.value);
-        }
-      };
-      ctrl.addEventListener('input', record);
-      ctrl.addEventListener('change', record);
-    });
-    if (prevFocus) {
-      const target = container.querySelector<HTMLElement>(`#${CSS.escape(prevFocus.id)}`);
-      if (target && !target.hasAttribute('disabled')) {
-        target.focus();
-        const inp = target as HTMLInputElement;
-        if (prevFocus.start !== null && prevFocus.end !== null && typeof inp.setSelectionRange === 'function') {
-          try {
-            inp.setSelectionRange(prevFocus.start, prevFocus.end);
-          } catch {
-            // non-selectable input type
-          }
-        }
-      }
-    }
   }
 
   /**
@@ -867,7 +810,7 @@
       });
     });
 
-    bindAndRestoreDrafts(el, wsId, prevFocus);
+    bindAndRestoreDrafts(el, getWsDrafts(wsId), prevFocus);
   }
 
   (window as unknown as Record<string, unknown>).__tdWorktreeView = {
@@ -876,7 +819,6 @@
       wtSnapshotsCache = [];
       wtRegistryPreview = null;
       reverseLookupCache = null;
-      commitCompareCache = null;
       dirtyDraftsByWs.clear();
     },
     setData: (cfg: Record<string, unknown> | null, snaps: Record<string, unknown>[]) => {
@@ -891,10 +833,6 @@
     setReverseLookup: (r: Record<string, unknown> | null) => {
       reverseLookupCache = r;
     },
-    setCommitCompare: (c: Record<string, unknown> | null) => {
-      commitCompareCache = c;
-    },
-    getCommitCompare: () => commitCompareCache,
     renderOverviewWorktreeStrip,
     renderWorktreesTab,
   };

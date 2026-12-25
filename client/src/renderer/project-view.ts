@@ -291,19 +291,24 @@
     unclear: ['下一步暂不明确', 'gray'],
   };
 
-  function esc(v: unknown): string {
-    return String(v ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
-  function fmtTime(iso: string | null | undefined): string {
-    if (!iso) return '—';
-    return iso.replace('T', ' ').replace(/\.\d+Z$/, 'Z');
-  }
+  const {
+    esc,
+    fmtTime,
+    captureActiveFocus: captureProjectFocus,
+    bindAndRestoreDrafts,
+  } = (window as unknown as {
+    __tdShared: {
+      esc: (v: unknown) => string;
+      fmtTime: (iso: string | null | undefined) => string;
+      captureActiveFocus: (container: HTMLElement) => { id: string; start: number | null; end: number | null } | null;
+      bindAndRestoreDrafts: (
+        container: HTMLElement,
+        drafts: Map<string, string | boolean>,
+        prevFocus: { id: string; start: number | null; end: number | null } | null,
+        ids?: string[],
+      ) => void;
+    };
+  }).__tdShared;
 
   function originPill(origin: EpistemicOrigin): string {
     const [label, tone] = ORIGIN_LABELS[origin] ?? [origin, 'gray'];
@@ -526,65 +531,6 @@
     const m = dirtyProjectDraftsByWs.get(wsId);
     if (!m) return;
     for (const id of ids) m.delete(id);
-  }
-
-  function captureProjectFocus(container: HTMLElement): { id: string; start: number | null; end: number | null } | null {
-    const ae = document.activeElement;
-    if (ae && container.contains(ae) && ae.id) {
-      const inp = ae as HTMLInputElement;
-      return {
-        id: ae.id,
-        start: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
-        end: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
-      };
-    }
-    return null;
-  }
-
-  function bindAndRestoreProjectDrafts(
-    container: HTMLElement,
-    wsId: string,
-    prevFocus: { id: string; start: number | null; end: number | null } | null,
-    ids: string[],
-  ): void {
-    const drafts = getProjectDrafts(wsId);
-    for (const id of ids) {
-      const ctrl = container.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-        `#${CSS.escape(id)}`,
-      );
-      if (!ctrl) continue;
-      if (drafts.has(id)) {
-        const saved = drafts.get(id);
-        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
-          ctrl.checked = Boolean(saved);
-        } else {
-          ctrl.value = String(saved);
-        }
-      }
-      const record = () => {
-        if (ctrl instanceof HTMLInputElement && ctrl.type === 'checkbox') {
-          drafts.set(id, ctrl.checked);
-        } else {
-          drafts.set(id, ctrl.value);
-        }
-      };
-      ctrl.addEventListener('input', record);
-      ctrl.addEventListener('change', record);
-    }
-    if (prevFocus && ids.includes(prevFocus.id)) {
-      const target = container.querySelector<HTMLElement>(`#${CSS.escape(prevFocus.id)}`);
-      if (target && !target.hasAttribute('disabled')) {
-        target.focus();
-        const inp = target as HTMLInputElement;
-        if (prevFocus.start !== null && prevFocus.end !== null && typeof inp.setSelectionRange === 'function') {
-          try {
-            inp.setSelectionRange(prevFocus.start, prevFocus.end);
-          } catch {
-            // non-selectable input
-          }
-        }
-      }
-    }
   }
 
   function renderProjectOverviewTab(
@@ -1061,7 +1007,7 @@
       });
     });
 
-    bindAndRestoreProjectDrafts(el, ws.workspaceId, prevFocus, ['confChoice', 'confNote']);
+    bindAndRestoreDrafts(el, getProjectDrafts(ws.workspaceId), prevFocus, ['confChoice', 'confNote']);
 
     el.querySelectorAll<HTMLButtonElement>('[data-revoke-conf]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1091,7 +1037,6 @@
   }
 
   function renderProjectSnapshotsTab(
-    summary: { workspace: Record<string, unknown> },
     onSelectDiff: (beforeId: number | null, afterId: number) => Promise<void>,
   ): void {
     const el = document.getElementById('ptab-snapshots')!;
@@ -1325,7 +1270,7 @@
       });
     });
 
-    bindAndRestoreProjectDrafts(el, ws.workspaceId, prevFocus, [
+    bindAndRestoreDrafts(el, getProjectDrafts(ws.workspaceId), prevFocus, [
       'editProfile',
       'editSourceClass',
       'editRetain',

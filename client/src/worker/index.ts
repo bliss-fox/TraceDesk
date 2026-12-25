@@ -9,7 +9,6 @@ import { WorkspaceReconciler } from '../core/reconciler.js';
 import { readAuthorizedEvidencePreview } from '../core/scope.js';
 import { TraceDeskStore } from '../core/store.js';
 import {
-  compareCommitsInRepo,
   previewWorktreeRegistry,
   resolveSafeGitDirs,
 } from '../core/worktree-git.js';
@@ -358,16 +357,6 @@ function dispatch<M extends WorkerMethod>(
       return s.listReviews(p.workspaceId) as WorkerMethodMap[M]['result'];
     }
 
-    case 'getReview': {
-      const { store: s } = requireInit();
-      const p = params as WorkerMethodMap['getReview']['params'];
-      const ws = s.getWorkspace(p.workspaceId);
-      if (!ws || (ws.revoked && !ws.retainSanitized)) {
-        return null as WorkerMethodMap[M]['result'];
-      }
-      return s.getReviewById(p.workspaceId, p.reviewId) as WorkerMethodMap[M]['result'];
-    }
-
     case 'diffReviews': {
       const { store: s } = requireInit();
       const p = params as WorkerMethodMap['diffReviews']['params'];
@@ -695,30 +684,6 @@ function dispatch<M extends WorkerMethod>(
       const res = r.reconcileWorktreeNow(p.workspaceId, 'manual');
       emitStateChanged('worktrees_reconciled', p.workspaceId);
       return (res?.snapshot ?? s.getLatestWorktreeSnapshot(p.workspaceId)) as WorkerMethodMap[M]['result'];
-    }
-
-    case 'compareCommits': {
-      const { store: s } = requireInit();
-      const p = params as WorkerMethodMap['compareCommits']['params'];
-      const ws = s.getWorkspace(p.workspaceId);
-      if (!ws || ws.workspaceKind !== 'project_p2') throw new Error('workspace_not_found');
-      if (ws.revoked) throw new Error('workspace_revoked');
-      if (ws.reauthRequired) throw new Error('reauth_required');
-      if (!ws.projectScope?.permissions.allowGit) throw new Error('git_not_authorized');
-      const dirs = resolveSafeGitDirs(ws.realRootPath);
-      if (!dirs.isGitRepo || !dirs.repoInstanceId || dirs.error) {
-        throw new Error(dirs.error || 'not_git_repo');
-      }
-      return compareCommitsInRepo({
-        realRootPath: ws.realRootPath,
-        overrideArgs: dirs.overrideArgs,
-        repoInstanceId: dirs.repoInstanceId,
-        baseLabel: p.baseRef,
-        baseRef: p.baseRef,
-        targetLabel: p.targetRef,
-        targetRef: p.targetRef,
-        subpaths: p.subpaths,
-      }) as WorkerMethodMap[M]['result'];
     }
 
     case 'reverseLookupDeliveryFile': {

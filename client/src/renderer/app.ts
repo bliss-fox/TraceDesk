@@ -279,7 +279,6 @@
     reauthorizeSiblingWorktree(workspaceId: string, worktreeKey: string): Promise<{ canceled: boolean }>;
     listWorktreeSnapshots(workspaceId: string): Promise<Record<string, unknown>[]>;
     reconcileWorktrees(workspaceId: string): Promise<Record<string, unknown> | null>;
-    compareCommits(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
     reverseLookupDeliveryFile(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
     pickAndReverseLookupDeliveryFile(workspaceId: string, worktreeKey: string): Promise<{ canceled: boolean; result?: Record<string, unknown> }>;
     createTask(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -314,7 +313,7 @@
       setScopeEditPreview: (p: Record<string, unknown> | null) => void;
       renderScopePreviewModal: (token: string, preview: Record<string, unknown>, onConfirm: (payload: Record<string, unknown>) => Promise<void>) => void;
       renderProjectOverviewTab: (summary: WorkspaceSummary, workerDown: boolean, deps: Record<string, unknown>) => void;
-      renderProjectSnapshotsTab: (summary: WorkspaceSummary, onSelectDiff: (b: number | null, a: number) => Promise<void>) => void;
+      renderProjectSnapshotsTab: (onSelectDiff: (b: number | null, a: number) => Promise<void>) => void;
       renderProjectScopeTab: (summary: WorkspaceSummary, deps: Record<string, unknown>, workerDown?: boolean) => void;
     };
   }).__tdProjectView;
@@ -370,19 +369,12 @@
   let bannerMessage: { tone: 'ok' | 'warn' | 'error'; text: string } | null = null;
   const unsavedFormByWs = new Map<string, UnsavedFormBuffer>();
 
-  function esc(v: unknown): string {
-    return String(v ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
-  function fmtTime(iso: string | null | undefined): string {
-    if (!iso) return '—';
-    return iso.replace('T', ' ').replace(/\.\d+Z$/, 'Z');
-  }
+  const { esc, fmtTime } = (window as unknown as {
+    __tdShared: {
+      esc: (v: unknown) => string;
+      fmtTime: (iso: string | null | undefined) => string;
+    };
+  }).__tdShared;
 
   function isWorkerDegraded(): boolean {
     return Boolean(appState && appState.runtime.workerState !== 'ready');
@@ -1698,7 +1690,7 @@
           onValidationError: (msg: string) => showBanner('warn', msg),
         });
       } else if (curTab === 'snapshots') {
-        pv.renderProjectSnapshotsTab(summary, async (b, a) => {
+        pv.renderProjectSnapshotsTab(async (b, a) => {
           await runAction(async () => {
             const d = await api.diffProjectSnapshots(summary.workspace.workspaceId, b, a);
             pv.setDiff(d);

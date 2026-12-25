@@ -1674,7 +1674,6 @@ function evaluateTraceDeskProject(
   const historicalArchiveSections: MarkdownSection[] = [];
   const visionSections: MarkdownSection[] = [];
   const artifactSections: MarkdownSection[] = [];
-  const fileIdentitySections: MarkdownSection[] = [];
   const evidenceSections: MarkdownSection[] = [];
   let nextSec: MarkdownSection | null = null;
   const activeStatusSections: MarkdownSection[] = [];
@@ -1692,7 +1691,7 @@ function evaluateTraceDeskProject(
     } else if (/打包产物身份/.test(t)) {
       artifactSections.push(s);
     } else if (/文件身份/.test(t)) {
-      fileIdentitySections.push(s);
+      // Excluded from activeStatusSections (handled as file identity metadata, not stage status).
     } else if (/依据与核对/.test(t)) {
       evidenceSections.push(s);
     } else if (/下一项操作与停点|下一步与停点|下一项.*停点/.test(t)) {

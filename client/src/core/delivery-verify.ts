@@ -11,7 +11,6 @@ import {
   verifyRootIntegrity,
 } from './scope.js';
 import type {
-  AuthorizedWorktreeEntry,
   DeliveryArtifactDiskCheck,
   DeliveryArtifactRole,
   DeliveryArtifactSpec,
@@ -22,7 +21,6 @@ import type {
   DeliveryRunInput,
   DeliveryRunRecord,
   DeliveryStatusAxes,
-  ManualDeliveryFileSpec,
   ProjectCandidateRecord,
   RemoteVerificationReceipt,
   ReverseFileLookupResult,

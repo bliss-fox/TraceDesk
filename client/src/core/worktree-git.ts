@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   BASE_SAFE_GIT_ARGS,
   buildSafeGitEnv,
@@ -36,10 +36,6 @@ const MIN_HISTORY_LIMIT = 5;
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-export function isFullOid(val: string): boolean {
-  return FULL_OID_RE.test(val.trim());
 }
 
 export function isSafeGitRefInput(val: string): boolean {
@@ -1413,11 +1409,4 @@ export function isAncestorInRepo(
   if (res.ok) return true;
   if (res.code === 1) return false;
   return null;
-}
-
-/**
- * Safely checks whether a given path is outside absolute traversal bounds (helper for delivery verifier).
- */
-export function isSafeAbsolutePath(p: string): boolean {
-  return Boolean(p && typeof p === 'string' && !p.includes('\0') && isAbsolute(p));
 }

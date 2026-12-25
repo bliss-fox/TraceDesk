@@ -413,14 +413,6 @@ async function handleCmd(
     case 'reconcileWorktrees':
       return ctx.worker.call('reconcileWorktrees', { workspaceId: String(p.workspaceId) });
 
-    case 'compareCommits':
-      return ctx.worker.call('compareCommits', {
-        workspaceId: String(p.workspaceId),
-        baseRef: String(p.baseRef),
-        targetRef: String(p.targetRef),
-        subpaths: Array.isArray(p.subpaths) ? p.subpaths.map(String) : undefined,
-      });
-
     case 'reverseLookupDeliveryFile':
       return ctx.worker.call('reverseLookupDeliveryFile', {
         workspaceId: String(p.workspaceId),

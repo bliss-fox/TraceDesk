@@ -701,13 +701,6 @@ export function registerIpcHandlers(options: {
     return worker.call('listReviews', { workspaceId: assertWorkspaceId(workspaceId) });
   });
 
-  handle('tracedesk:getReview', async (_ev, workspaceId, reviewId) => {
-    return worker.call('getReview', {
-      workspaceId: assertWorkspaceId(workspaceId),
-      reviewId: assertPositiveInt(reviewId, 'reviewId'),
-    });
-  });
-
   handle('tracedesk:diffReviews', async (_ev, workspaceId, beforeId, afterId) => {
     const b = beforeId === null || beforeId === undefined ? null : assertPositiveInt(beforeId, 'beforeId');
     return worker.call('diffReviews', {
@@ -963,20 +956,6 @@ export function registerIpcHandlers(options: {
 
   handle('tracedesk:reconcileWorktrees', async (_ev, workspaceId) => {
     return worker.call('reconcileWorktrees', { workspaceId: assertWorkspaceId(workspaceId) });
-  });
-
-  handle('tracedesk:compareCommits', async (_ev, raw) => {
-    if (!raw || typeof raw !== 'object') throw new Error('invalid_compare_commits_payload');
-    const p = raw as Record<string, unknown>;
-    const subpaths = Array.isArray(p.subpaths)
-      ? p.subpaths.slice(0, 8).map((s) => assertBoundedString(s, 'subpath', 200))
-      : undefined;
-    return worker.call('compareCommits', {
-      workspaceId: assertWorkspaceId(p.workspaceId),
-      baseRef: assertBoundedString(p.baseRef, 'baseRef', 160),
-      targetRef: assertBoundedString(p.targetRef, 'targetRef', 160),
-      subpaths,
-    });
   });
 
   handle('tracedesk:reverseLookupDeliveryFile', async (_ev, raw) => {
