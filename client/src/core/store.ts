@@ -38,6 +38,7 @@ import {
   EVALUATOR_VERSION,
   SCHEMA_VERSION,
   type AppPreferences,
+  type AttentionFeedItem,
   type BackupListItem,
   type BackupManifest,
   type BackupStatus,
@@ -45,6 +46,7 @@ import {
   type CollectionCheck,
   type DecisionRecord,
   type DecisionStatus,
+  type GlobalSearchHit,
   type ManualDocMapping,
   type ProjectEvidenceView,
   type ProjectOverview,
@@ -1882,6 +1884,363 @@ export class TraceDeskStore {
         needsAttention,
       };
     });
+  }
+
+  // ── Cross-Project Attention Feed & Global Search ────────────────────────────
+
+  listAttentionFeed(limit = 20): AttentionFeedItem[] {
+    const cap = Math.max(1, Math.min(Math.floor(limit), 50));
+    const items: AttentionFeedItem[] = [];
+
+    for (const ws of this.listWorkspaces()) {
+      if (ws.lastCheckState === 'unknown') {
+        items.push({
+          kind: 'check_error',
+          workspaceId: ws.workspaceId,
+          workspaceLabel: ws.label,
+          targetTab: 'overview',
+          itemId: null,
+          title: '项目采集状态未知',
+          detail: ws.lastCheckReason || '最近一次扫描未能读取项目文件或 Git 状态',
+          severity: 'error',
+          updatedAt: ws.lastSignalAt ?? ws.updatedAt,
+        });
+      }
+
+      for (const d of this.listDecisions(ws.workspaceId)) {
+        if (d.status !== 'needs_revisit') continue;
+        const detail = d.changedLinkedFiles.length
+          ? `关联文件变更：${d.changedLinkedFiles.slice(0, 3).join(', ')}${d.changedLinkedFiles.length > 3 ? ` 等 ${d.changedLinkedFiles.length} 项` : ''}`
+          : d.revisitReason || '关联文件或约束可能已变化，建议重新确认';
+        items.push({
+          kind: 'revisit_decision',
+          workspaceId: ws.workspaceId,
+          workspaceLabel: ws.label,
+          targetTab: 'memory',
+          itemId: d.decisionId,
+          title: d.title,
+          detail,
+          severity: 'warn',
+          updatedAt: d.updatedAt,
+        });
+      }
+
+      for (const r of this.listRuns(ws.workspaceId)) {
+        if (r.verdict !== 'fail' || r.resolvedByRunId) continue;
+        items.push({
+          kind: 'unresolved_fail',
+          workspaceId: ws.workspaceId,
+          workspaceLabel: ws.label,
+          targetTab: 'memory',
+          itemId: r.runId,
+          title: r.title,
+          detail: r.conclusion || r.command || '失败反证尚未关联后续通过记录',
+          severity: 'error',
+          updatedAt: r.createdAt,
+        });
+      }
+
+      for (const t of this.listTasks(ws.workspaceId)) {
+        if (t.status !== 'blocked') continue;
+        items.push({
+          kind: 'blocked_task',
+          workspaceId: ws.workspaceId,
+          workspaceLabel: ws.label,
+          targetTab: 'tasks',
+          itemId: t.taskId,
+          title: t.title,
+          detail: t.description || (t.branchName ? `分支 ${t.branchName}` : '任务处于阻塞状态'),
+          severity: 'warn',
+          updatedAt: t.updatedAt,
+        });
+      }
+    }
+
+    const kindRank: Record<AttentionFeedItem['kind'], number> = {
+      unresolved_fail: 0,
+      check_error: 1,
+      revisit_decision: 2,
+      blocked_task: 3,
+    };
+    items.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === 'error' ? -1 : 1;
+      if (kindRank[a.kind] !== kindRank[b.kind]) return kindRank[a.kind] - kindRank[b.kind];
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+    return items.slice(0, cap);
+  }
+
+  searchGlobal(rawQuery: string, limit = 40): GlobalSearchHit[] {
+    const cap = Math.max(1, Math.min(Math.floor(limit), 80));
+    const q = rawQuery.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const workspaces = this.listWorkspaces();
+
+    // Empty query returns quick-jump workspace list + top attention items
+    if (tokens.length === 0) {
+      const quick: GlobalSearchHit[] = [];
+      for (const ws of workspaces) {
+        const br = ws.lastWorktree?.branch ? `分支 ${ws.lastWorktree.branch}` : '非 Git / 未启用 Git';
+        quick.push({
+          kind: 'workspace',
+          workspaceId: ws.workspaceId,
+          workspaceLabel: ws.label,
+          targetTab: 'overview',
+          itemId: ws.workspaceId,
+          title: ws.label,
+          subtitle: ws.rootPath,
+          snippet: br,
+          badge: ws.pinned ? '置顶项目' : '项目',
+          severity: ws.lastCheckState === 'unknown' ? 'error' : 'normal',
+          snapshotId: null,
+          relativePath: null,
+          lineStart: null,
+        });
+      }
+      for (const att of this.listAttentionFeed(8)) {
+        quick.push({
+          kind:
+            att.kind === 'revisit_decision'
+              ? 'decision'
+              : att.kind === 'unresolved_fail'
+                ? 'run'
+                : att.kind === 'blocked_task'
+                  ? 'task'
+                  : 'workspace',
+          workspaceId: att.workspaceId,
+          workspaceLabel: att.workspaceLabel,
+          targetTab: att.targetTab,
+          itemId: att.itemId,
+          title: att.title,
+          subtitle: att.workspaceLabel,
+          snippet: att.detail,
+          badge:
+            att.kind === 'revisit_decision'
+              ? '建议重审'
+              : att.kind === 'unresolved_fail'
+                ? '未解反证'
+                : att.kind === 'blocked_task'
+                  ? '阻塞任务'
+                  : '采集异常',
+          severity: att.severity,
+          snapshotId: null,
+          relativePath: null,
+          lineStart: null,
+        });
+      }
+      return quick.slice(0, cap);
+    }
+
+    const scoreFields = (fields: Array<{ text: string; weight: number }>): number => {
+      const lowered = fields.map((f) => ({ text: f.text.toLowerCase(), weight: f.weight }));
+      const combined = lowered.map((f) => f.text).join('\n');
+      for (const tok of tokens) {
+        if (!combined.includes(tok)) return 0;
+      }
+      let score = 0;
+      for (const f of lowered) {
+        if (!f.text) continue;
+        if (f.text === q) score += f.weight * 5;
+        else if (f.text.startsWith(q)) score += f.weight * 3;
+        else if (f.text.includes(q)) score += f.weight * 2;
+        for (const tok of tokens) {
+          if (f.text.includes(tok)) score += f.weight;
+        }
+      }
+      return score;
+    };
+
+    const clip = (s: string, maxLen = 140): string => {
+      const oneLine = s.replace(/\s+/g, ' ').trim();
+      return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen - 1)}…` : oneLine;
+    };
+
+    const scored: Array<{ score: number; hit: GlobalSearchHit }> = [];
+
+    for (const ws of workspaces) {
+      const wsScore = scoreFields([
+        { text: ws.label, weight: 10 },
+        { text: ws.rootPath, weight: 4 },
+        { text: ws.lastWorktree?.branch ?? '', weight: 5 },
+        { text: ws.lastWorktree?.head ?? '', weight: 2 },
+      ]);
+      if (wsScore > 0) {
+        scored.push({
+          score: wsScore + (ws.pinned ? 2 : 0),
+          hit: {
+            kind: 'workspace',
+            workspaceId: ws.workspaceId,
+            workspaceLabel: ws.label,
+            targetTab: 'overview',
+            itemId: ws.workspaceId,
+            title: ws.label,
+            subtitle: ws.rootPath,
+            snippet: ws.lastWorktree?.branch ? `当前分支：${ws.lastWorktree.branch}` : '打开项目总览',
+            badge: '项目',
+            severity: ws.lastCheckState === 'unknown' ? 'error' : 'normal',
+            snapshotId: null,
+            relativePath: null,
+            lineStart: null,
+          },
+        });
+      }
+
+      for (const d of this.listDecisions(ws.workspaceId)) {
+        const s = scoreFields([
+          { text: d.title, weight: 10 },
+          { text: d.rationale, weight: 5 },
+          { text: d.alternativesRejected, weight: 3 },
+          { text: d.constraints, weight: 3 },
+          { text: d.linkedFiles.join(' '), weight: 6 },
+          { text: d.linkedCommit ?? '', weight: 3 },
+          { text: d.status, weight: 2 },
+        ]);
+        if (s > 0) {
+          scored.push({
+            score: s + (d.status === 'needs_revisit' ? 4 : 0),
+            hit: {
+              kind: 'decision',
+              workspaceId: ws.workspaceId,
+              workspaceLabel: ws.label,
+              targetTab: 'memory',
+              itemId: d.decisionId,
+              title: d.title,
+              subtitle: d.linkedFiles.length ? `关联 ${d.linkedFiles.slice(0, 2).join(', ')}` : ws.label,
+              snippet: clip(d.rationale || d.constraints || d.revisitReason || ''),
+              badge:
+                d.status === 'needs_revisit'
+                  ? '决策 · 建议重审'
+                  : d.status === 'superseded'
+                    ? '决策 · 已替代'
+                    : '工程决策',
+              severity: d.status === 'needs_revisit' ? 'warn' : 'normal',
+              snapshotId: null,
+              relativePath: null,
+              lineStart: null,
+            },
+          });
+        }
+      }
+
+      for (const r of this.listRuns(ws.workspaceId)) {
+        const s = scoreFields([
+          { text: r.title, weight: 10 },
+          { text: r.conclusion, weight: 6 },
+          { text: r.command, weight: 5 },
+          { text: r.outputExcerpt, weight: 3 },
+          { text: r.artifactRef, weight: 3 },
+          { text: r.branchName ?? '', weight: 2 },
+          { text: r.commitOid ?? '', weight: 3 },
+          { text: r.verdict, weight: 2 },
+        ]);
+        if (s > 0) {
+          const unresolvedFail = r.verdict === 'fail' && !r.resolvedByRunId;
+          scored.push({
+            score: s + (unresolvedFail ? 4 : 0),
+            hit: {
+              kind: 'run',
+              workspaceId: ws.workspaceId,
+              workspaceLabel: ws.label,
+              targetTab: 'memory',
+              itemId: r.runId,
+              title: r.title,
+              subtitle: r.command ? clip(r.command, 80) : ws.label,
+              snippet: clip(r.conclusion || r.outputExcerpt || r.artifactRef || ''),
+              badge: unresolvedFail ? '未解反证 · FAIL' : `验证 · ${r.verdict.toUpperCase()}`,
+              severity: unresolvedFail ? 'error' : r.verdict === 'partial' ? 'warn' : 'normal',
+              snapshotId: null,
+              relativePath: null,
+              lineStart: null,
+            },
+          });
+        }
+      }
+
+      for (const t of this.listTasks(ws.workspaceId)) {
+        const s = scoreFields([
+          { text: t.title, weight: 10 },
+          { text: t.description, weight: 5 },
+          { text: t.branchName ?? '', weight: 3 },
+          { text: t.sourceFile ?? '', weight: 4 },
+          { text: t.status, weight: 2 },
+        ]);
+        if (s > 0) {
+          const statusLabel: Record<TaskStatus, string> = {
+            open: '待办',
+            in_progress: '进行中',
+            blocked: '阻塞',
+            done: '已完成',
+            archived: '归档',
+          };
+          scored.push({
+            score: s + (t.status === 'blocked' ? 3 : 0),
+            hit: {
+              kind: 'task',
+              workspaceId: ws.workspaceId,
+              workspaceLabel: ws.label,
+              targetTab: 'tasks',
+              itemId: t.taskId,
+              title: t.title,
+              subtitle: t.sourceFile ? `来源 ${t.sourceFile}${t.sourceLine ? `:L${t.sourceLine}` : ''}` : ws.label,
+              snippet: clip(t.description || (t.branchName ? `分支 ${t.branchName}` : '')),
+              badge: `任务 · ${statusLabel[t.status]}`,
+              severity: t.status === 'blocked' ? 'warn' : 'normal',
+              snapshotId: null,
+              relativePath: null,
+              lineStart: null,
+            },
+          });
+        }
+      }
+
+      const snap = this.getLatestProjectSnapshot(ws.workspaceId);
+      if (snap) {
+        for (const doc of snap.overview.docs) {
+          const headingText = doc.headings.map((h) => h.title).join(' ');
+          const s = scoreFields([
+            { text: doc.title, weight: 9 },
+            { text: doc.relativePath, weight: 8 },
+            { text: headingText, weight: 5 },
+            { text: doc.excerpt, weight: 3 },
+          ]);
+          if (s > 0) {
+            const matchedHeading = doc.headings.find((h) =>
+              tokens.some((tok) => h.title.toLowerCase().includes(tok)),
+            );
+            scored.push({
+              score: s,
+              hit: {
+                kind: 'doc',
+                workspaceId: ws.workspaceId,
+                workspaceLabel: ws.label,
+                targetTab: 'overview',
+                itemId: doc.relativePath,
+                title: doc.title || doc.relativePath,
+                subtitle: doc.relativePath,
+                snippet: matchedHeading
+                  ? `章节 L${matchedHeading.line}：${clip(matchedHeading.title, 100)}`
+                  : clip(doc.excerpt || `${doc.lineCount} 行`),
+                badge: '跟踪文档',
+                severity: 'normal',
+                snapshotId: snap.id,
+                relativePath: doc.relativePath,
+                lineStart: matchedHeading ? matchedHeading.line : 1,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const sevRank: Record<GlobalSearchHit['severity'], number> = { error: 0, warn: 1, normal: 2 };
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (sevRank[a.hit.severity] !== sevRank[b.hit.severity]) {
+        return sevRank[a.hit.severity] - sevRank[b.hit.severity];
+      }
+      return a.hit.title.localeCompare(b.hit.title);
+    });
+    return scored.slice(0, cap).map((entry) => entry.hit);
   }
 
   // ── Backups & Restore ───────────────────────────────────────────────────────

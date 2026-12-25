@@ -26,6 +26,10 @@ const api: TraceDeskApi = Object.freeze({
   getEvidence: (input) => ipcRenderer.invoke('tracedesk:getEvidence', input),
   getRepoGitOverview: (workspaceId, commitLimit) =>
     ipcRenderer.invoke('tracedesk:getRepoGitOverview', workspaceId, commitLimit),
+  getCommitDiff: (workspaceId, oid) => ipcRenderer.invoke('tracedesk:getCommitDiff', workspaceId, oid),
+  getDirtyFileDiff: (workspaceId, relativePath) =>
+    ipcRenderer.invoke('tracedesk:getDirtyFileDiff', workspaceId, relativePath),
+  searchGlobal: (query, limit) => ipcRenderer.invoke('tracedesk:searchGlobal', query, limit),
 
   listTasks: (workspaceId) => ipcRenderer.invoke('tracedesk:listTasks', workspaceId),
   createTask: (input) => ipcRenderer.invoke('tracedesk:createTask', input),

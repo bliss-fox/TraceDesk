@@ -445,4 +445,115 @@ describe('SQLite v4 store, legacy migration, engineering memory & backups', () =
       store.close();
     }
   });
+
+  it('aggregates cross-project attention feed and supports global search across all entities', () => {
+    const dataDir = makeTemp('td-search-');
+    const repoA = makeTemp('td-search-a-');
+    const repoB = makeTemp('td-search-b-');
+    mkdirSync(join(repoA, 'docs'), { recursive: true });
+    writeFileSync(
+      join(repoA, 'docs', 'arch.md'),
+      '# Architecture\n\n## Security Guardrails\nStrict CSP and read-only repos.\n',
+      'utf8',
+    );
+    writeFileSync(join(repoB, 'README.md'), '# Beta Service\n', 'utf8');
+
+    const store = new TraceDeskStore(join(dataDir, 'tracedesk.sqlite'));
+    const reconciler = new WorkspaceReconciler(store, {
+      debounceMs: 50,
+      maxWaitMs: 200,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      const wsA = store.addWorkspace({
+        rootPath: repoA,
+        label: 'AlphaCore',
+        allowedPaths: ['docs/arch.md'],
+        allowGit: false,
+        allowRetainHistory: true,
+      });
+      const wsB = store.addWorkspace({
+        rootPath: repoB,
+        label: 'BetaTool',
+        allowedPaths: ['README.md'],
+        allowGit: false,
+        allowRetainHistory: true,
+      });
+
+      reconciler.reconcileNow(wsA.workspaceId, 'start');
+      reconciler.reconcileNow(wsB.workspaceId, 'start');
+
+      const dec = store.createDecision({
+        workspaceId: wsA.workspaceId,
+        title: 'Lexical Git Config Scanner',
+        rationale: 'Prevents multiline section header bypass.',
+        linkedFiles: ['docs/arch.md'],
+      });
+      // Edit linked doc so decision flips to needs_revisit
+      writeFileSync(
+        join(repoA, 'docs', 'arch.md'),
+        '# Architecture\n\n## Security Guardrails\nStrict CSP, fuses, and read-only repos.\n',
+        'utf8',
+      );
+      reconciler.reconcileNow(wsA.workspaceId, 'manual');
+
+      const runFail = store.createRun({
+        workspaceId: wsB.workspaceId,
+        title: 'SQLite WAL recovery test',
+        verdict: 'fail',
+        command: 'npm test',
+        conclusion: 'WAL sidecar failed checksum after crash',
+        isCounterexample: true,
+      });
+
+      const taskBlocked = store.createTask({
+        workspaceId: wsB.workspaceId,
+        title: 'Unblock packaging icon',
+        status: 'blocked',
+        priority: 'high',
+        description: 'Waiting on valid ICO buffer',
+      });
+
+      // 1. Attention feed merges AlphaCore + BetaTool with errors ranked ahead of warnings
+      const feed = store.listAttentionFeed(20);
+      assert.equal(feed.length, 3);
+      assert.equal(feed[0].kind, 'unresolved_fail');
+      assert.equal(feed[0].itemId, runFail.runId);
+      assert.equal(feed[1].kind, 'revisit_decision');
+      assert.equal(feed[1].itemId, dec.decisionId);
+      assert.equal(feed[2].kind, 'blocked_task');
+      assert.equal(feed[2].itemId, taskBlocked.taskId);
+
+      // 2. Empty query returns quick-jump list containing both workspaces and attention items
+      const quick = store.searchGlobal('', 20);
+      assert.ok(quick.some((h) => h.kind === 'workspace' && h.workspaceId === wsA.workspaceId));
+      assert.ok(quick.some((h) => h.kind === 'workspace' && h.workspaceId === wsB.workspaceId));
+      assert.ok(quick.some((h) => h.kind === 'run' && h.itemId === runFail.runId));
+
+      // 3. Heading search finds tracked doc with exact snapshotId and line number
+      const docHits = store.searchGlobal('guardrails', 20);
+      const docHit = docHits.find((h) => h.kind === 'doc');
+      assert.ok(docHit);
+      assert.equal(docHit.workspaceId, wsA.workspaceId);
+      assert.equal(docHit.relativePath, 'docs/arch.md');
+      assert.equal(docHit.lineStart, 3);
+      assert.ok(docHit.snapshotId && docHit.snapshotId > 0);
+
+      // 4. Multi-token AND query matches verification counterexample across fields
+      const failHits = store.searchGlobal('sqlite checksum', 20);
+      assert.equal(failHits.length, 1);
+      assert.equal(failHits[0].kind, 'run');
+      assert.equal(failHits[0].itemId, runFail.runId);
+      assert.equal(failHits[0].severity, 'error');
+
+      // 5. Decision & task search
+      const decHits = store.searchGlobal('lexical bypass', 20);
+      assert.ok(decHits.some((h) => h.kind === 'decision' && h.itemId === dec.decisionId && h.severity === 'warn'));
+      const taskHits = store.searchGlobal('ico buffer', 20);
+      assert.ok(taskHits.some((h) => h.kind === 'task' && h.itemId === taskBlocked.taskId));
+    } finally {
+      reconciler.closeAll();
+      store.close();
+    }
+  });
 });

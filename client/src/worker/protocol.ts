@@ -1,11 +1,14 @@
 import type {
   AppPreferences,
+  AttentionFeedItem,
   BackupListItem,
   BackupManifest,
   BackupStatus,
   CollectionCheck,
   DecisionRecord,
   DecisionStatus,
+  GitPatchView,
+  GlobalSearchHit,
   HandoffExportOptions,
   ManualDocMapping,
   ProjectEvidenceView,
@@ -43,6 +46,7 @@ export type WorkerReadyPayload = {
   preferences: AppPreferences;
   windowBounds: WindowBoundsSetting | null;
   workspaces: WorkspaceSummary[];
+  attentionFeed: AttentionFeedItem[];
 };
 
 export type WorkerChangeNotice = {
@@ -61,6 +65,7 @@ export type WorkerMethodMap = {
       preferences: AppPreferences;
       dbSizeBytes: number | null;
       workspaces: WorkspaceSummary[];
+      attentionFeed: AttentionFeedItem[];
     };
   };
   previewProjectScope: {
@@ -126,6 +131,18 @@ export type WorkerMethodMap = {
   getRepoGitOverview: {
     params: { workspaceId: string; commitLimit?: number };
     result: RepoGitOverview;
+  };
+  getCommitDiff: {
+    params: { workspaceId: string; oid: string };
+    result: GitPatchView;
+  };
+  getDirtyFileDiff: {
+    params: { workspaceId: string; relativePath: string };
+    result: GitPatchView;
+  };
+  searchGlobal: {
+    params: { query: string; limit?: number };
+    result: GlobalSearchHit[];
   };
 
   listTasks: { params: { workspaceId: string }; result: TaskRecord[] };
@@ -253,6 +270,7 @@ export type WorkerEvent =
         preferences: AppPreferences;
         dbSizeBytes: number | null;
         workspaces: WorkspaceSummary[];
+        attentionFeed: AttentionFeedItem[];
         changeNotice?: WorkerChangeNotice;
       };
     };

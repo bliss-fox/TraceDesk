@@ -4,7 +4,12 @@ import { buildProjectHandoffBrief } from '../core/handoff-export.js';
 import { previewProjectScope } from '../core/project-scope.js';
 import { WorkspaceReconciler } from '../core/reconciler.js';
 import { TraceDeskStore } from '../core/store.js';
-import { inspectRepoGitOverview, readBoundedCommitHistory } from '../core/worktree-git.js';
+import {
+  inspectRepoGitOverview,
+  readBoundedCommitHistory,
+  readBoundedCommitPatch,
+  readBoundedDirtyFileDiff,
+} from '../core/worktree-git.js';
 import type {
   WorkerChangeNotice,
   WorkerEvent,
@@ -69,6 +74,7 @@ function buildReadyPayload(s: TraceDeskStore): WorkerReadyPayload {
     preferences: s.getPreferences(),
     windowBounds: s.getWindowBounds(),
     workspaces: s.buildWorkspaceSummaries(),
+    attentionFeed: s.listAttentionFeed(),
   };
 }
 
@@ -84,6 +90,7 @@ function emitStateChanged(reason: string, workspaceId?: string, changeNotice?: W
       preferences: store.getPreferences(),
       dbSizeBytes: info.dbSizeBytes,
       workspaces: store.buildWorkspaceSummaries(),
+      attentionFeed: store.listAttentionFeed(),
       changeNotice,
     },
   };
@@ -204,6 +211,7 @@ function dispatch<M extends WorkerMethod>(
         preferences: s.getPreferences(),
         dbSizeBytes: info.dbSizeBytes,
         workspaces: s.buildWorkspaceSummaries(),
+        attentionFeed: s.listAttentionFeed(),
       } as WorkerMethodMap[M]['result'];
     }
 
@@ -311,6 +319,34 @@ function dispatch<M extends WorkerMethod>(
         ws.projectScope.allowGit,
         p.commitLimit ?? 40,
       ) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'getCommitDiff': {
+      const p = params as WorkerMethodMap['getCommitDiff']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws) throw new Error(`workspace_not_found:${p.workspaceId}`);
+      return readBoundedCommitPatch(
+        ws.realRootPath,
+        ws.projectScope.allowGit,
+        p.oid,
+      ) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'getDirtyFileDiff': {
+      const p = params as WorkerMethodMap['getDirtyFileDiff']['params'];
+      const ws = s.getWorkspace(p.workspaceId);
+      if (!ws) throw new Error(`workspace_not_found:${p.workspaceId}`);
+      return readBoundedDirtyFileDiff(
+        ws.rootPath,
+        ws.realRootPath,
+        ws.projectScope.allowGit,
+        p.relativePath,
+      ) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'searchGlobal': {
+      const p = params as WorkerMethodMap['searchGlobal']['params'];
+      return s.searchGlobal(p.query, p.limit) as WorkerMethodMap[M]['result'];
     }
 
     case 'listTasks': {

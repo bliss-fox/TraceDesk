@@ -9,6 +9,8 @@ import {
   inspectRepoGitOverview,
   isRegisteredWorktreeOfRepo,
   readBoundedCommitHistory,
+  readBoundedCommitPatch,
+  readBoundedDirtyFileDiff,
 } from '../dist/core/worktree-git.js';
 
 const temps = [];
@@ -145,5 +147,67 @@ describe('Read-only Git status, dirty file list, linked worktrees & commit histo
     const wt = inspectGitWorktree(repo);
     assert.equal(wt.error, null);
     assert.equal(existsSync(marker), false, 'Malicious clean filter MUST NOT execute!');
+  });
+
+  it('reads bounded commit diffs and dirty/untracked/clean/binary file diffs safely', () => {
+    const repo = makeTemp('td-git-patch-');
+    git(repo, ['init', '-b', 'main']);
+    writeFileSync(join(repo, 'app.ts'), 'line1\nline2\nline3\n', 'utf8');
+    writeFileSync(join(repo, 'clean.txt'), 'unchanged\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'feat: initial files']);
+
+    writeFileSync(join(repo, 'app.ts'), 'line1\nline2-edited\nline3\nline4\n', 'utf8');
+    git(repo, ['add', 'app.ts']);
+    git(repo, ['commit', '-m', 'fix: edit app lines']);
+    const headOid = git(repo, ['rev-parse', 'HEAD']);
+
+    // 1. Commit diff inspector
+    const commitPatch = readBoundedCommitPatch(repo, true, headOid);
+    assert.equal(commitPatch.error, null);
+    assert.equal(commitPatch.oid, headOid);
+    assert.equal(commitPatch.title, 'fix: edit app lines');
+    assert.equal(commitPatch.files.length, 1);
+    assert.equal(commitPatch.files[0].path, 'app.ts');
+    assert.equal(commitPatch.totalAdded, 2);
+    assert.equal(commitPatch.totalRemoved, 1);
+    assert.ok(commitPatch.files[0].hunks[0].lines.some((l) => l.type === 'add' && l.text === 'line2-edited'));
+    assert.ok(commitPatch.files[0].hunks[0].lines.some((l) => l.type === 'del' && l.text === 'line2'));
+
+    // Reject invalid OID & unauthorized git
+    assert.equal(readBoundedCommitPatch(repo, true, 'not-a-sha').error, 'invalid_commit_oid');
+    assert.equal(readBoundedCommitPatch(repo, false, headOid).error, 'git_not_authorized');
+
+    // 2. Clean tracked file must NOT be mislabeled as untracked
+    const cleanView = readBoundedDirtyFileDiff(repo, repo, true, 'clean.txt');
+    assert.equal(cleanView.error, null);
+    assert.equal(cleanView.files.length, 0);
+    assert.match(cleanView.subtitle, /无未提交改动/);
+
+    // 3. Modified tracked file live diff vs HEAD
+    writeFileSync(join(repo, 'app.ts'), 'line1\nline2-live\nline3\nline4\n', 'utf8');
+    const dirtyView = readBoundedDirtyFileDiff(repo, repo, true, 'app.ts');
+    assert.equal(dirtyView.error, null);
+    assert.equal(dirtyView.files.length, 1);
+    assert.equal(dirtyView.totalAdded, 1);
+    assert.equal(dirtyView.totalRemoved, 1);
+    assert.ok(dirtyView.files[0].hunks[0].lines.some((l) => l.type === 'add' && l.text === 'line2-live'));
+
+    // 4. Untracked text file & untracked binary file
+    writeFileSync(join(repo, 'notes.md'), '# Draft\nHello world\n', 'utf8');
+    const untrackedView = readBoundedDirtyFileDiff(repo, repo, true, 'notes.md');
+    assert.equal(untrackedView.error, null);
+    assert.equal(untrackedView.files.length, 1);
+    assert.equal(untrackedView.files[0].changeType, 'added');
+    assert.equal(untrackedView.totalAdded, 3);
+
+    writeFileSync(join(repo, 'blob.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    const binView = readBoundedDirtyFileDiff(repo, repo, true, 'blob.bin');
+    assert.equal(binView.error, null);
+    assert.equal(binView.files[0].binary, true);
+
+    // 5. Blocks traversal paths and unauthorized git
+    assert.throws(() => readBoundedDirtyFileDiff(repo, repo, true, '../outside.txt'));
+    assert.equal(readBoundedDirtyFileDiff(repo, repo, false, 'app.ts').error, 'git_not_authorized');
   });
 });

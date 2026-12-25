@@ -1,10 +1,11 @@
-import type { WorkspaceSummary } from '../shared/types.js';
+import type { AttentionFeedItem, WorkspaceSummary } from '../shared/types.js';
 import { esc, fmtTime, shortHash } from './shared.js';
 
 export type DashboardHandlers = {
   onAddProject: () => void;
   onRefreshAll: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
+  onOpenAttentionItem: (item: AttentionFeedItem) => void;
   onPinWorkspace: (workspaceId: string, pinned: boolean) => void;
   onRenameWorkspace: (workspaceId: string, currentLabel: string) => void;
   onRefreshWorkspace: (workspaceId: string) => void;
@@ -15,6 +16,7 @@ export type DashboardHandlers = {
 export function renderDashboardView(
   container: HTMLElement,
   workspaces: WorkspaceSummary[],
+  attentionFeed: AttentionFeedItem[],
   handlers: DashboardHandlers,
 ): void {
   if (workspaces.length === 0) {
@@ -105,11 +107,52 @@ export function renderDashboardView(
     })
     .join('');
 
+  const attentionLabels: Record<AttentionFeedItem['kind'], string> = {
+    unresolved_fail: '未解反证',
+    check_error: '采集异常',
+    revisit_decision: '建议重审',
+    blocked_task: '阻塞任务',
+  };
+
+  const attentionHtml =
+    attentionFeed.length > 0
+      ? `
+        <div class="panel mb-md">
+          <div class="between">
+            <div>
+              <h3>跨项目待处理提醒 (${attentionFeed.length})</h3>
+              <p class="xs muted mt-xs">聚合所有项目的未解决失败反证、关联文件变动的工程决策、阻塞任务与采集异常，点击直达处理。</p>
+            </div>
+          </div>
+          <div class="attention-feed">
+            ${attentionFeed
+              .slice(0, 10)
+              .map(
+                (item, idx) => `
+                  <div class="attention-row ${item.severity}">
+                    <div>
+                      <div class="row">
+                        <span class="pill ${item.severity === 'error' ? 'red' : 'amber'}">${esc(attentionLabels[item.kind])}</span>
+                        <span class="pill blue">${esc(item.workspaceLabel)}</span>
+                        <strong>${esc(item.title)}</strong>
+                      </div>
+                      <div class="small muted mt-xs">${esc(item.detail)}</div>
+                    </div>
+                    <button type="button" class="btn quiet btn-sm" data-att-idx="${idx}">直达处理</button>
+                  </div>
+                `,
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
   container.innerHTML = `
     <div class="between mb-md">
       <div>
         <h2>多项目总览</h2>
-        <p class="small muted">快捷键：Ctrl+K 搜索项目 · Ctrl+R 立即刷新全部</p>
+        <p class="small muted">快捷键：Ctrl+K 全局检索 · Ctrl+R 立即刷新全部</p>
       </div>
       <div class="row">
         <button id="dashRefreshAll" class="btn quiet" type="button">全部立即刷新</button>
@@ -140,11 +183,20 @@ export function renderDashboardView(
       </div>
     </div>
 
+    ${attentionHtml}
+
     <div class="project-grid">${cardsHtml}</div>
   `;
 
   container.querySelector('#dashRefreshAll')?.addEventListener('click', handlers.onRefreshAll);
   container.querySelector('#dashAddProject')?.addEventListener('click', handlers.onAddProject);
+
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-att-idx]')) {
+    btn.addEventListener('click', () => {
+      const item = attentionFeed[Number(btn.dataset.attIdx)];
+      if (item) handlers.onOpenAttentionItem(item);
+    });
+  }
 
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-action]')) {
     btn.addEventListener('click', () => {

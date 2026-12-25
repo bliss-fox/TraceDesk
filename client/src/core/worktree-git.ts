@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { normalizeRelativePath } from './project-scope.js';
 import {
   BASE_SAFE_GIT_ARGS,
   buildSafeGitEnv,
@@ -9,13 +10,19 @@ import {
   isPathStrictlyInside,
   normalizeForCompare,
   parsePackedRefs,
+  readBoundedFileInScope,
   resolveGitAdminDirsPureNode,
   resolveRefOidPureNode,
   resolveTrustedGitExecutable,
   sha256,
+  verifyRootIntegrity,
 } from './scope.js';
 import type {
   CommitHistoryEntry,
+  DiffHunk,
+  DiffLine,
+  GitPatchFile,
+  GitPatchView,
   LinkedWorktreeInfo,
   LocalBranchInfo,
   RepoGitOverview,
@@ -539,4 +546,361 @@ export function inspectRepoGitOverview(
     shallow: history.shallow,
     error: history.error,
   };
+}
+
+const MAX_PATCH_LINES = 1500;
+const MAX_PATCH_RAW_CHARS = 160_000;
+const MAX_UNTRACKED_PREVIEW_BYTES = 256 * 1024;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+function parseUnifiedGitPatch(rawPatch: string): {
+  files: GitPatchFile[];
+  totalAdded: number;
+  totalRemoved: number;
+  truncated: boolean;
+} {
+  const files: GitPatchFile[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let renderedLines = 0;
+  let truncated = false;
+
+  const lines = rawPatch.replace(/\r\n/g, '\n').split('\n');
+  let cur: GitPatchFile | null = null;
+  let curHunk: DiffHunk | null = null;
+  let oldLine = 0;
+  let newLine = 0;
+
+  const flushHunk = () => {
+    if (cur && curHunk) {
+      cur.hunks.push(curHunk);
+      curHunk = null;
+    }
+  };
+  const flushFile = () => {
+    flushHunk();
+    if (cur) {
+      files.push(cur);
+      cur = null;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('diff --git ')) {
+      flushFile();
+      const m = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/.exec(line);
+      const pathB = m ? m[2] : line.slice('diff --git '.length).trim();
+      const pathA = m ? m[1] : null;
+      cur = {
+        path: pathB,
+        oldPath: pathA && pathA !== pathB ? pathA : null,
+        changeType: 'modified',
+        addedLines: 0,
+        removedLines: 0,
+        binary: false,
+        hunks: [],
+        note: null,
+      };
+      continue;
+    }
+    if (!cur) continue;
+
+    if (line.startsWith('new file mode ')) {
+      cur.changeType = 'added';
+      continue;
+    }
+    if (line.startsWith('deleted file mode ')) {
+      cur.changeType = 'deleted';
+      continue;
+    }
+    if (line.startsWith('rename from ')) {
+      cur.changeType = 'renamed';
+      cur.oldPath = line.slice('rename from '.length).trim();
+      continue;
+    }
+    if (line.startsWith('rename to ')) {
+      cur.changeType = 'renamed';
+      cur.path = line.slice('rename to '.length).trim();
+      continue;
+    }
+    if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+      cur.binary = true;
+      cur.note = '二进制文件，略过文本行差异。';
+      continue;
+    }
+    if (line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('index ') || line.startsWith('similarity ') || line.startsWith('old mode ') || line.startsWith('new mode ')) {
+      continue;
+    }
+
+    const hm = HUNK_HEADER_RE.exec(line);
+    if (hm) {
+      flushHunk();
+      oldLine = Number(hm[1]);
+      const oldCount = hm[2] !== undefined ? Number(hm[2]) : 1;
+      newLine = Number(hm[3]);
+      const newCount = hm[4] !== undefined ? Number(hm[4]) : 1;
+      curHunk = { oldStart: oldLine, oldCount, newStart: newLine, newCount, lines: [] };
+      continue;
+    }
+
+    if (!curHunk) continue;
+    if (renderedLines >= MAX_PATCH_LINES) {
+      truncated = true;
+      if (!cur.note) cur.note = `差异超过 ${MAX_PATCH_LINES} 行上限，已截断展示。`;
+      continue;
+    }
+
+    if (line.startsWith('+')) {
+      const dl: DiffLine = { type: 'add', oldLine: null, newLine: newLine++, text: line.slice(1) };
+      curHunk.lines.push(dl);
+      cur.addedLines++;
+      totalAdded++;
+      renderedLines++;
+    } else if (line.startsWith('-')) {
+      const dl: DiffLine = { type: 'del', oldLine: oldLine++, newLine: null, text: line.slice(1) };
+      curHunk.lines.push(dl);
+      cur.removedLines++;
+      totalRemoved++;
+      renderedLines++;
+    } else if (line.startsWith(' ')) {
+      const dl: DiffLine = { type: 'context', oldLine: oldLine++, newLine: newLine++, text: line.slice(1) };
+      curHunk.lines.push(dl);
+      renderedLines++;
+    }
+  }
+  flushFile();
+
+  return { files, totalAdded, totalRemoved, truncated };
+}
+
+/**
+ * Safely inspects a single commit's metadata and bounded unified diff patch (`--no-ext-diff --no-textconv`).
+ */
+export function readBoundedCommitPatch(
+  realRootPath: string,
+  allowGit: boolean,
+  oid: string,
+): GitPatchView {
+  const empty: GitPatchView = {
+    mode: 'commit',
+    title: oid,
+    subtitle: '',
+    oid: null,
+    shortOid: null,
+    authorName: null,
+    authoredAt: null,
+    body: '',
+    files: [],
+    totalAdded: 0,
+    totalRemoved: 0,
+    truncated: false,
+    rawPatch: '',
+    error: null,
+  };
+  if (!allowGit) return { ...empty, error: 'git_not_authorized' };
+  const cleanOid = oid.trim();
+  if (!FULL_OID_RE.test(cleanOid)) return { ...empty, error: 'invalid_commit_oid' };
+
+  const dirs = resolveSafeGitDirs(realRootPath);
+  if (!dirs.isGitRepo || dirs.error) return { ...empty, error: dirs.error ?? 'not_git_repo' };
+
+  const res = execSafeGitText(
+    realRootPath,
+    dirs.overrideArgs,
+    dirs.overrideConfigPairs,
+    [
+      'show',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--patch',
+      '--format=%H%x1f%h%x1f%an%x1f%cI%x1f%s%x1f%b%x1e',
+      cleanOid,
+    ],
+    5000,
+  );
+  if (!res.ok) return { ...empty, error: res.stderr || 'commit_read_failed' };
+
+  const sepIdx = res.stdout.indexOf('\x1e');
+  const metaPart = sepIdx >= 0 ? res.stdout.slice(0, sepIdx) : '';
+  const patchPart = sepIdx >= 0 ? res.stdout.slice(sepIdx + 1).trimStart() : res.stdout;
+  const [fullOid, shortOid, authorName, authoredAt, subject, body] = metaPart.split('\x1f');
+
+  const rawPatch =
+    patchPart.length > MAX_PATCH_RAW_CHARS ? patchPart.slice(0, MAX_PATCH_RAW_CHARS) : patchPart;
+  const parsed = parseUnifiedGitPatch(rawPatch);
+  const truncated = parsed.truncated || patchPart.length > MAX_PATCH_RAW_CHARS;
+
+  return {
+    mode: 'commit',
+    title: subject?.trim() || shortOid || cleanOid.slice(0, 7),
+    subtitle: `${shortOid || cleanOid.slice(0, 7)} · ${authorName || '未知作者'}`,
+    oid: fullOid || cleanOid,
+    shortOid: shortOid || cleanOid.slice(0, 7),
+    authorName: authorName || null,
+    authoredAt: authoredAt || null,
+    body: (body ?? '').trim(),
+    files: parsed.files,
+    totalAdded: parsed.totalAdded,
+    totalRemoved: parsed.totalRemoved,
+    truncated,
+    rawPatch,
+    error: null,
+  };
+}
+
+/**
+ * Safely inspects a single working-tree file's live Git diff against HEAD (or bounded preview if untracked).
+ */
+export function readBoundedDirtyFileDiff(
+  rootPath: string,
+  realRootPath: string,
+  allowGit: boolean,
+  relativePath: string,
+): GitPatchView {
+  const cleanRel = normalizeRelativePath(relativePath);
+  verifyRootIntegrity(rootPath, realRootPath);
+
+  const empty: GitPatchView = {
+    mode: 'dirty_file',
+    title: cleanRel,
+    subtitle: '工作副本实时差异 (HEAD vs 当前磁盘)',
+    oid: null,
+    shortOid: null,
+    authorName: null,
+    authoredAt: null,
+    body: '',
+    files: [],
+    totalAdded: 0,
+    totalRemoved: 0,
+    truncated: false,
+    rawPatch: '',
+    error: null,
+  };
+  if (!allowGit) return { ...empty, error: 'git_not_authorized' };
+
+  const dirs = resolveSafeGitDirs(realRootPath);
+  if (!dirs.isGitRepo || dirs.error) return { ...empty, error: dirs.error ?? 'not_git_repo' };
+
+  // Try diff against HEAD first (covers staged + unstaged modifications & deletions).
+  let patchOut = '';
+  const diffHead = execSafeGitText(
+    realRootPath,
+    dirs.overrideArgs,
+    dirs.overrideConfigPairs,
+    ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', cleanRel],
+    4000,
+  );
+  if (diffHead.ok && diffHead.stdout.trim()) {
+    patchOut = diffHead.stdout;
+  } else {
+    // Unborn HEAD or staged-only fallback
+    const diffCached = execSafeGitText(
+      realRootPath,
+      dirs.overrideArgs,
+      dirs.overrideConfigPairs,
+      ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--', cleanRel],
+      4000,
+    );
+    const diffWt = execSafeGitText(
+      realRootPath,
+      dirs.overrideArgs,
+      dirs.overrideConfigPairs,
+      ['diff', '--no-ext-diff', '--no-textconv', '--', cleanRel],
+      4000,
+    );
+    patchOut = [diffCached.ok ? diffCached.stdout : '', diffWt.ok ? diffWt.stdout : '']
+      .filter((s) => s.trim().length > 0)
+      .join('\n');
+  }
+
+  if (patchOut.trim()) {
+    const rawPatch =
+      patchOut.length > MAX_PATCH_RAW_CHARS ? patchOut.slice(0, MAX_PATCH_RAW_CHARS) : patchOut;
+    const parsed = parseUnifiedGitPatch(rawPatch);
+    return {
+      ...empty,
+      files: parsed.files,
+      totalAdded: parsed.totalAdded,
+      totalRemoved: parsed.totalRemoved,
+      truncated: parsed.truncated || patchOut.length > MAX_PATCH_RAW_CHARS,
+      rawPatch,
+    };
+  }
+
+  // Check whether the file is tracked in Git index; if tracked with empty diff, it is clean vs HEAD.
+  const trackedCheck = execSafeGitText(
+    realRootPath,
+    dirs.overrideArgs,
+    dirs.overrideConfigPairs,
+    ['ls-files', '--error-unmatch', '--', cleanRel],
+    3000,
+  );
+  if (trackedCheck.ok) {
+    return {
+      ...empty,
+      subtitle: '相对 HEAD 无未提交改动',
+    };
+  }
+
+  // Untracked file on disk: safely preview bounded content via readBoundedFileInScope (blocks symlinks & hardlinks!)
+  try {
+    const buf = readBoundedFileInScope(rootPath, realRootPath, cleanRel, MAX_UNTRACKED_PREVIEW_BYTES);
+    if (buf.includes(0)) {
+      return {
+        ...empty,
+        subtitle: '未跟踪的二进制文件',
+        files: [
+          {
+            path: cleanRel,
+            oldPath: null,
+            changeType: 'added',
+            addedLines: 0,
+            removedLines: 0,
+            binary: true,
+            hunks: [],
+            note: '未跟踪的二进制文件，无法按文本行预览。',
+          },
+        ],
+      };
+    }
+    const text = buf.toString('utf8').replace(/\r\n/g, '\n');
+    const allLines = text.length === 0 ? [] : text.split('\n');
+    const truncated = allLines.length > MAX_PATCH_LINES;
+    const shown = truncated ? allLines.slice(0, MAX_PATCH_LINES) : allLines;
+    const diffLines: DiffLine[] = shown.map((t, idx) => ({
+      type: 'add',
+      oldLine: null,
+      newLine: idx + 1,
+      text: t,
+    }));
+    const rawPatch = shown.map((t) => `+${t}`).join('\n');
+    return {
+      ...empty,
+      subtitle: '未跟踪的新文件（尚未加入 Git）',
+      files: [
+        {
+          path: cleanRel,
+          oldPath: null,
+          changeType: 'added',
+          addedLines: shown.length,
+          removedLines: 0,
+          binary: false,
+          hunks: shown.length
+            ? [{ oldStart: 0, oldCount: 0, newStart: 1, newCount: shown.length, lines: diffLines }]
+            : [],
+          note: truncated ? `文件超过 ${MAX_PATCH_LINES} 行，已截断预览。` : null,
+        },
+      ],
+      totalAdded: shown.length,
+      totalRemoved: 0,
+      truncated,
+      rawPatch,
+    };
+  } catch (err) {
+    return {
+      ...empty,
+      error: err instanceof Error ? err.message : 'file_unreadable',
+    };
+  }
 }

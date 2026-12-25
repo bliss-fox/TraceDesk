@@ -2,25 +2,25 @@
 
 2026-12-25 · [首页说明](../README.md) · [项目愿景](PROJECT_VISION.md) · [系统设计](design.md) · [长期记忆](PROJECT_MEMORY.md) · [开发约定](../AGENTS.md)
 
-## 当前版本与进展（`1.0.0-dev`）
+## 当前版本与进展（`v1.0.0`）
 
-已完成深度精简与整体功能完成度重构，TraceDesk 已从阶段性验证原型收敛为可日常使用的通用本地个人工程工作台：
+已完成全部 4 个阶段的深度精简与日常工程工作台完整度建设，TraceDesk 达到可日常主力使用的 `v1.0.0` 版本：
 
 - **冗余清理**：移除了历史 `examples/`、`templates/`、早期调研文档、`test-control.ts` 与打包 E2E 脚手架、`synthetic_p1` 玩具模式、`TraceDesk`/`Genesis`/`ReplayDelta` 专属硬编码正则、`delivery-verify.ts` / `worktree-domain.ts` 交付仪式，以及 `revocations.json` 僵尸留存机制。
-- **核心架构升级**：
-  - 渲染层迁移至安全自定义协议 `app://tracedesk/` + 原生 ES Module + 共享 `.d.ts` 类型契约 + 原生 `<dialog>` 与浅/深色主题自适应。
+- **核心架构与安全护栏**：
+  - 渲染层基于安全自定义协议 `app://tracedesk/` + 原生 ES Module + 共享 `.d.ts` 类型契约 + 原生 `<dialog>` 与浅/深色主题自适应，零外部运行时 npm 依赖。
   - SQLite 升级至 `schema_version = 4`（含 v1–v3 平滑迁移），精简为 `workspaces`、`project_snapshots`、`project_snapshot_blobs`、`collection_checks`、`tasks`、`decisions`、`verification_runs`、`app_settings` 核心表。
-  - 完整保留 `sandbox: true`、严格 CSP、`@electron/fuses`、只读 Git 词法配置防注入、符号链接/硬链接拦截与单写入者 `utilityProcess`。
-- **补齐的桌面工作台能力**：
-  - **多项目总览 Dashboard** + 侧边栏实时搜索（`Ctrl+K`）+ 置顶/重命名/移出项目 + 窗口尺寸与位置记忆 + 系统通知。
-  - **通用 Markdown + Git Worktree 引擎**：扩展扫描目录并真实提取标题下拉列表；展示具体脏文件清单、关联工作树领先/落后状态与有界提交历史。
-  - **真实逐行快照 Diff**：任意两个历史快照或「快照 vs 当前磁盘副本」红绿行号对比。
-  - **工程记忆闭环**：任务全周期（含文档 `- [ ]` 一键转入）、工程决策关联文件变更自动标 `needs_revisit`、验证运行与失败反证并排保留。
-  - **一键交接简报**：即时预览、复制到剪贴板、导出 `.md` 文件与在资源管理器中定位文件/目录。
+  - 完整保留 `sandbox: true`、严格 CSP、`@electron/fuses`、只读 Git 词法配置防注入（含 `--no-ext-diff --no-textconv`）、符号链接/硬链接拦截与单写入者 `utilityProcess`。
+- **`v1.0.0` 桌面工作台完整能力**：
+  - **多项目总览 + 跨项目待处理提醒 + `Ctrl+K` 全局检索**：首页一屏聚合全部项目的未解反证、待重审决策、阻塞任务与采集异常并一键直达；`Ctrl+K` 全局命令面板支持跨所有项目检索工作区、任务、工程决策、验证反证与文档标题并高亮定位。
+  - **通用 Markdown + 只读 Git 补丁预览**：自动扫描多目录文档与真实标题；点击概览页任意脏文件可预览实时 `git diff HEAD`（含未跟踪文件有界预览、干净文件识别与二进制保护），点击任意提交可查看提交详情、文件快跳芯片与彩色 Unified Patch 并一键复制。
+  - **逐行快照 Diff 与文件导航**：任意两个历史快照或「快照 vs 当前磁盘副本」红绿行号对比，附带路径过滤、文件跳转芯片与一键复制差异。
+  - **工程记忆闭环与直达差异**：任务全周期（含文档 `- [ ]` 一键转入）与页签内检索筛选；工程决策支持内联编辑、关联文件变动自动标 `needs_revisit` 且点击关联文件芯片直达最新差异；历史失败反证与后续通过并排保留。
+  - **一键交接简报与桌面集成**：即时预览、复制到剪贴板、导出 `.md` 文件、资源管理器定位、窗口位置记忆、系统通知与一致性 SQLite 备份恢复。
 
-## 后续可继续打磨的方向
+## 后续可选演进方向
 
-- 结合真实多仓库日常使用反馈，持续优化大仓库下的 Diff 导航与任务/决策检索体验。
+- 结合真实多仓库日常使用反馈持续打磨交互细节。
 - 视跨平台需要扩展 macOS / Linux 打包脚本。
 
 <a id="update"></a>

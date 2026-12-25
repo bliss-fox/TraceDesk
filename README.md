@@ -17,10 +17,10 @@ TraceDesk is a local-first, zero-runtime-dependency personal engineering workben
 
 | 模块 / Feature | 说明 | What it does |
 | --- | --- | --- |
-| **多项目总览 Dashboard** | 一屏汇总全部已接入项目、分支/HEAD、脏文件数、活跃任务、待重审决策与未解反证；支持置顶、重命名、实时搜索（`Ctrl+K`）与移出工作台。 | Overview cards across all local repos with pin, rename, live search (`Ctrl+K`), and safe removal (never touches repo files). |
-| **通用 Markdown + Git 工作树** | 自动扫描根目录、`docs/`、`adr/`、`plans/`、`design/` 下的文档并提取标题下拉列表；展示具体脏文件清单、关联 Git Worktrees（含领先/落后主线）与提交历史。 | Auto-discovers Markdown docs with real heading dropdowns, dirty file lists, linked worktrees (ahead/behind mainline), and commit history. |
-| **逐行快照 Diff** | 基于本地 SQLite 版本化快照正文，支持任意两个历史快照或「快照 vs 当前磁盘副本」的逐行红绿差异对比。 | Line-by-line unified diffs between any two snapshots or against the live working tree on disk. |
-| **工程记忆与失败反证** | 记录任务全周期、工程决策（理由/放弃方案/约束）与验证运行；关联文件修改自动高亮「建议重审」而不覆写原理由，历史失败反证永久保留。 | Tracks tasks, engineering decisions (auto-flagged `needs_revisit` when linked files change), and verification runs preserving failed counterexamples. |
+| **多项目总览与待处理提醒** | 一屏汇总全部已接入项目、分支/HEAD、脏文件数、活跃任务、待重审决策与未解反证；聚合跨项目待处理提醒流，支持 `Ctrl+K` 跨项目全局检索直达、置顶、重命名与安全移出。 | Dashboard across all local repos with a cross-project attention feed, `Ctrl+K` global search command palette, pin, rename, and safe removal (never touches repo files). |
+| **通用 Markdown + Git 工作树与补丁预览** | 自动扫描根目录、`docs/`、`adr/`、`plans/`、`design/` 下的文档并提取真实标题下拉列表；支持点击脏文件预览实时 `git diff`（含未跟踪预览与二进制识别）、点击任意提交查看改动补丁，以及关联 Worktrees 领先/落后状态。 | Auto-discovers Markdown docs with real heading dropdowns, inspects live dirty-file diffs and commit patches read-only (`--no-ext-diff --no-textconv`), and tracks linked worktrees. |
+| **逐行快照 Diff 与文件导航** | 基于本地 SQLite 版本化快照正文，支持任意两个历史快照或「快照 vs 当前磁盘副本」的逐行红绿差异对比，附带路径筛选、文件快跳芯片与一键复制差异。 | Line-by-line unified diffs between any two snapshots or against the live working tree, with path filtering, file jump chips, and one-click diff copy. |
+| **工程记忆与失败反证** | 记录任务全周期、工程决策（支持内联编辑与理由/放弃方案/约束完整留存）与验证运行；关联文件修改自动高亮「建议重审」且支持一键直达文件差异；历史失败反证永久保留，支持页签内检索与状态筛选。 | Tracks tasks, editable engineering decisions (auto-flagged `needs_revisit` with direct jump to changed-file diffs), and verification runs preserving failed counterexamples with instant in-tab filtering. |
 | **一键交接简报与桌面集成** | 自动汇总仓库状态、变更、任务、决策与反证，一键复制到剪贴板或导出 `.md`；支持资源管理器定位、窗口位置记忆、系统通知与 SQLite 一致性备份恢复。 | Generates copy/export-ready Markdown handoff briefs plus Explorer reveal, persisted window bounds, desktop notifications, and verified SQLite backup/restore. |
 
 ## 本地运行与打包 · Quick Start

@@ -4,6 +4,7 @@ import {
   SCHEMA_VERSION,
   type AppPreferences,
   type AppStatePayload,
+  type AttentionFeedItem,
   type BackupStatus,
   type RuntimeHealth,
   type WindowBoundsSetting,
@@ -65,6 +66,7 @@ export class WorkerHost {
     lastBackupSha256: null,
   };
   private cachedWorkspaces: WorkspaceSummary[] = [];
+  private cachedAttentionFeed: AttentionFeedItem[] = [];
 
   constructor(options: {
     workerEntryPath: string;
@@ -118,6 +120,7 @@ export class WorkerHost {
     return {
       runtime: this.getRuntimeHealth(),
       workspaces: this.cachedWorkspaces,
+      attentionFeed: this.cachedAttentionFeed,
     };
   }
 
@@ -184,6 +187,7 @@ export class WorkerHost {
     this.preferences = ready.preferences;
     this.savedWindowBounds = ready.windowBounds;
     this.cachedWorkspaces = ready.workspaces;
+    this.cachedAttentionFeed = ready.attentionFeed;
     this.workerState = 'ready';
     this.workerLastError = null;
     this.onStateUpdate(this.getCachedState(), reason);
@@ -228,6 +232,7 @@ export class WorkerHost {
         this.preferences = maybeEvent.payload.preferences;
         this.dbSizeBytes = maybeEvent.payload.dbSizeBytes;
         this.cachedWorkspaces = maybeEvent.payload.workspaces;
+        this.cachedAttentionFeed = maybeEvent.payload.attentionFeed;
         this.onStateUpdate(this.getCachedState(), maybeEvent.payload.reason, maybeEvent.payload.changeNotice);
       }
     });
@@ -325,6 +330,7 @@ export class WorkerHost {
       this.preferences = state.preferences;
       this.dbSizeBytes = state.dbSizeBytes;
       this.cachedWorkspaces = state.workspaces;
+      this.cachedAttentionFeed = state.attentionFeed;
     }
     return this.getCachedState();
   }

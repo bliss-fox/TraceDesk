@@ -6,13 +6,44 @@ export type DiffViewState = {
   afterId: number | null; // null when compareLive === true
   compareLive: boolean;
   result: SnapshotDiffResult | null;
+  fileFilter?: string;
 };
+
+export type DiffTabHandlers = {
+  onSelectCompare: (beforeId: number | null, afterId: number | null, compareLive: boolean) => void;
+  onCopyDiff?: (text: string) => void;
+  onFilterChange?: (query: string) => void;
+};
+
+function serializeSnapshotDiff(diff: SnapshotDiffResult, files: FileTextDiff[]): string {
+  const parts: string[] = [
+    `# ${diff.beforeLabel} -> ${diff.afterLabel}`,
+    `# HEAD: ${diff.beforeHead ?? 'none'} -> ${diff.afterHead ?? 'none'}`,
+    '',
+  ];
+  for (const f of files) {
+    parts.push(`--- a/${f.relativePath}`);
+    parts.push(`+++ b/${f.relativePath}`);
+    if (f.hunks.length === 0 && f.note) {
+      parts.push(`# ${f.note}`);
+    }
+    for (const h of f.hunks) {
+      parts.push(`@@ -${h.oldStart},${h.oldCount} +${h.newStart},${h.newCount} @@`);
+      for (const line of h.lines) {
+        const prefix = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
+        parts.push(`${prefix}${line.text}`);
+      }
+    }
+    parts.push('');
+  }
+  return parts.join('\n').trimEnd() + '\n';
+}
 
 export function renderDiffTab(
   container: HTMLElement,
   snapshots: ProjectSnapshot[],
   state: DiffViewState,
-  onSelectCompare: (beforeId: number | null, afterId: number | null, compareLive: boolean) => void,
+  handlers: DiffTabHandlers,
 ): void {
   if (snapshots.length === 0) {
     container.innerHTML = `
@@ -41,7 +72,7 @@ export function renderDiffTab(
     ),
   ].join('');
 
-  const renderFileDiff = (file: FileTextDiff): string => {
+  const renderFileDiff = (file: FileTextDiff, idx: number): string => {
     const tone = file.changeType === 'added' ? 'green' : file.changeType === 'removed' ? 'red' : 'amber';
     const typeLabel = file.changeType === 'added' ? '新增' : file.changeType === 'removed' ? '删除' : '修改';
 
@@ -81,7 +112,7 @@ export function renderDiffTab(
         `;
 
     return `
-      <div class="diff-file-card">
+      <div id="diff-file-${idx}" class="diff-file-card" data-diff-path="${esc(file.relativePath.toLowerCase())}">
         <div class="diff-file-header">
           <div class="row">
             <span class="pill ${tone}">${typeLabel}</span>
@@ -100,6 +131,7 @@ export function renderDiffTab(
   };
 
   const diff = state.result;
+  const initialFilter = state.fileFilter ?? '';
   const summaryHtml = diff
     ? `
       <div class="panel">
@@ -114,12 +146,38 @@ export function renderDiffTab(
             <span class="pill green">新增 ${diff.addedCount}</span>
             <span class="pill amber">修改 ${diff.modifiedCount}</span>
             <span class="pill red">删除 ${diff.removedCount}</span>
+            ${
+              diff.files.length > 0 && handlers.onCopyDiff
+                ? '<button id="btnCopyDiff" class="btn quiet btn-sm" type="button">复制差异</button>'
+                : ''
+            }
           </div>
         </div>
         ${
-          diff.files.length === 0
-            ? '<p class="small muted mt-md">两个版本之间的跟踪文档内容完全一致，没有逐行差异。</p>'
-            : diff.files.map(renderFileDiff).join('')
+          diff.files.length > 0
+            ? `
+              <div class="toolbar-row mt-sm">
+                <input
+                  id="diffFileFilter"
+                  class="input input-compact mono"
+                  type="search"
+                  value="${esc(initialFilter)}"
+                  placeholder="按文件路径筛选差异…"
+                  aria-label="按文件路径筛选差异"
+                >
+                <div class="diff-jump-bar" id="diffJumpBar">
+                  ${diff.files
+                    .map(
+                      (f, idx) =>
+                        `<button type="button" class="diff-jump-chip mono" data-jump-file="${idx}" data-chip-path="${esc(f.relativePath.toLowerCase())}">${esc(f.relativePath)} <span class="text-success">+${f.addedLines}</span>/<span class="text-danger">-${f.removedLines}</span></button>`,
+                    )
+                    .join('')}
+                </div>
+              </div>
+              <div id="diffFilesWrap">${diff.files.map(renderFileDiff).join('')}</div>
+              <p id="diffFilterEmpty" class="small muted mt-md hidden">没有匹配当前路径过滤条件的差异文件。</p>
+            `
+            : '<p class="small muted mt-md">两个版本之间的跟踪文档内容完全一致，没有逐行差异。</p>'
         }
       </div>
     `
@@ -147,13 +205,56 @@ export function renderDiffTab(
     const aVal = (container.querySelector('#selDiffAfter') as HTMLSelectElement).value;
     const beforeId = bVal ? Number(bVal) : null;
     if (aVal === 'LIVE') {
-      onSelectCompare(beforeId, null, true);
+      handlers.onSelectCompare(beforeId, null, true);
     } else {
-      onSelectCompare(beforeId, Number(aVal), false);
+      handlers.onSelectCompare(beforeId, Number(aVal), false);
     }
   };
 
   container.querySelector('#btnRunDiff')?.addEventListener('click', trigger);
   container.querySelector('#selDiffBefore')?.addEventListener('change', trigger);
   container.querySelector('#selDiffAfter')?.addEventListener('change', trigger);
+
+  if (diff && diff.files.length > 0) {
+    const filterInput = container.querySelector('#diffFileFilter') as HTMLInputElement | null;
+    const emptyMsg = container.querySelector('#diffFilterEmpty') as HTMLElement | null;
+
+    const applyFileFilter = (raw: string) => {
+      const q = raw.trim().toLowerCase();
+      let visibleCount = 0;
+      for (const card of container.querySelectorAll<HTMLElement>('[data-diff-path]')) {
+        const show = !q || (card.dataset.diffPath ?? '').includes(q);
+        card.classList.toggle('hidden', !show);
+        if (show) visibleCount += 1;
+      }
+      for (const chip of container.querySelectorAll<HTMLElement>('[data-chip-path]')) {
+        const show = !q || (chip.dataset.chipPath ?? '').includes(q);
+        chip.classList.toggle('hidden', !show);
+      }
+      emptyMsg?.classList.toggle('hidden', visibleCount > 0);
+    };
+
+    if (initialFilter) applyFileFilter(initialFilter);
+
+    filterInput?.addEventListener('input', () => {
+      applyFileFilter(filterInput.value);
+      handlers.onFilterChange?.(filterInput.value);
+    });
+
+    for (const chip of container.querySelectorAll<HTMLButtonElement>('[data-jump-file]')) {
+      chip.addEventListener('click', () => {
+        container
+          .querySelector(`#diff-file-${chip.dataset.jumpFile}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+
+    container.querySelector('#btnCopyDiff')?.addEventListener('click', () => {
+      const q = (filterInput?.value ?? '').trim().toLowerCase();
+      const targetFiles = q
+        ? diff.files.filter((f) => f.relativePath.toLowerCase().includes(q))
+        : diff.files;
+      handlers.onCopyDiff?.(serializeSnapshotDiff(diff, targetFiles));
+    });
+  }
 }

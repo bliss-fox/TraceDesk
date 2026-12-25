@@ -110,6 +110,34 @@ export type CommitHistoryEntry = {
   subject: string;
 };
 
+export type GitPatchFile = {
+  path: string;
+  oldPath: string | null;
+  changeType: 'added' | 'modified' | 'deleted' | 'renamed';
+  addedLines: number;
+  removedLines: number;
+  binary: boolean;
+  hunks: DiffHunk[];
+  note: string | null;
+};
+
+export type GitPatchView = {
+  mode: 'commit' | 'dirty_file';
+  title: string;
+  subtitle: string;
+  oid: string | null;
+  shortOid: string | null;
+  authorName: string | null;
+  authoredAt: string | null;
+  body: string;
+  files: GitPatchFile[];
+  totalAdded: number;
+  totalRemoved: number;
+  truncated: boolean;
+  rawPatch: string;
+  error: string | null;
+};
+
 export type RepoGitOverview = {
   isGitRepo: boolean;
   gitAuthorized: boolean;
@@ -447,9 +475,42 @@ export type RuntimeHealth = {
   preferences: AppPreferences;
 };
 
+export type GlobalSearchHitKind = 'workspace' | 'decision' | 'run' | 'task' | 'doc';
+
+export type GlobalSearchHit = {
+  kind: GlobalSearchHitKind;
+  workspaceId: string;
+  workspaceLabel: string;
+  targetTab: 'overview' | 'tasks' | 'memory' | 'diff';
+  itemId: string | null;
+  title: string;
+  subtitle: string;
+  snippet: string;
+  badge: string;
+  severity: 'normal' | 'warn' | 'error';
+  snapshotId: number | null;
+  relativePath: string | null;
+  lineStart: number | null;
+};
+
+export type AttentionFeedKind = 'revisit_decision' | 'unresolved_fail' | 'blocked_task' | 'check_error';
+
+export type AttentionFeedItem = {
+  kind: AttentionFeedKind;
+  workspaceId: string;
+  workspaceLabel: string;
+  targetTab: 'overview' | 'tasks' | 'memory';
+  itemId: string | null;
+  title: string;
+  detail: string;
+  severity: 'warn' | 'error';
+  updatedAt: string;
+};
+
 export type AppStatePayload = {
   runtime: RuntimeHealth;
   workspaces: WorkspaceSummary[];
+  attentionFeed: AttentionFeedItem[];
 };
 
 export type ReconcileResult = {
@@ -518,6 +579,9 @@ export type TraceDeskApi = {
     lineEnd?: number | null;
   }) => Promise<ProjectEvidenceView>;
   getRepoGitOverview: (workspaceId: string, commitLimit?: number) => Promise<RepoGitOverview>;
+  getCommitDiff: (workspaceId: string, oid: string) => Promise<GitPatchView>;
+  getDirtyFileDiff: (workspaceId: string, relativePath: string) => Promise<GitPatchView>;
+  searchGlobal: (query: string, limit?: number) => Promise<GlobalSearchHit[]>;
 
   // Tasks
   listTasks: (workspaceId: string) => Promise<TaskRecord[]>;

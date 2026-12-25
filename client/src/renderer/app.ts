@@ -11,7 +11,8 @@ import type {
 } from '../shared/types.js';
 import { renderDashboardView } from './dashboard-view.js';
 import { renderDiffTab, type DiffViewState } from './diff-view.js';
-import { renderMemoryTab, renderTasksTab } from './memory-view.js';
+import { openGitDiffModal, openGlobalSearchModal } from './inspect-modals.js';
+import { renderMemoryTab, renderTasksTab, type MemoryFilterState } from './memory-view.js';
 import { renderOverviewTab, renderScopeTab } from './overview-view.js';
 import {
   openAddProjectModal,
@@ -30,6 +31,13 @@ let selectedWorkspaceId: string | null = null; // null = Dashboard Home
 let activeTab: ProjectTabKey = 'overview';
 let sidebarSearchQuery = '';
 let taskStatusFilter: TaskStatus | 'all' = 'all';
+let taskSearchQuery = '';
+let memoryFilters: MemoryFilterState = {
+  decisionStatus: 'all',
+  decisionQuery: '',
+  runFilter: 'all',
+  runQuery: '',
+};
 let commitLimit = 40;
 
 let cachedSnapshots: ProjectSnapshot[] = [];
@@ -66,10 +74,20 @@ function hasActiveFormEdit(): boolean {
     if (document.querySelector('#panel-tasks .task-edit-panel:not(.hidden)')) return true;
   } else if (activeTab === 'memory') {
     if (document.querySelector('#panel-memory details[open]')) return true;
+    if (document.querySelector('#panel-memory .dec-edit-panel:not(.hidden)')) return true;
   } else if (activeTab === 'scope') {
     if (scopeFormDirty) return true;
   }
   return false;
+}
+
+function flushDeferredRenderIfIdle(): void {
+  if (!deferredTabRender) return;
+  if (hasActiveFormEdit()) return;
+  const summary = getSelectedSummary();
+  if (!summary) return;
+  deferredTabRender = false;
+  renderActiveProjectTab(summary);
 }
 
 function showBanner(tone: 'ok' | 'warn' | 'error', text: string): void {
@@ -327,25 +345,32 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
           cachedGitOverview = await api.getRepoGitOverview(ws.workspaceId, commitLimit);
           renderAll();
         }),
+      onInspectDirtyFile: (relativePath) => void openDirtyFileDiffFlow(ws.workspaceId, relativePath),
+      onInspectCommit: (oid) => void openCommitDiffFlow(ws.workspaceId, oid),
     });
   } else if (activeTab === 'diff') {
-    renderDiffTab(document.getElementById('panel-diff')!, cachedSnapshots, diffState, (beforeId, afterId, compareLive) =>
-      void runAction(async () => {
-        diffUserCustomized = true;
-        diffState = { beforeId, afterId, compareLive, result: null };
-        renderActiveProjectTab(summary);
-        const result = await api.diffSnapshots({
-          workspaceId: ws.workspaceId,
-          beforeSnapshotId: beforeId,
-          afterSnapshotId: afterId,
-          compareLive,
-        });
-        diffState = { beforeId, afterId, compareLive, result };
-        renderActiveProjectTab(summary);
-      }),
-    );
+    renderDiffTab(document.getElementById('panel-diff')!, cachedSnapshots, diffState, {
+      onSelectCompare: (beforeId, afterId, compareLive) =>
+        void runAction(async () => {
+          diffUserCustomized = true;
+          diffState = { beforeId, afterId, compareLive, result: null, fileFilter: diffState.fileFilter };
+          renderActiveProjectTab(summary);
+          const result = await api.diffSnapshots({
+            workspaceId: ws.workspaceId,
+            beforeSnapshotId: beforeId,
+            afterSnapshotId: afterId,
+            compareLive,
+          });
+          diffState = { beforeId, afterId, compareLive, result, fileFilter: diffState.fileFilter };
+          renderActiveProjectTab(summary);
+        }),
+      onCopyDiff: (text) => void copyWithToast(text, '快照差异'),
+      onFilterChange: (q) => {
+        diffState = { ...diffState, fileFilter: q };
+      },
+    });
   } else if (activeTab === 'tasks') {
-    renderTasksTab(document.getElementById('panel-tasks')!, summary, cachedTasks, taskStatusFilter, {
+    renderTasksTab(document.getElementById('panel-tasks')!, summary, cachedTasks, taskStatusFilter, taskSearchQuery, {
       onCreateTask: (input) =>
         void runAction(async () => {
           await api.createTask({ workspaceId: ws.workspaceId, ...input });
@@ -372,9 +397,13 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
         taskStatusFilter = next;
         renderActiveProjectTab(summary);
       },
+      onSearchChange: (q) => {
+        taskSearchQuery = q;
+      },
+      onFormCancel: () => flushDeferredRenderIfIdle(),
     });
   } else if (activeTab === 'memory') {
-    renderMemoryTab(document.getElementById('panel-memory')!, summary, cachedDecisions, cachedRuns, {
+    renderMemoryTab(document.getElementById('panel-memory')!, summary, cachedDecisions, cachedRuns, memoryFilters, {
       onCreateDecision: (input) =>
         void runAction(async () => {
           await api.createDecision({ workspaceId: ws.workspaceId, ...input });
@@ -384,7 +413,14 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
       onUpdateDecision: (input) =>
         void runAction(async () => {
           await api.updateDecision({ workspaceId: ws.workspaceId, ...input });
-          showBanner('ok', input.reconfirmActive ? '已重新确认该决策有效并更新文件基线。' : '已更新决策状态。');
+          showBanner(
+            'ok',
+            input.reconfirmActive
+              ? '已重新确认该决策有效并更新文件基线。'
+              : input.title !== undefined
+                ? '已保存工程决策修改。'
+                : '已更新决策状态。',
+          );
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
       onDeleteDecision: (decisionId, title) =>
@@ -398,6 +434,7 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
           await api.deleteDecision(ws.workspaceId, decisionId);
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
+      onInspectLinkedFileDiff: (relativePath) => void inspectDecisionFileDiffFlow(summary, relativePath),
       onCreateRun: (input) =>
         void runAction(async () => {
           await api.createRun({ workspaceId: ws.workspaceId, ...input });
@@ -420,6 +457,12 @@ function renderActiveProjectTab(summary: WorkspaceSummary): void {
           await api.deleteRun(ws.workspaceId, runId);
           await refreshAndReloadDetails(ws.workspaceId, { includeGit: false, includeDiff: false });
         }),
+      onFilterChange: (patch) => {
+        const needsRerender = patch.decisionStatus !== undefined || patch.runFilter !== undefined;
+        memoryFilters = { ...memoryFilters, ...patch };
+        if (needsRerender) renderActiveProjectTab(summary);
+      },
+      onFormCancel: () => flushDeferredRenderIfIdle(),
     });
   } else if (activeTab === 'scope') {
     scopeFormDirty = false;
@@ -458,7 +501,7 @@ function renderAll(options: { preserveActiveForm?: boolean } = {}): void {
     deferredTabRender = false;
     dashEl.classList.remove('hidden');
     projEl.classList.add('hidden');
-    renderDashboardView(dashEl, appState?.workspaces ?? [], {
+    renderDashboardView(dashEl, appState?.workspaces ?? [], appState?.attentionFeed ?? [], {
       onAddProject: () => void addProjectFlow(),
       onRefreshAll: () =>
         void runAction(async () => {
@@ -472,6 +515,12 @@ function renderAll(options: { preserveActiveForm?: boolean } = {}): void {
           }
         }),
       onSelectWorkspace: (id) => void selectWorkspace(id),
+      onOpenAttentionItem: (item) =>
+        void navigateToTarget({
+          workspaceId: item.workspaceId,
+          targetTab: item.targetTab,
+          itemId: item.itemId,
+        }),
       onPinWorkspace: (id, pinned) =>
         void runAction(async () => {
           await api.pinWorkspace(id, pinned);
@@ -512,6 +561,167 @@ async function copyWithToast(text: string, label: string): Promise<void> {
   await runAction(async () => {
     await api.copyText(text);
     showBanner('ok', `已复制${label}到剪贴板。`);
+  });
+}
+
+async function openCommitDiffFlow(workspaceId: string, oid: string): Promise<void> {
+  await runAction(async () => {
+    const view = await api.getCommitDiff(workspaceId, oid);
+    openGitDiffModal(view, {
+      onCopy: (text, label) => void copyWithToast(text, label),
+    });
+  });
+}
+
+async function openDirtyFileDiffFlow(workspaceId: string, relativePath: string): Promise<void> {
+  await runAction(async () => {
+    const view = await api.getDirtyFileDiff(workspaceId, relativePath);
+    openGitDiffModal(view, {
+      onCopy: (text, label) => void copyWithToast(text, label),
+      onRevealFile: (rel) =>
+        void runAction(async () => {
+          await api.openInExplorer({ workspaceId, relativePath: rel });
+        }),
+    });
+  });
+}
+
+async function inspectDecisionFileDiffFlow(summary: WorkspaceSummary, relativePath: string): Promise<void> {
+  const ws = summary.workspace;
+  const wt = summary.latestSnapshot?.worktree ?? ws.lastWorktree;
+  const isDirtyInGit = Boolean(
+    ws.projectScope.allowGit && wt?.isGitRepo && wt.dirtyFiles.some((f) => f.path === relativePath),
+  );
+
+  if (isDirtyInGit) {
+    await openDirtyFileDiffFlow(ws.workspaceId, relativePath);
+    return;
+  }
+
+  if (ws.projectScope.allowedPaths.includes(relativePath) && cachedSnapshots.length > 0) {
+    activeTab = 'diff';
+    diffUserCustomized = true;
+    const latest = cachedSnapshots[cachedSnapshots.length - 1];
+    const prev = cachedSnapshots.length >= 2 ? cachedSnapshots[cachedSnapshots.length - 2] : null;
+    const beforeId = prev ? prev.id : latest.id;
+    const afterId = prev ? latest.id : null;
+    const compareLive = !prev;
+    diffState = { beforeId, afterId, compareLive, result: null, fileFilter: relativePath };
+    renderActiveProjectTab(summary);
+    await runAction(async () => {
+      const result = await api.diffSnapshots({
+        workspaceId: ws.workspaceId,
+        beforeSnapshotId: beforeId,
+        afterSnapshotId: afterId,
+        compareLive,
+      });
+      if (selectedWorkspaceId !== ws.workspaceId) return;
+      diffState = { beforeId, afterId, compareLive, result, fileFilter: relativePath };
+      renderActiveProjectTab(summary);
+      showBanner('ok', `已定位到关联文件快照差异：${relativePath}`);
+    });
+    return;
+  }
+
+  if (ws.projectScope.allowGit && wt?.isGitRepo) {
+    await openDirtyFileDiffFlow(ws.workspaceId, relativePath);
+    return;
+  }
+
+  showBanner('warn', `文件「${relativePath}」未纳入文档快照且未启用 Git，无法直接比对差异。`);
+}
+
+function highlightItemCard(itemId: string): void {
+  const selector = `[data-dec-id="${CSS.escape(itemId)}"], [data-run-id="${CSS.escape(itemId)}"], [data-task-id="${CSS.escape(itemId)}"]`;
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.remove('highlight-flash');
+  void el.offsetWidth;
+  el.classList.add('highlight-flash');
+}
+
+async function navigateToTarget(target: {
+  workspaceId: string;
+  targetTab: ProjectTabKey;
+  itemId?: string | null;
+  snapshotId?: number | null;
+  relativePath?: string | null;
+  lineStart?: number | null;
+}): Promise<void> {
+  if (selectedWorkspaceId !== target.workspaceId) {
+    selectedWorkspaceId = target.workspaceId;
+    commitLimit = 40;
+    cachedSnapshots = [];
+    cachedGitOverview = null;
+    cachedScopePreview = null;
+    cachedTasks = [];
+    cachedDecisions = [];
+    cachedRuns = [];
+    diffUserCustomized = false;
+    scopeFormDirty = false;
+    deferredTabRender = false;
+    taskStatusFilter = 'all';
+    taskSearchQuery = '';
+    memoryFilters = { decisionStatus: 'all', decisionQuery: '', runFilter: 'all', runQuery: '' };
+    diffState = { beforeId: null, afterId: null, compareLive: true, result: null };
+  }
+  activeTab = target.targetTab;
+  // Clear restrictive status filters when jumping straight to an item so the card is visible
+  if (target.itemId && target.targetTab === 'memory') {
+    memoryFilters = { decisionStatus: 'all', decisionQuery: '', runFilter: 'all', runQuery: '' };
+  } else if (target.itemId && target.targetTab === 'tasks') {
+    taskStatusFilter = 'all';
+    taskSearchQuery = '';
+  }
+
+  renderAll();
+  await runAction(async () => {
+    const ok = await loadWorkspaceDetails(target.workspaceId, {
+      includeGit: target.targetTab === 'overview',
+      includeDiff: target.targetTab === 'diff',
+    });
+    if (!ok) return;
+    renderAll();
+
+    if (target.snapshotId && target.relativePath) {
+      const ev = await api.getEvidence({
+        workspaceId: target.workspaceId,
+        snapshotId: target.snapshotId,
+        relativePath: target.relativePath,
+        locator: target.relativePath,
+        lineStart: target.lineStart ?? 1,
+        lineEnd: (target.lineStart ?? 1) + 25,
+      });
+      openEvidenceModal(
+        ev,
+        (p) => void copyWithToast(p, '相对路径'),
+        (rel) =>
+          void runAction(async () => {
+            await api.openInExplorer({ workspaceId: target.workspaceId, relativePath: rel });
+          }),
+      );
+      return;
+    }
+
+    if (target.itemId) {
+      highlightItemCard(target.itemId);
+    }
+  });
+}
+
+function openGlobalSearchFlow(): void {
+  openGlobalSearchModal({
+    onSearch: (q) => api.searchGlobal(q, 40),
+    onSelect: (hit) =>
+      void navigateToTarget({
+        workspaceId: hit.workspaceId,
+        targetTab: hit.targetTab,
+        itemId: hit.itemId,
+        snapshotId: hit.snapshotId,
+        relativePath: hit.relativePath,
+        lineStart: hit.lineStart,
+      }),
   });
 }
 
@@ -629,10 +839,18 @@ async function selectWorkspace(workspaceId: string): Promise<void> {
   selectedWorkspaceId = workspaceId;
   activeTab = 'overview';
   commitLimit = 40;
+  cachedSnapshots = [];
+  cachedGitOverview = null;
   cachedScopePreview = null;
+  cachedTasks = [];
+  cachedDecisions = [];
+  cachedRuns = [];
   diffUserCustomized = false;
   scopeFormDirty = false;
   deferredTabRender = false;
+  taskStatusFilter = 'all';
+  taskSearchQuery = '';
+  memoryFilters = { decisionStatus: 'all', decisionQuery: '', runFilter: 'all', runQuery: '' };
   diffState = { beforeId: null, afterId: null, compareLive: true, result: null };
   renderAll();
   await runAction(async () => {
@@ -703,6 +921,7 @@ function wireEvents(): void {
     selectedWorkspaceId = null;
     renderAll();
   });
+  document.getElementById('btnGlobalSearch')?.addEventListener('click', () => openGlobalSearchFlow());
   document.getElementById('btnAddProject')?.addEventListener('click', () => void addProjectFlow());
   document.getElementById('btnOpenSettings')?.addEventListener('click', () => {
     if (!appState) return;
@@ -756,7 +975,13 @@ function wireEvents(): void {
     activeTab = tabBtn.dataset.tab as ProjectTabKey;
     tabBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (prevTab !== activeTab) scopeFormDirty = false;
-    if (activeTab === 'scope' && selectedWorkspaceId && !cachedScopePreview) {
+    if (activeTab === 'overview' && selectedWorkspaceId && !cachedGitOverview) {
+      const wsId = selectedWorkspaceId;
+      await runAction(async () => {
+        const git = await api.getRepoGitOverview(wsId, commitLimit);
+        if (selectedWorkspaceId === wsId) cachedGitOverview = git;
+      });
+    } else if (activeTab === 'scope' && selectedWorkspaceId && !cachedScopePreview) {
       await runAction(async () => {
         cachedScopePreview = await api.previewProjectScope(selectedWorkspaceId!);
       });
@@ -798,12 +1023,11 @@ function wireEvents(): void {
     void activateTab(tabButtons[nextIdx]);
   });
 
-  // Global keyboard shortcuts: Ctrl+K search, Ctrl+R refresh, Esc clear search
+  // Global keyboard shortcuts: Ctrl+K global search, Ctrl+R refresh, Esc clear sidebar filter
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      openGlobalSearchFlow();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
       e.preventDefault();
       void refreshCurrentWorkspace();

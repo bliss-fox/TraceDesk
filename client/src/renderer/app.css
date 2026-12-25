@@ -550,6 +550,107 @@ dialog::backdrop {
   border-top: 1px solid var(--line);
 }
 
+/* Stage 4: Global Command Palette, Attention Feed, Diff Navigator & Inline Filters */
+.search-palette-input { font-size: 14px; padding: 10px 12px; }
+.search-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.search-item {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  color: var(--ink);
+  cursor: pointer;
+}
+.search-item:hover,
+.search-item.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.diff-jump-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diff-jump-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.diff-jump-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.attention-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.attention-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  border-left-width: 4px;
+  background: var(--surface-alt);
+}
+.attention-row.warn { border-left-color: var(--warn); }
+.attention-row.error { border-left-color: var(--danger); }
+
+.toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.input-compact {
+  width: min(260px, 100%);
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.dec-edit-panel {
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.pill-btn {
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.pill-btn:hover {
+  border-color: var(--accent);
+}
+.commit-subject-btn {
+  text-align: left;
+  font-weight: 500;
+}
+
+@keyframes tdFlashHighlight {
+  0% { box-shadow: 0 0 0 3px var(--accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.highlight-flash {
+  animation: tdFlashHighlight 1.6s ease-out;
+}
+
 @media (max-width: 980px) {
   .layout { grid-template-columns: 1fr; }
   .sidebar-panel { position: static; }

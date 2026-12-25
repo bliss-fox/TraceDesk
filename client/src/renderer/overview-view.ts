@@ -15,6 +15,8 @@ export type OverviewHandlers = {
   onOpenEvidence: (snapshotId: number, citation: EvidenceCitation) => void;
   onConvertChecklistToTask: (item: { title: string; sourceFile: string; sourceLine: number }) => void;
   onLoadMoreCommits: () => void;
+  onInspectDirtyFile: (relativePath: string) => void;
+  onInspectCommit: (oid: string) => void;
 };
 
 export function renderOverviewTab(
@@ -52,7 +54,12 @@ export function renderOverviewTab(
           <tr>
             <td><span class="pill ${tone} mono">${esc(f.code.trim() || f.status)}</span></td>
             <td class="mono">${esc(f.path)}${f.originalPath ? ` <span class="muted">← ${esc(f.originalPath)}</span>` : ''}</td>
-            <td>${isDeleted ? '<span class="xs muted">已删除</span>' : `<button type="button" class="link-btn" data-reveal-rel="${esc(f.path)}">定位文件</button>`}</td>
+            <td>
+              <div class="row">
+                <button type="button" class="link-btn" data-diff-dirty="${esc(f.path)}">查看 Diff</button>
+                ${isDeleted ? '<span class="xs muted">已删除</span>' : `<button type="button" class="link-btn" data-reveal-rel="${esc(f.path)}">定位</button>`}
+              </div>
+            </td>
           </tr>
         `;
       })
@@ -67,7 +74,7 @@ export function renderOverviewTab(
       </div>
       <div class="scroll-260">
         <table class="data-table">
-          <thead><tr><th class="col-w-78">状态</th><th>路径</th><th class="col-w-84">操作</th></tr></thead>
+          <thead><tr><th class="col-w-78">状态</th><th>路径</th><th class="col-w-120">操作</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
@@ -169,11 +176,16 @@ export function renderOverviewTab(
         (c) => `
           <tr>
             <td class="col-w-90">
-              <button type="button" class="link-btn mono" data-copy="${esc(c.oid)}" data-copy-label="完整提交号">${esc(c.shortOid)}</button>
+              <button type="button" class="link-btn mono" data-copy="${esc(c.oid)}" data-copy-label="完整提交号" title="点击复制完整提交号">${esc(c.shortOid)}</button>
             </td>
-            <td>${esc(c.subject)}</td>
+            <td>
+              <button type="button" class="link-btn commit-subject-btn" data-diff-commit="${esc(c.oid)}" title="查看此提交的改动详情">${esc(c.subject)}</button>
+            </td>
             <td class="small muted col-w-120">${esc(c.authorName || '—')}</td>
             <td class="xs muted mono col-w-145">${esc(fmtTime(c.authoredAt))}</td>
+            <td class="col-w-84">
+              <button type="button" class="link-btn" data-diff-commit="${esc(c.oid)}">查看改动</button>
+            </td>
           </tr>
         `,
       )
@@ -181,7 +193,7 @@ export function renderOverviewTab(
     return `
       <div class="scroll-300">
         <table class="data-table">
-          <thead><tr><th>提交</th><th>说明</th><th>作者</th><th>时间</th></tr></thead>
+          <thead><tr><th>提交</th><th>说明</th><th>作者</th><th>时间</th><th>差异</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
@@ -395,6 +407,12 @@ export function renderOverviewTab(
         sourceLine: Number(btn.dataset.toTaskLine!),
       }),
     );
+  }
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-diff-dirty]')) {
+    btn.addEventListener('click', () => handlers.onInspectDirtyFile(btn.dataset.diffDirty!));
+  }
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-diff-commit]')) {
+    btn.addEventListener('click', () => handlers.onInspectCommit(btn.dataset.diffCommit!));
   }
   container.querySelector('#btnMoreCommits')?.addEventListener('click', handlers.onLoadMoreCommits);
 }

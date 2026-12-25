@@ -38,6 +38,8 @@ export type TasksTabHandlers = {
   }) => void;
   onDeleteTask: (taskId: string, title: string) => void;
   onFilterChange: (filter: TaskStatus | 'all') => void;
+  onSearchChange: (query: string) => void;
+  onFormCancel?: () => void;
 };
 
 export function renderTasksTab(
@@ -45,10 +47,10 @@ export function renderTasksTab(
   summary: WorkspaceSummary,
   tasks: TaskRecord[],
   statusFilter: TaskStatus | 'all',
+  searchQuery: string,
   handlers: TasksTabHandlers,
 ): void {
   const wt = summary.latestSnapshot?.worktree ?? summary.workspace.lastWorktree;
-  const filtered = statusFilter === 'all' ? tasks : tasks.filter((t) => t.status === statusFilter);
 
   const filterButtons: { key: TaskStatus | 'all'; label: string }[] = [
     { key: 'all', label: `全部 (${tasks.length})` },
@@ -59,64 +61,77 @@ export function renderTasksTab(
     { key: 'archived', label: `已归档 (${tasks.filter((t) => t.status === 'archived').length})` },
   ];
 
-  const listHtml =
-    filtered.length === 0
-      ? '<p class="small muted mt-sm">该筛选下暂无跟踪任务。可在上方新建，或在「概览与提交」页从文档 <code>- [ ]</code> 复选框一键转入。</p>'
-      : filtered
-          .map((t) => {
-            const [sLabel, sTone] = TASK_STATUS_LABELS[t.status];
-            const [pLabel, pTone] = TASK_PRIORITY_LABELS[t.priority];
-            const statusOpts = (Object.keys(TASK_STATUS_LABELS) as TaskStatus[])
-              .map((k) => `<option value="${k}" ${k === t.status ? 'selected' : ''}>${TASK_STATUS_LABELS[k][0]}</option>`)
-              .join('');
-            return `
-              <div class="item-card ${t.status === 'blocked' ? 'fail' : ''}" data-task-id="${esc(t.taskId)}">
-                <div class="between">
-                  <div class="row">
-                    <span class="pill ${sTone}">${esc(sLabel)}</span>
-                    ${t.priority !== 'normal' ? `<span class="pill ${pTone}">${esc(pLabel)}</span>` : ''}
-                    <strong>${esc(t.title)}</strong>
-                  </div>
-                  <div class="row">
-                    <select class="task-status-sel select-inline" aria-label="切换任务状态">
-                      ${statusOpts}
-                    </select>
-                    <button type="button" class="btn quiet btn-sm task-edit-btn">编辑</button>
-                    <button type="button" class="btn danger btn-sm task-del-btn">删除</button>
-                  </div>
+  const renderTaskCards = (rawQuery: string): string => {
+    const q = rawQuery.trim().toLowerCase();
+    const filtered = tasks.filter((t) => {
+      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        (t.branchName ?? '').toLowerCase().includes(q) ||
+        (t.sourceFile ?? '').toLowerCase().includes(q)
+      );
+    });
+    if (filtered.length === 0) {
+      return '<p class="small muted mt-sm">该筛选下暂无跟踪任务。可在上方新建，或在「概览与提交」页从文档 <code>- [ ]</code> 复选框一键转入。</p>';
+    }
+    return filtered
+      .map((t) => {
+        const [sLabel, sTone] = TASK_STATUS_LABELS[t.status];
+        const [pLabel, pTone] = TASK_PRIORITY_LABELS[t.priority];
+        const statusOpts = (Object.keys(TASK_STATUS_LABELS) as TaskStatus[])
+          .map((k) => `<option value="${k}" ${k === t.status ? 'selected' : ''}>${TASK_STATUS_LABELS[k][0]}</option>`)
+          .join('');
+        return `
+          <div class="item-card ${t.status === 'blocked' ? 'fail' : ''}" data-task-id="${esc(t.taskId)}">
+            <div class="between">
+              <div class="row">
+                <span class="pill ${sTone}">${esc(sLabel)}</span>
+                ${t.priority !== 'normal' ? `<span class="pill ${pTone}">${esc(pLabel)}</span>` : ''}
+                <strong>${esc(t.title)}</strong>
+              </div>
+              <div class="row">
+                <select class="task-status-sel select-inline" aria-label="切换任务状态">
+                  ${statusOpts}
+                </select>
+                <button type="button" class="btn quiet btn-sm task-edit-btn">编辑</button>
+                <button type="button" class="btn danger btn-sm task-del-btn">删除</button>
+              </div>
+            </div>
+            ${t.description ? `<p class="small mt-xs">${esc(t.description)}</p>` : ''}
+            <div class="row xs muted mt-xs mono">
+              ${t.branchName ? `<span>分支：${esc(t.branchName)}</span>` : ''}
+              ${t.commitOid ? `<span>提交：${esc(shortHash(t.commitOid))}</span>` : ''}
+              ${t.sourceFile ? `<span>文档来源：${esc(t.sourceFile)}${t.sourceLine ? `:L${t.sourceLine}` : ''}</span>` : ''}
+              <span>更新于 ${esc(fmtTime(t.updatedAt))}</span>
+            </div>
+            <div class="task-edit-panel hidden mt-sm">
+              <div class="stack">
+                <div class="form-grid">
+                  <input type="text" class="input task-edit-title" value="${esc(t.title)}" maxlength="200" aria-label="任务标题">
+                  <select class="task-edit-priority" aria-label="任务优先级">
+                    <option value="high" ${t.priority === 'high' ? 'selected' : ''}>高优先级</option>
+                    <option value="normal" ${t.priority === 'normal' ? 'selected' : ''}>常规</option>
+                    <option value="low" ${t.priority === 'low' ? 'selected' : ''}>低</option>
+                  </select>
                 </div>
-                ${t.description ? `<p class="small mt-xs">${esc(t.description)}</p>` : ''}
-                <div class="row xs muted mt-xs mono">
-                  ${t.branchName ? `<span>分支：${esc(t.branchName)}</span>` : ''}
-                  ${t.commitOid ? `<span>提交：${esc(shortHash(t.commitOid))}</span>` : ''}
-                  ${t.sourceFile ? `<span>文档来源：${esc(t.sourceFile)}${t.sourceLine ? `:L${t.sourceLine}` : ''}</span>` : ''}
-                  <span>更新于 ${esc(fmtTime(t.updatedAt))}</span>
+                <div class="form-grid">
+                  <input type="text" class="input mono task-edit-branch" value="${esc(t.branchName ?? '')}" placeholder="关联分支（可选）" aria-label="关联分支">
+                  <input type="text" class="input mono task-edit-commit" value="${esc(t.commitOid ?? '')}" placeholder="关联提交（可选）" aria-label="关联提交">
                 </div>
-                <div class="task-edit-panel hidden mt-sm">
-                  <div class="stack">
-                    <div class="form-grid">
-                      <input type="text" class="input task-edit-title" value="${esc(t.title)}" maxlength="200" aria-label="任务标题">
-                      <select class="task-edit-priority" aria-label="任务优先级">
-                        <option value="high" ${t.priority === 'high' ? 'selected' : ''}>高优先级</option>
-                        <option value="normal" ${t.priority === 'normal' ? 'selected' : ''}>常规</option>
-                        <option value="low" ${t.priority === 'low' ? 'selected' : ''}>低</option>
-                      </select>
-                    </div>
-                    <div class="form-grid">
-                      <input type="text" class="input mono task-edit-branch" value="${esc(t.branchName ?? '')}" placeholder="关联分支（可选）" aria-label="关联分支">
-                      <input type="text" class="input mono task-edit-commit" value="${esc(t.commitOid ?? '')}" placeholder="关联提交（可选）" aria-label="关联提交">
-                    </div>
-                    <textarea class="task-edit-desc" placeholder="任务说明或验收条件">${esc(t.description)}</textarea>
-                    <div class="row">
-                      <button type="button" class="btn primary btn-sm task-save-btn">保存修改</button>
-                      <button type="button" class="btn quiet btn-sm task-cancel-btn">取消</button>
-                    </div>
-                  </div>
+                <textarea class="task-edit-desc" placeholder="任务说明或验收条件">${esc(t.description)}</textarea>
+                <div class="row">
+                  <button type="button" class="btn primary btn-sm task-save-btn">保存修改</button>
+                  <button type="button" class="btn quiet btn-sm task-cancel-btn">取消</button>
                 </div>
               </div>
-            `;
-          })
-          .join('');
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  };
 
   container.innerHTML = `
     <div class="panel">
@@ -168,20 +183,76 @@ export function renderTasksTab(
     </div>
 
     <div class="panel">
-      <div class="between">
+      <div class="toolbar-row">
         <h3>项目任务列表</h3>
-        <div class="filter-pills">
-          ${filterButtons
-            .map(
-              (f) =>
-                `<button type="button" class="filter-pill ${statusFilter === f.key ? 'active' : ''}" data-filter="${f.key}">${esc(f.label)}</button>`,
-            )
-            .join('')}
+        <div class="row">
+          <input
+            id="taskSearchInput"
+            class="input input-compact"
+            type="search"
+            value="${esc(searchQuery)}"
+            placeholder="筛选任务标题、分支或来源…"
+            aria-label="筛选任务"
+          >
+          <div class="filter-pills">
+            ${filterButtons
+              .map(
+                (f) =>
+                  `<button type="button" class="filter-pill ${statusFilter === f.key ? 'active' : ''}" data-filter="${f.key}">${esc(f.label)}</button>`,
+              )
+              .join('')}
+          </div>
         </div>
       </div>
-      <div class="stack mt-sm">${listHtml}</div>
+      <div id="taskListContainer" class="stack mt-sm"></div>
     </div>
   `;
+
+  const listEl = container.querySelector('#taskListContainer') as HTMLElement;
+  const wireTaskListEvents = () => {
+    for (const card of listEl.querySelectorAll<HTMLElement>('[data-task-id]')) {
+      const taskId = card.dataset.taskId!;
+      const titleText = card.querySelector('strong')?.textContent ?? '';
+      card.querySelector<HTMLSelectElement>('.task-status-sel')?.addEventListener('change', (e) => {
+        handlers.onUpdateTask({ taskId, status: (e.target as HTMLSelectElement).value as TaskStatus });
+      });
+      card.querySelector<HTMLButtonElement>('.task-del-btn')?.addEventListener('click', () => {
+        handlers.onDeleteTask(taskId, titleText);
+      });
+      const editPanel = card.querySelector<HTMLElement>('.task-edit-panel')!;
+      card.querySelector<HTMLButtonElement>('.task-edit-btn')?.addEventListener('click', () => {
+        const willClose = !editPanel.classList.contains('hidden');
+        editPanel.classList.toggle('hidden');
+        if (willClose) handlers.onFormCancel?.();
+      });
+      card.querySelector<HTMLButtonElement>('.task-cancel-btn')?.addEventListener('click', () => {
+        editPanel.classList.add('hidden');
+        handlers.onFormCancel?.();
+      });
+      card.querySelector<HTMLButtonElement>('.task-save-btn')?.addEventListener('click', () => {
+        const nextTitle = (card.querySelector('.task-edit-title') as HTMLInputElement).value.trim();
+        const nextDesc = (card.querySelector('.task-edit-desc') as HTMLTextAreaElement).value.trim();
+        const nextPriority = (card.querySelector('.task-edit-priority') as HTMLSelectElement).value as TaskPriority;
+        const nextBranch = (card.querySelector('.task-edit-branch') as HTMLInputElement).value.trim() || null;
+        const nextCommit = (card.querySelector('.task-edit-commit') as HTMLInputElement).value.trim() || null;
+        if (!nextTitle) return;
+        handlers.onUpdateTask({
+          taskId,
+          title: nextTitle,
+          description: nextDesc,
+          priority: nextPriority,
+          branchName: nextBranch,
+          commitOid: nextCommit,
+        });
+      });
+    }
+  };
+
+  const paintTasks = (q: string) => {
+    listEl.innerHTML = renderTaskCards(q);
+    wireTaskListEvents();
+  };
+  paintTasks(searchQuery);
 
   container.querySelector('#createTaskForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -197,44 +268,25 @@ export function renderTasksTab(
     });
   });
 
+  const searchInput = container.querySelector('#taskSearchInput') as HTMLInputElement;
+  searchInput.addEventListener('input', () => {
+    handlers.onSearchChange(searchInput.value);
+    paintTasks(searchInput.value);
+  });
+
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-filter]')) {
     btn.addEventListener('click', () => handlers.onFilterChange(btn.dataset.filter as TaskStatus | 'all'));
   }
-
-  for (const card of container.querySelectorAll<HTMLElement>('[data-task-id]')) {
-    const taskId = card.dataset.taskId!;
-    const titleText = card.querySelector('strong')?.textContent ?? '';
-    card.querySelector<HTMLSelectElement>('.task-status-sel')?.addEventListener('change', (e) => {
-      handlers.onUpdateTask({ taskId, status: (e.target as HTMLSelectElement).value as TaskStatus });
-    });
-    card.querySelector<HTMLButtonElement>('.task-del-btn')?.addEventListener('click', () => {
-      handlers.onDeleteTask(taskId, titleText);
-    });
-    const editPanel = card.querySelector<HTMLElement>('.task-edit-panel')!;
-    card.querySelector<HTMLButtonElement>('.task-edit-btn')?.addEventListener('click', () => {
-      editPanel.classList.toggle('hidden');
-    });
-    card.querySelector<HTMLButtonElement>('.task-cancel-btn')?.addEventListener('click', () => {
-      editPanel.classList.add('hidden');
-    });
-    card.querySelector<HTMLButtonElement>('.task-save-btn')?.addEventListener('click', () => {
-      const nextTitle = (card.querySelector('.task-edit-title') as HTMLInputElement).value.trim();
-      const nextDesc = (card.querySelector('.task-edit-desc') as HTMLTextAreaElement).value.trim();
-      const nextPriority = (card.querySelector('.task-edit-priority') as HTMLSelectElement).value as TaskPriority;
-      const nextBranch = (card.querySelector('.task-edit-branch') as HTMLInputElement).value.trim() || null;
-      const nextCommit = (card.querySelector('.task-edit-commit') as HTMLInputElement).value.trim() || null;
-      if (!nextTitle) return;
-      handlers.onUpdateTask({
-        taskId,
-        title: nextTitle,
-        description: nextDesc,
-        priority: nextPriority,
-        branchName: nextBranch,
-        commitOid: nextCommit,
-      });
-    });
-  }
 }
+
+export type RunFilterKey = 'all' | 'unresolved_fail' | RunVerdict;
+
+export type MemoryFilterState = {
+  decisionStatus: DecisionStatus | 'all';
+  decisionQuery: string;
+  runFilter: RunFilterKey;
+  runQuery: string;
+};
 
 export type MemoryTabHandlers = {
   onCreateDecision: (input: {
@@ -247,10 +299,17 @@ export type MemoryTabHandlers = {
   }) => void;
   onUpdateDecision: (input: {
     decisionId: string;
+    title?: string;
+    rationale?: string;
+    alternativesRejected?: string;
+    constraints?: string;
     status?: DecisionStatus;
+    linkedFiles?: string[];
+    linkedCommit?: string | null;
     reconfirmActive?: boolean;
   }) => void;
   onDeleteDecision: (decisionId: string, title: string) => void;
+  onInspectLinkedFileDiff: (relativePath: string) => void;
   onCreateRun: (input: {
     title: string;
     verdict: RunVerdict;
@@ -265,6 +324,8 @@ export type MemoryTabHandlers = {
   }) => void;
   onMarkRunResolved: (runId: string, resolvedByRunId: string | null) => void;
   onDeleteRun: (runId: string, title: string) => void;
+  onFilterChange: (patch: Partial<MemoryFilterState>) => void;
+  onFormCancel?: () => void;
 };
 
 export function renderMemoryTab(
@@ -272,6 +333,7 @@ export function renderMemoryTab(
   summary: WorkspaceSummary,
   decisions: DecisionRecord[],
   runs: VerificationRunRecord[],
+  filters: MemoryFilterState,
   handlers: MemoryTabHandlers,
 ): void {
   const ws = summary.workspace;
@@ -279,126 +341,240 @@ export function renderMemoryTab(
   const trackedPaths = ws.projectScope.allowedPaths;
   const revisitCount = decisions.filter((d) => d.status === 'needs_revisit').length;
   const passRuns = runs.filter((r) => r.verdict === 'pass');
+  const unresolvedFailCount = runs.filter((r) => r.verdict === 'fail' && !r.resolvedByRunId).length;
 
-  const decisionsHtml =
-    decisions.length === 0
-      ? '<p class="small muted mt-sm">暂未记录工程决策。记录为什么选这个方案、放弃了什么替代方案并关联代码/文档路径后，后续文件变更会自动高亮提醒重审。</p>'
-      : decisions
-          .map((d) => {
-            const [sLabel, sTone] = DECISION_STATUS_LABELS[d.status];
-            const changedSet = new Set(d.changedLinkedFiles);
-            return `
-              <div class="item-card ${d.status === 'needs_revisit' ? 'revisit' : ''}" data-dec-id="${esc(d.decisionId)}">
-                <div class="between">
-                  <div class="row">
-                    <span class="pill ${sTone}">${esc(sLabel)}</span>
-                    <strong>${esc(d.title)}</strong>
-                  </div>
-                  <div class="row">
-                    ${
-                      d.status === 'needs_revisit'
-                        ? '<button type="button" class="btn primary btn-sm dec-reconfirm">重新确认仍有效</button>'
-                        : ''
-                    }
-                    ${
-                      d.status !== 'superseded'
-                        ? '<button type="button" class="btn quiet btn-sm dec-supersede">标为已替代</button>'
-                        : '<button type="button" class="btn quiet btn-sm dec-reconfirm">恢复有效</button>'
-                    }
-                    <button type="button" class="btn danger btn-sm dec-del">删除</button>
-                  </div>
-                </div>
+  const decFilterButtons: { key: DecisionStatus | 'all'; label: string }[] = [
+    { key: 'all', label: `全部 (${decisions.length})` },
+    { key: 'needs_revisit', label: `建议重审 (${revisitCount})` },
+    { key: 'active', label: `有效 (${decisions.filter((d) => d.status === 'active').length})` },
+    { key: 'superseded', label: `已替代 (${decisions.filter((d) => d.status === 'superseded').length})` },
+  ];
 
+  const runFilterButtons: { key: RunFilterKey; label: string }[] = [
+    { key: 'all', label: `全部 (${runs.length})` },
+    { key: 'unresolved_fail', label: `未解反证 (${unresolvedFailCount})` },
+    { key: 'fail', label: `FAIL (${runs.filter((r) => r.verdict === 'fail').length})` },
+    { key: 'pass', label: `PASS (${passRuns.length})` },
+    { key: 'partial', label: `PARTIAL (${runs.filter((r) => r.verdict === 'partial').length})` },
+  ];
+
+  const renderDecisionCards = (rawQuery: string): string => {
+    const q = rawQuery.trim().toLowerCase();
+    const filtered = decisions.filter((d) => {
+      if (filters.decisionStatus !== 'all' && d.status !== filters.decisionStatus) return false;
+      if (!q) return true;
+      return (
+        d.title.toLowerCase().includes(q) ||
+        d.rationale.toLowerCase().includes(q) ||
+        d.alternativesRejected.toLowerCase().includes(q) ||
+        d.constraints.toLowerCase().includes(q) ||
+        d.linkedFiles.some((p) => p.toLowerCase().includes(q))
+      );
+    });
+    if (filtered.length === 0) {
+      return '<p class="small muted mt-sm">该筛选下暂无工程决策。记录为什么选这个方案、放弃了什么替代方案并关联代码/文档路径后，后续文件变更会自动高亮提醒重审。</p>';
+    }
+    return filtered
+      .map((d) => {
+        const [sLabel, sTone] = DECISION_STATUS_LABELS[d.status];
+        const changedSet = new Set(d.changedLinkedFiles);
+        const firstChanged = d.changedLinkedFiles[0] ?? null;
+        return `
+          <div class="item-card ${d.status === 'needs_revisit' ? 'revisit' : ''}" data-dec-id="${esc(d.decisionId)}">
+            <div class="between">
+              <div class="row">
+                <span class="pill ${sTone}">${esc(sLabel)}</span>
+                <strong>${esc(d.title)}</strong>
+              </div>
+              <div class="row">
                 ${
-                  d.revisitReason
-                    ? `<div class="small mt-xs text-warn-strong">⚠ ${esc(d.revisitReason)}（原决策理由与放弃方案已完整保留）</div>`
+                  d.status === 'needs_revisit' && firstChanged
+                    ? `<button type="button" class="btn quiet btn-sm" data-dec-diff-path="${esc(firstChanged)}">查看变更差异</button>`
                     : ''
                 }
-
-                <div class="small mt-xs"><strong>为什么这样设计：</strong>${esc(d.rationale)}</div>
-                ${d.alternativesRejected ? `<div class="small mt-xs"><strong>放弃的替代方案：</strong>${esc(d.alternativesRejected)}</div>` : ''}
-                ${d.constraints ? `<div class="small mt-xs"><strong>前提与约束：</strong>${esc(d.constraints)}</div>` : ''}
-
-                <div class="row xs mt-xs">
-                  ${d.linkedFiles
-                    .map((p) => {
-                      const missingBaseline = d.baselineDigests[p] === null;
-                      return `<span class="pill ${changedSet.has(p) ? 'amber' : 'gray'} mono">${changedSet.has(p) ? 'Δ ' : ''}${esc(p)}${missingBaseline ? ' (未找到基线)' : ''}</span>`;
-                    })
-                    .join('')}
-                  ${d.linkedCommit ? `<span class="pill blue mono">@ ${esc(shortHash(d.linkedCommit))}</span>` : ''}
-                  <span class="muted">更新于 ${esc(fmtTime(d.updatedAt))}</span>
-                </div>
+                ${
+                  d.status === 'needs_revisit'
+                    ? '<button type="button" class="btn primary btn-sm dec-reconfirm">重新确认仍有效</button>'
+                    : ''
+                }
+                <button type="button" class="btn quiet btn-sm dec-edit-btn">编辑</button>
+                ${
+                  d.status !== 'superseded'
+                    ? '<button type="button" class="btn quiet btn-sm dec-supersede">标为已替代</button>'
+                    : '<button type="button" class="btn quiet btn-sm dec-reconfirm">恢复有效</button>'
+                }
+                <button type="button" class="btn danger btn-sm dec-del">删除</button>
               </div>
-            `;
-          })
-          .join('');
+            </div>
 
-  const runsHtml =
-    runs.length === 0
-      ? '<p class="small muted mt-sm">暂未登记验证运行或失败反证。所有历史失败反证会与后续通过记录并排保留，绝不因新的一次通过而覆盖旧反证。</p>'
-      : runs
-          .map((r) => {
-            const [vLabel, vTone] = VERDICT_LABELS[r.verdict];
-            const relatedDec = r.relatedDecisionId
-              ? decisions.find((d) => d.decisionId === r.relatedDecisionId)
-              : null;
-            const resolvedBy = r.resolvedByRunId ? runs.find((x) => x.runId === r.resolvedByRunId) : null;
-            return `
-              <div class="item-card ${r.verdict === 'fail' && !r.resolvedByRunId ? 'fail' : ''}" data-run-id="${esc(r.runId)}">
-                <div class="between">
-                  <div class="row">
-                    <span class="pill ${vTone}">${esc(vLabel)}</span>
-                    ${r.isCounterexample ? '<span class="pill red">反证</span>' : ''}
-                    ${resolvedBy ? `<span class="pill blue">已有后续验证：${esc(resolvedBy.title)}</span>` : ''}
-                    <strong>${esc(r.title)}</strong>
+            ${
+              d.revisitReason
+                ? `<div class="small mt-xs text-warn-strong">⚠ ${esc(d.revisitReason)}（原决策理由与放弃方案已完整保留）</div>`
+                : ''
+            }
+
+            <div class="small mt-xs"><strong>为什么这样设计：</strong>${esc(d.rationale)}</div>
+            ${d.alternativesRejected ? `<div class="small mt-xs"><strong>放弃的替代方案：</strong>${esc(d.alternativesRejected)}</div>` : ''}
+            ${d.constraints ? `<div class="small mt-xs"><strong>前提与约束：</strong>${esc(d.constraints)}</div>` : ''}
+
+            <div class="row xs mt-xs">
+              ${d.linkedFiles
+                .map((p) => {
+                  const missingBaseline = d.baselineDigests[p] === null;
+                  return `<button type="button" class="pill pill-btn ${changedSet.has(p) ? 'amber' : 'gray'} mono" data-dec-diff-path="${esc(p)}" title="点击查看此关联文件的最新差异">${changedSet.has(p) ? 'Δ ' : ''}${esc(p)}${missingBaseline ? ' (未找到基线)' : ''}</button>`;
+                })
+                .join('')}
+              ${d.linkedCommit ? `<span class="pill blue mono">@ ${esc(shortHash(d.linkedCommit))}</span>` : ''}
+              <span class="muted">更新于 ${esc(fmtTime(d.updatedAt))}</span>
+            </div>
+
+            <div class="dec-edit-panel hidden mt-sm">
+              <div class="stack">
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label">决策标题 *</label>
+                    <input type="text" class="input dec-edit-title" value="${esc(d.title)}" maxlength="200">
                   </div>
-                  <div class="row">
-                    ${
-                      r.verdict === 'fail' && passRuns.length > 0
-                        ? `
-                          <select class="run-resolve-sel select-inline" aria-label="关联后续通过验证">
-                            <option value="">（未关联后续通过）</option>
-                            ${passRuns
-                              .map(
-                                (p) =>
-                                  `<option value="${esc(p.runId)}" ${r.resolvedByRunId === p.runId ? 'selected' : ''}>后续通过：${esc(p.title.slice(0, 28))}</option>`,
-                              )
-                              .join('')}
-                          </select>
-                        `
-                        : ''
-                    }
-                    <button type="button" class="btn danger btn-sm run-del">删除</button>
+                  <div>
+                    <label class="field-label">关联提交</label>
+                    <input type="text" class="input mono dec-edit-commit" value="${esc(d.linkedCommit ?? '')}" placeholder="可选 commit hash">
                   </div>
                 </div>
-                ${r.command ? `<div class="xs mono mt-xs">命令：<code>${esc(r.command)}</code></div>` : ''}
-                ${r.conclusion ? `<div class="small mt-xs"><strong>结论：</strong>${esc(r.conclusion)}</div>` : ''}
-                ${r.outputExcerpt ? `<pre class="code-box code-box-sm mt-xs">${esc(r.outputExcerpt)}</pre>` : ''}
-                <div class="row xs muted mt-xs mono">
-                  ${r.branchName ? `<span>分支：${esc(r.branchName)}</span>` : ''}
-                  ${r.commitOid ? `<span>提交：${esc(shortHash(r.commitOid))}</span>` : ''}
-                  ${r.artifactRef ? `<span>产物：${esc(r.artifactRef)}</span>` : ''}
-                  ${relatedDec ? `<span>关联决策：${esc(relatedDec.title)}</span>` : ''}
-                  <span>记录于 ${esc(fmtTime(r.createdAt))}</span>
+                <div>
+                  <label class="field-label">为什么这样设计 *</label>
+                  <textarea class="dec-edit-rationale">${esc(d.rationale)}</textarea>
+                </div>
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label">放弃的替代方案</label>
+                    <textarea class="dec-edit-alt">${esc(d.alternativesRejected)}</textarea>
+                  </div>
+                  <div>
+                    <label class="field-label">前提与约束</label>
+                    <textarea class="dec-edit-constraints">${esc(d.constraints)}</textarea>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label">关联文件相对路径（逗号分隔）</label>
+                  <input type="text" class="input mono dec-edit-files" value="${esc(d.linkedFiles.join(', '))}">
+                </div>
+                <div class="row">
+                  <button type="button" class="btn primary btn-sm dec-save-btn">保存修改</button>
+                  <button type="button" class="btn quiet btn-sm dec-cancel-btn">取消</button>
                 </div>
               </div>
-            `;
-          })
-          .join('');
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  };
+
+  const renderRunCards = (rawQuery: string): string => {
+    const q = rawQuery.trim().toLowerCase();
+    const filtered = runs.filter((r) => {
+      if (filters.runFilter === 'unresolved_fail') {
+        if (r.verdict !== 'fail' || r.resolvedByRunId) return false;
+      } else if (filters.runFilter !== 'all' && r.verdict !== filters.runFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.command.toLowerCase().includes(q) ||
+        r.conclusion.toLowerCase().includes(q) ||
+        r.outputExcerpt.toLowerCase().includes(q) ||
+        r.artifactRef.toLowerCase().includes(q)
+      );
+    });
+    if (filtered.length === 0) {
+      return '<p class="small muted mt-sm">该筛选下暂无验证运行或失败反证。所有历史失败反证会与后续通过记录并排保留，绝不因新的一次通过而覆盖旧反证。</p>';
+    }
+    return filtered
+      .map((r) => {
+        const [vLabel, vTone] = VERDICT_LABELS[r.verdict];
+        const relatedDec = r.relatedDecisionId
+          ? decisions.find((d) => d.decisionId === r.relatedDecisionId)
+          : null;
+        const resolvedBy = r.resolvedByRunId ? runs.find((x) => x.runId === r.resolvedByRunId) : null;
+        return `
+          <div class="item-card ${r.verdict === 'fail' && !r.resolvedByRunId ? 'fail' : ''}" data-run-id="${esc(r.runId)}">
+            <div class="between">
+              <div class="row">
+                <span class="pill ${vTone}">${esc(vLabel)}</span>
+                ${r.isCounterexample ? '<span class="pill red">反证</span>' : ''}
+                ${resolvedBy ? `<span class="pill blue">已有后续验证：${esc(resolvedBy.title)}</span>` : ''}
+                <strong>${esc(r.title)}</strong>
+              </div>
+              <div class="row">
+                ${
+                  r.verdict === 'fail' && passRuns.length > 0
+                    ? `
+                      <select class="run-resolve-sel select-inline" aria-label="关联后续通过验证">
+                        <option value="">（未关联后续通过）</option>
+                        ${passRuns
+                          .map(
+                            (p) =>
+                              `<option value="${esc(p.runId)}" ${r.resolvedByRunId === p.runId ? 'selected' : ''}>后续通过：${esc(p.title.slice(0, 28))}</option>`,
+                          )
+                          .join('')}
+                      </select>
+                    `
+                    : ''
+                }
+                <button type="button" class="btn danger btn-sm run-del">删除</button>
+              </div>
+            </div>
+            ${r.command ? `<div class="xs mono mt-xs">命令：<code>${esc(r.command)}</code></div>` : ''}
+            ${r.conclusion ? `<div class="small mt-xs"><strong>结论：</strong>${esc(r.conclusion)}</div>` : ''}
+            ${r.outputExcerpt ? `<pre class="code-box code-box-sm mt-xs">${esc(r.outputExcerpt)}</pre>` : ''}
+            <div class="row xs muted mt-xs mono">
+              ${r.branchName ? `<span>分支：${esc(r.branchName)}</span>` : ''}
+              ${r.commitOid ? `<span>提交：${esc(shortHash(r.commitOid))}</span>` : ''}
+              ${r.artifactRef ? `<span>产物：${esc(r.artifactRef)}</span>` : ''}
+              ${relatedDec ? `<span>关联决策：${esc(relatedDec.title)}</span>` : ''}
+              <span>记录于 ${esc(fmtTime(r.createdAt))}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  };
 
   container.innerHTML = `
     ${
       revisitCount > 0
-        ? `<div class="banner warn banner-inline">有 ${revisitCount} 条工程决策的关联文件在最新快照中发生了变化，请核对下方高亮条目并确认是否仍然成立。</div>`
+        ? `<div class="banner warn banner-inline">有 ${revisitCount} 条工程决策的关联文件在最新快照中发生了变化，请核对下方高亮条目、点击关联路径查看差异并确认是否仍然成立。</div>`
         : ''
     }
 
     <div class="panel">
-      <h3>工程决策与约束（Engineering Decisions）</h3>
-      <p class="small muted mt-xs">关联仓库内的文档或源码文件（如 <code>client/src/core/store.ts</code>），文件变更时自动标为「建议重审」。</p>
+      <div class="toolbar-row">
+        <div>
+          <h3>工程决策与约束（Engineering Decisions）</h3>
+          <p class="small muted mt-xs">关联仓库内的文档或源码文件（如 <code>client/src/core/store.ts</code>），文件变更时自动标为「建议重审」，点击关联路径可直达差异。</p>
+        </div>
+        <div class="row">
+          <input
+            id="decSearchInput"
+            class="input input-compact"
+            type="search"
+            value="${esc(filters.decisionQuery)}"
+            placeholder="筛选决策标题、理由或路径…"
+            aria-label="筛选工程决策"
+          >
+          <div class="filter-pills">
+            ${decFilterButtons
+              .map(
+                (f) =>
+                  `<button type="button" class="filter-pill ${filters.decisionStatus === f.key ? 'active' : ''}" data-dec-filter="${f.key}">${esc(f.label)}</button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
 
-      <details class="mt-sm">
+      <details class="mt-sm memory-create-details">
         <summary class="link-btn">+ 记录新的工程决策</summary>
         <form id="createDecisionForm" class="stack mt-sm">
           <div class="form-grid">
@@ -450,14 +626,36 @@ export function renderMemoryTab(
         </form>
       </details>
 
-      <div class="stack mt-md">${decisionsHtml}</div>
+      <div id="decisionListContainer" class="stack mt-md"></div>
     </div>
 
     <div class="panel">
-      <h3>验证运行与失败反证（Verification Runs & Counterexamples）</h3>
-      <p class="small muted mt-xs">失败反证与后续通过并排保留，绝不覆写历史失败记录。</p>
+      <div class="toolbar-row">
+        <div>
+          <h3>验证运行与失败反证（Verification Runs & Counterexamples）</h3>
+          <p class="small muted mt-xs">失败反证与后续通过并排保留，绝不覆写历史失败记录。</p>
+        </div>
+        <div class="row">
+          <input
+            id="runSearchInput"
+            class="input input-compact"
+            type="search"
+            value="${esc(filters.runQuery)}"
+            placeholder="筛选验证标题、命令或结论…"
+            aria-label="筛选验证记录"
+          >
+          <div class="filter-pills">
+            ${runFilterButtons
+              .map(
+                (f) =>
+                  `<button type="button" class="filter-pill ${filters.runFilter === f.key ? 'active' : ''}" data-run-filter="${f.key}">${esc(f.label)}</button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
 
-      <details class="mt-sm">
+      <details class="mt-sm memory-create-details">
         <summary class="link-btn">+ 登记验证运行 / 失败反证</summary>
         <form id="createRunForm" class="stack mt-sm">
           <div class="form-grid">
@@ -520,9 +718,120 @@ export function renderMemoryTab(
         </form>
       </details>
 
-      <div class="stack mt-md">${runsHtml}</div>
+      <div id="runListContainer" class="stack mt-md"></div>
     </div>
   `;
+
+  const decListEl = container.querySelector('#decisionListContainer') as HTMLElement;
+  const runListEl = container.querySelector('#runListContainer') as HTMLElement;
+
+  const wireDecisionEvents = () => {
+    for (const card of decListEl.querySelectorAll<HTMLElement>('[data-dec-id]')) {
+      const decisionId = card.dataset.decId!;
+      const titleText = card.querySelector('strong')?.textContent ?? '';
+      card.querySelector('.dec-reconfirm')?.addEventListener('click', () => {
+        handlers.onUpdateDecision({ decisionId, reconfirmActive: true });
+      });
+      card.querySelector('.dec-supersede')?.addEventListener('click', () => {
+        handlers.onUpdateDecision({ decisionId, status: 'superseded' });
+      });
+      card.querySelector('.dec-del')?.addEventListener('click', () => {
+        handlers.onDeleteDecision(decisionId, titleText);
+      });
+
+      const editPanel = card.querySelector<HTMLElement>('.dec-edit-panel')!;
+      card.querySelector('.dec-edit-btn')?.addEventListener('click', () => {
+        const willClose = !editPanel.classList.contains('hidden');
+        editPanel.classList.toggle('hidden');
+        if (willClose) handlers.onFormCancel?.();
+      });
+      card.querySelector('.dec-cancel-btn')?.addEventListener('click', () => {
+        editPanel.classList.add('hidden');
+        handlers.onFormCancel?.();
+      });
+      card.querySelector('.dec-save-btn')?.addEventListener('click', () => {
+        const nextTitle = (card.querySelector('.dec-edit-title') as HTMLInputElement).value.trim();
+        const nextRationale = (card.querySelector('.dec-edit-rationale') as HTMLTextAreaElement).value.trim();
+        if (!nextTitle || !nextRationale) return;
+        const nextAlt = (card.querySelector('.dec-edit-alt') as HTMLTextAreaElement).value.trim();
+        const nextConstraints = (card.querySelector('.dec-edit-constraints') as HTMLTextAreaElement).value.trim();
+        const nextCommit = (card.querySelector('.dec-edit-commit') as HTMLInputElement).value.trim() || null;
+        const nextFiles = (card.querySelector('.dec-edit-files') as HTMLInputElement).value
+          .split(/[,;\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        handlers.onUpdateDecision({
+          decisionId,
+          title: nextTitle,
+          rationale: nextRationale,
+          alternativesRejected: nextAlt,
+          constraints: nextConstraints,
+          linkedFiles: [...new Set(nextFiles)],
+          linkedCommit: nextCommit,
+        });
+      });
+
+      for (const diffBtn of card.querySelectorAll<HTMLButtonElement>('[data-dec-diff-path]')) {
+        diffBtn.addEventListener('click', () => {
+          handlers.onInspectLinkedFileDiff(diffBtn.dataset.decDiffPath!);
+        });
+      }
+    }
+  };
+
+  const wireRunEvents = () => {
+    for (const card of runListEl.querySelectorAll<HTMLElement>('[data-run-id]')) {
+      const runId = card.dataset.runId!;
+      const titleText = card.querySelector('strong')?.textContent ?? '';
+      card.querySelector<HTMLSelectElement>('.run-resolve-sel')?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLSelectElement).value;
+        handlers.onMarkRunResolved(runId, val || null);
+      });
+      card.querySelector('.run-del')?.addEventListener('click', () => {
+        handlers.onDeleteRun(runId, titleText);
+      });
+    }
+  };
+
+  const paintDecisions = (q: string) => {
+    decListEl.innerHTML = renderDecisionCards(q);
+    wireDecisionEvents();
+  };
+  const paintRuns = (q: string) => {
+    runListEl.innerHTML = renderRunCards(q);
+    wireRunEvents();
+  };
+
+  paintDecisions(filters.decisionQuery);
+  paintRuns(filters.runQuery);
+
+  for (const det of container.querySelectorAll<HTMLDetailsElement>('.memory-create-details')) {
+    det.addEventListener('toggle', () => {
+      if (!det.open) handlers.onFormCancel?.();
+    });
+  }
+
+  const decSearch = container.querySelector('#decSearchInput') as HTMLInputElement;
+  decSearch.addEventListener('input', () => {
+    handlers.onFilterChange({ decisionQuery: decSearch.value });
+    paintDecisions(decSearch.value);
+  });
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-dec-filter]')) {
+    btn.addEventListener('click', () =>
+      handlers.onFilterChange({ decisionStatus: btn.dataset.decFilter as DecisionStatus | 'all' }),
+    );
+  }
+
+  const runSearch = container.querySelector('#runSearchInput') as HTMLInputElement;
+  runSearch.addEventListener('input', () => {
+    handlers.onFilterChange({ runQuery: runSearch.value });
+    paintRuns(runSearch.value);
+  });
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-run-filter]')) {
+    btn.addEventListener('click', () =>
+      handlers.onFilterChange({ runFilter: btn.dataset.runFilter as RunFilterKey }),
+    );
+  }
 
   container.querySelector('#createDecisionForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -569,30 +878,4 @@ export function renderMemoryTab(
       isCounterexample: (container.querySelector('#runCounterex') as HTMLInputElement).checked,
     });
   });
-
-  for (const card of container.querySelectorAll<HTMLElement>('[data-dec-id]')) {
-    const decisionId = card.dataset.decId!;
-    const titleText = card.querySelector('strong')?.textContent ?? '';
-    card.querySelector('.dec-reconfirm')?.addEventListener('click', () => {
-      handlers.onUpdateDecision({ decisionId, reconfirmActive: true });
-    });
-    card.querySelector('.dec-supersede')?.addEventListener('click', () => {
-      handlers.onUpdateDecision({ decisionId, status: 'superseded' });
-    });
-    card.querySelector('.dec-del')?.addEventListener('click', () => {
-      handlers.onDeleteDecision(decisionId, titleText);
-    });
-  }
-
-  for (const card of container.querySelectorAll<HTMLElement>('[data-run-id]')) {
-    const runId = card.dataset.runId!;
-    const titleText = card.querySelector('strong')?.textContent ?? '';
-    card.querySelector<HTMLSelectElement>('.run-resolve-sel')?.addEventListener('change', (e) => {
-      const val = (e.target as HTMLSelectElement).value;
-      handlers.onMarkRunResolved(runId, val || null);
-    });
-    card.querySelector('.run-del')?.addEventListener('click', () => {
-      handlers.onDeleteRun(runId, titleText);
-    });
-  }
 }

@@ -51,6 +51,9 @@ const IPC_CHANNELS = [
   'tracedesk:diffSnapshots',
   'tracedesk:getEvidence',
   'tracedesk:getRepoGitOverview',
+  'tracedesk:getCommitDiff',
+  'tracedesk:getDirtyFileDiff',
+  'tracedesk:searchGlobal',
   'tracedesk:listTasks',
   'tracedesk:createTask',
   'tracedesk:updateTask',
@@ -318,6 +321,29 @@ export function registerIpcHandlers(options: {
     worker.call('getRepoGitOverview', {
       workspaceId: assertWorkspaceId(workspaceId),
       commitLimit: typeof commitLimit === 'number' && Number.isFinite(commitLimit) ? commitLimit : 40,
+    }),
+  );
+
+  handle('tracedesk:getCommitDiff', (_e, workspaceId: unknown, oid: unknown) => {
+    const cleanOid = assertBoundedString(oid, 'oid', 64).trim();
+    if (!/^[0-9a-f]{40}$/i.test(cleanOid)) throw new Error('invalid_commit_oid');
+    return worker.call('getCommitDiff', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      oid: cleanOid,
+    });
+  });
+
+  handle('tracedesk:getDirtyFileDiff', (_e, workspaceId: unknown, relativePath: unknown) =>
+    worker.call('getDirtyFileDiff', {
+      workspaceId: assertWorkspaceId(workspaceId),
+      relativePath: normalizeRelativePath(assertBoundedString(relativePath, 'relativePath', 260)),
+    }),
+  );
+
+  handle('tracedesk:searchGlobal', (_e, query: unknown, limit?: unknown) =>
+    worker.call('searchGlobal', {
+      query: typeof query === 'string' ? assertBoundedString(query, 'query', 200) : '',
+      limit: typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(80, Math.floor(limit))) : 40,
     }),
   );
 

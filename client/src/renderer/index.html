@@ -23,6 +23,7 @@
 
       <div class="top-actions">
         <span id="workerBadge" class="pill amber">启动中</span>
+        <button id="btnGlobalSearch" class="btn ghost-dark" type="button" title="跨项目全局检索 (Ctrl+K)">全局检索 (Ctrl+K)</button>
         <button id="btnAddProject" class="btn primary" type="button">+ 添加项目</button>
         <button id="btnOpenSettings" class="btn ghost-dark" type="button">设置与备份</button>
       </div>
@@ -43,8 +44,8 @@
           <input
             id="sidebarSearch"
             type="search"
-            placeholder="搜索项目 / 分支… (Ctrl+K)"
-            aria-label="搜索项目或分支"
+            placeholder="筛选项目或分支…"
+            aria-label="筛选项目或分支"
           >
         </div>
 
@@ -108,6 +109,22 @@
       <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
     </div>
     <div id="evidenceBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="gitDiffDialog" class="td-dialog td-dialog-xl" closedby="any" aria-labelledby="gitDiffTitle">
+    <div class="dialog-header">
+      <h1 id="gitDiffTitle">Git 差异详情</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
+    </div>
+    <div id="gitDiffBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="searchDialog" class="td-dialog td-dialog-lg" closedby="any" aria-labelledby="searchTitle">
+    <div class="dialog-header">
+      <h1 id="searchTitle">跨项目全局检索</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
+    </div>
+    <div id="searchBody" class="dialog-body"></div>
   </dialog>
 
   <dialog id="confirmDialog" class="td-dialog td-dialog-sm" closedby="closerequest" aria-labelledby="confirmTitle">
