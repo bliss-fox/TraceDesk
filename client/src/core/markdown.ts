@@ -1,12 +1,7 @@
 /**
- * Pure-Node structural Markdown parser for P2.1-A read-only project status analysis.
- *
- * Key safety & accuracy guarantees:
- * - Tracks fenced code blocks (``` and ~~~), excludes them from semantic extraction,
- *   and flags unclosed fences as potential half-writes.
- * - Excludes blockquotes (`> ...`, such as handoff prompts) from active-task extraction.
- * - Preserves exact 1-based line numbers for headings, anchors, paragraphs, bullets, and tables.
- * - Links `<a id="...">` anchors directly to the following heading/section.
+ * Pure-Node structural Markdown parser for universal project document analysis.
+ * - Tracks fenced code blocks (``` and ~~~) and flags unclosed fences as potential half-writes.
+ * - Preserves exact 1-based line numbers for headings, anchors, paragraphs, bullets, checkboxes, and tables.
  */
 
 export type MarkdownLink = {
@@ -25,7 +20,6 @@ export type MarkdownTable = {
   headers: string[];
   headerLine: number;
   separatorLine: number;
-  separatorValid: boolean;
   rows: MarkdownTableRow[];
   lineEnd: number;
   sectionIndex: number;
@@ -35,6 +29,8 @@ export type MarkdownBullet = {
   ordered: boolean;
   marker: string;
   text: string;
+  cleanText: string;
+  checkbox: 'checked' | 'unchecked' | null;
   line: number;
   sectionIndex: number;
 };
@@ -48,13 +44,12 @@ export type MarkdownParagraph = {
 
 export type MarkdownSection = {
   index: number;
-  level: number; // 0 = document preamble before first heading
+  level: number; // 0 = preamble before first heading
   title: string;
   anchorId: string | null;
   headingPath: string[];
   lineStart: number;
   lineEnd: number;
-  isNonAuthoritativeZone: boolean;
   paragraphs: MarkdownParagraph[];
   bullets: MarkdownBullet[];
   tables: MarkdownTable[];
@@ -69,9 +64,6 @@ export type ParsedMarkdown = {
   allTables: MarkdownTable[];
   allLinks: MarkdownLink[];
 };
-
-const NON_AUTHORITATIVE_HEADING_RE =
-  /下次换手怎样更新|如何更新本页|换机须另带|现有装配工作台基线|旧工作台|M3\s*以后恢复的工作|AI-01\s*与主线的集成清单|怎样停止修补|历史归档清单|工作目录与.*归档|示例|推演/i;
 
 function splitPipeRow(line: string): string[] {
   let trimmed = line.trim();
@@ -128,7 +120,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
   const sections: MarkdownSection[] = [];
   const allTables: MarkdownTable[] = [];
   const allLinks: MarkdownLink[] = [];
-
   const headingStack: { level: number; title: string }[] = [];
 
   const makeSection = (
@@ -140,20 +131,15 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
     while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= level) {
       headingStack.pop();
     }
-    if (level > 0) {
-      headingStack.push({ level, title });
-    }
-    const headingPath = headingStack.map((h) => h.title);
-    const isNonAuthoritativeZone = headingPath.some((h) => NON_AUTHORITATIVE_HEADING_RE.test(h));
+    if (level > 0) headingStack.push({ level, title });
     const sec: MarkdownSection = {
       index: sections.length,
       level,
       title,
       anchorId,
-      headingPath,
+      headingPath: headingStack.map((h) => h.title),
       lineStart,
       lineEnd: lineStart,
-      isNonAuthoritativeZone,
       paragraphs: [],
       bullets: [],
       tables: [],
@@ -192,7 +178,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
     const raw = lines[i];
     const trimmed = raw.trim();
 
-    // Handle fenced code blocks (strictly excluded from semantic extraction).
     const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
     if (fenceMatch) {
       const marker = fenceMatch[1];
@@ -216,7 +201,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
       continue;
     }
 
-    // Track explicit HTML anchors `<a id="..."></a>`.
     const anchorMatch = trimmed.match(/^<a\s+id=["']([^"']+)["']\s*><\/a>$/i);
     if (anchorMatch) {
       flushParagraph(lineNo - 1);
@@ -225,7 +209,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
       continue;
     }
 
-    // Headings
     const headingMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
     if (headingMatch) {
       flushParagraph(lineNo - 1);
@@ -241,35 +224,30 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
       continue;
     }
 
-    // Ignore blockquotes (prompt templates / handoff quotes / motto blocks) for semantic parsing.
     if (trimmed.startsWith('>')) {
       flushParagraph(lineNo - 1);
       current.lineEnd = lineNo;
       continue;
     }
 
-    // Ignore horizontal rules or raw HTML details/summary wrapper lines.
     if (/^---+$/.test(trimmed) || /^<\/?(details|summary)\b/i.test(trimmed)) {
       flushParagraph(lineNo - 1);
       current.lineEnd = lineNo;
       continue;
     }
 
-    // Blank line flushes paragraph.
     if (!trimmed) {
       flushParagraph(lineNo - 1);
       current.lineEnd = lineNo;
       continue;
     }
 
-    // Collect links on non-code, non-blockquote lines.
     const lineLinks = extractInlineLinks(raw, lineNo);
     if (lineLinks.length) {
       current.links.push(...lineLinks);
       allLinks.push(...lineLinks);
     }
 
-    // Pipe table detection (must have header row + separator row on next line).
     if (trimmed.includes('|') && i + 1 < lines.length) {
       const nextTrimmed = lines[i + 1].trim();
       if (nextTrimmed.includes('|')) {
@@ -296,7 +274,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
             headers: headerCells,
             headerLine: lineNo,
             separatorLine: lineNo + 1,
-            separatorValid: true,
             rows,
             lineEnd: j,
             sectionIndex: current.index,
@@ -310,15 +287,24 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
       }
     }
 
-    // Ordered / unordered list items
     const bulletMatch = raw.match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
     if (bulletMatch) {
       flushParagraph(lineNo - 1);
       const marker = bulletMatch[1];
+      const text = bulletMatch[2].trim();
+      const cbMatch = /^\[([ xX])\]\s+(.+)$/.exec(text);
+      const checkbox: 'checked' | 'unchecked' | null = cbMatch
+        ? cbMatch[1].toLowerCase() === 'x'
+          ? 'checked'
+          : 'unchecked'
+        : null;
+      const cleanText = stripMarkdownFormatting(cbMatch ? cbMatch[2] : text);
       current.bullets.push({
         ordered: /^\d+\.$/.test(marker),
         marker,
-        text: bulletMatch[2].trim(),
+        text,
+        cleanText,
+        checkbox,
         line: lineNo,
         sectionIndex: current.index,
       });
@@ -326,7 +312,6 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
       continue;
     }
 
-    // Regular paragraph line
     if (paraLines.length === 0) paraStart = lineNo;
     paraLines.push(trimmed);
     current.lineEnd = lineNo;
@@ -345,42 +330,15 @@ export function parseMarkdownDocument(rawText: string): ParsedMarkdown {
   };
 }
 
-export function findSection(
-  doc: ParsedMarkdown,
-  opts: { anchorId?: string; headingPattern?: RegExp; excludeNonAuthoritative?: boolean },
-): MarkdownSection | null {
-  for (const s of doc.sections) {
-    if (opts.excludeNonAuthoritative && s.isNonAuthoritativeZone) continue;
-    if (opts.anchorId && s.anchorId?.toLowerCase() === opts.anchorId.toLowerCase()) {
-      return s;
-    }
-  }
-  if (opts.headingPattern) {
-    for (const s of doc.sections) {
-      if (opts.excludeNonAuthoritative && s.isNonAuthoritativeZone) continue;
-      if (opts.headingPattern.test(s.title)) {
-        return s;
-      }
-    }
-  }
-  return null;
+export function extractMarkdownHeadings(rawText: string, maxHeadings = 40): { level: number; title: string; line: number }[] {
+  const parsed = parseMarkdownDocument(rawText);
+  return parsed.sections
+    .filter((s) => s.level >= 1 && s.level <= 3 && s.title.trim().length > 0)
+    .slice(0, maxHeadings)
+    .map((s) => ({ level: s.level, title: stripMarkdownFormatting(s.title), line: s.lineStart }));
 }
 
-/**
- * Returns a section together with all its nested child subsections (strictly higher heading level)
- * up until the next sibling or parent heading.
- */
-export function getSectionSubtree(doc: ParsedMarkdown, rootSection: MarkdownSection): MarkdownSection[] {
-  const out: MarkdownSection[] = [rootSection];
-  for (let i = rootSection.index + 1; i < doc.sections.length; i++) {
-    const s = doc.sections[i];
-    if (rootSection.level > 0 && s.level > 0 && s.level <= rootSection.level) break;
-    out.push(s);
-  }
-  return out;
-}
-
-export function excerptLines(lines: string[], lineStart: number, lineEnd: number, maxChars = 260): string {
+export function excerptLines(lines: string[], lineStart: number, lineEnd: number, maxChars = 240): string {
   const s = Math.max(1, lineStart);
   const e = Math.min(lines.length, Math.max(s, lineEnd));
   const joined = lines

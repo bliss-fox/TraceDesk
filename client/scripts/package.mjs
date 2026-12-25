@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,15 +7,9 @@ import { packager } from '@electron/packager';
 
 const clientDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const distDir = join(clientDir, 'dist');
-const includeTestBridge = process.argv.includes('--with-test-bridge');
-const outArgIdx = process.argv.indexOf('--out-dir');
-const customOutDir = outArgIdx >= 0 && process.argv[outArgIdx + 1] ? process.argv[outArgIdx + 1] : null;
-const outDir = customOutDir
-  ? join(clientDir, customOutDir)
-  : includeTestBridge
-    ? join(clientDir, 'out', 'test-build')
-    : join(clientDir, 'out', 'release');
+const outDir = join(clientDir, 'out');
 const stageDir = join(outDir, '.stage');
+const iconPath = join(clientDir, 'assets', 'icon.ico');
 
 if (!existsSync(join(distDir, 'main', 'index.js'))) {
   throw new Error('dist/main/index.js not found — run `npm run build` first.');
@@ -26,7 +21,6 @@ const electronVersion = String(pkg.devDependencies.electron).replace(/^[^\d]*/, 
 rmSync(stageDir, { recursive: true, force: true });
 mkdirSync(stageDir, { recursive: true });
 
-// Minimal runtime manifest with zero runtime npm dependencies (pure built-in Node 24 + node:sqlite).
 const runtimePkg = {
   name: pkg.name,
   version: pkg.version,
@@ -37,19 +31,8 @@ const runtimePkg = {
 writeFileSync(join(stageDir, 'package.json'), JSON.stringify(runtimePkg, null, 2));
 cpSync(distDir, join(stageDir, 'dist'), {
   recursive: true,
-  filter: (src) => {
-    if (src.endsWith('.map')) return false;
-    // Strip test-control bridge from production release artifacts!
-    if (!includeTestBridge && src.replace(/\\/g, '/').endsWith('/main/test-control.js')) {
-      return false;
-    }
-    return true;
-  },
+  filter: (src) => !src.endsWith('.map'),
 });
-
-if (!includeTestBridge && existsSync(join(stageDir, 'dist', 'main', 'test-control.js'))) {
-  throw new Error('Production staging MUST NOT contain dist/main/test-control.js');
-}
 
 const appPaths = await packager({
   dir: stageDir,
@@ -62,17 +45,17 @@ const appPaths = await packager({
   overwrite: true,
   prune: false,
   appVersion: pkg.version,
+  icon: existsSync(iconPath) ? iconPath : undefined,
   win32metadata: {
     CompanyName: 'TraceDesk',
     ProductName: 'TraceDesk',
-    FileDescription: includeTestBridge
-      ? `TraceDesk Local Engineering Review Client (${pkg.version} Test Harness)`
-      : `TraceDesk Local Engineering Review Client (${pkg.version})`,
+    FileDescription: `TraceDesk Local Personal Engineering Workbench (${pkg.version})`,
   },
 });
 
-// Harden packaged Windows executable with Electron security fuses.
-const exePath = join(appPaths[0], 'TraceDesk.exe');
+const packagedDir = appPaths[0];
+const exePath = join(packagedDir, 'TraceDesk.exe');
+
 await flipFuses(exePath, {
   version: FuseVersion.V1,
   [FuseV1Options.RunAsNode]: false,
@@ -83,9 +66,25 @@ await flipFuses(exePath, {
 });
 
 rmSync(stageDir, { recursive: true, force: true });
-console.log(
-  includeTestBridge
-    ? `Packaged ${pkg.version} TEST-HARNESS build (with test-control bridge) at:`
-    : `Packaged ${pkg.version} PRODUCTION RELEASE build (test-control bridge stripped) at:`,
-  appPaths[0],
-);
+
+// Create clean portable .zip archive alongside unpacked directory
+const zipPath = join(outDir, `TraceDesk-win32-x64-${pkg.version}.zip`);
+rmSync(zipPath, { force: true });
+if (process.platform === 'win32') {
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Compress-Archive -Path '${packagedDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
+    ],
+    { stdio: 'inherit' },
+  );
+}
+
+console.log(`Packaged TraceDesk ${pkg.version}:`);
+console.log(`  Unpacked: ${packagedDir}`);
+if (existsSync(zipPath)) {
+  console.log(`  Portable: ${zipPath}`);
+}

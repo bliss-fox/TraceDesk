@@ -2,7 +2,8 @@
   "compilerOptions": {
     "target": "ES2023",
     "module": "es2022",
-    "lib": ["ES2023", "DOM"],
+    "moduleResolution": "bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": [],
     "rootDir": "src/renderer",
     "outDir": "dist/renderer",
@@ -12,6 +13,7 @@
     "sourceMap": false
   },
   "include": [
+    "src/shared/**/*.d.ts",
     "src/renderer/**/*.ts"
   ]
 }

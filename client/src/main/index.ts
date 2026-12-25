@@ -1,55 +1,33 @@
-import { existsSync, mkdirSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
 import {
   app,
   BrowserWindow,
   Menu,
   nativeImage,
+  Notification,
+  protocol,
+  screen,
   session,
   Tray,
   type MenuItemConstructorOptions,
 } from 'electron';
-import type { SyntheticFixture } from '../core/fixture.js';
-import type { AppStatePayload } from '../core/types.js';
+import { isPathStrictlyInside } from '../core/scope.js';
+import type { AppStatePayload, WindowBoundsSetting } from '../core/types.js';
+import type { WorkerChangeNotice } from '../worker/protocol.js';
 import { registerIpcHandlers } from './ipc.js';
-import type { TestControlBridge, TestControlContext } from './test-control.js';
 import { buildTrayIconPng, type TrayVisualTone } from './tray-icon.js';
 import { WorkerHost } from './worker-host.js';
 
-function loadOptionalTestControl():
-  | ((pipePath: string, ctx: TestControlContext) => Promise<TestControlBridge>)
-  | null {
-  try {
-    // Stripped completely from production release app.asar by scripts/package.mjs.
-    const mod = require('./test-control.js') as {
-      attachTestControl?: (pipePath: string, ctx: TestControlContext) => Promise<TestControlBridge>;
-    };
-    return typeof mod.attachTestControl === 'function' ? mod.attachTestControl : null;
-  } catch {
-    return null;
-  }
-}
-
 function getArgValue(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
-  if (idx >= 0 && idx + 1 < process.argv.length) {
-    return process.argv[idx + 1];
-  }
+  if (idx >= 0 && idx + 1 < process.argv.length) return process.argv[idx + 1];
   const prefixed = process.argv.find((a) => a.startsWith(`${flag}=`));
   return prefixed ? prefixed.slice(flag.length + 1) : undefined;
 }
 
-function hasFlag(flag: string): boolean {
-  return process.argv.includes(flag);
-}
-
 const customDataDir = getArgValue('--data-dir');
-const testPipePath = getArgValue('--test-pipe');
-const startHidden = hasFlag('--start-hidden');
-const testControlRequested = Boolean(testPipePath && customDataDir);
-const debounceMsArg = Number(getArgValue('--debounce-ms'));
-const pollMsArg = Number(getArgValue('--poll-ms'));
+const startHidden = process.argv.includes('--start-hidden');
 
 if (customDataDir) {
   const absDataDir = resolve(customDataDir);
@@ -57,18 +35,28 @@ if (customDataDir) {
   app.setPath('userData', absDataDir);
 }
 
-// Pure HTML/CSS local engineering review UI (no WebGL/video): disabling GPU hardware acceleration
-// eliminates ~65–95 MiB of resident GPU-process private memory in headless tray mode.
-app.disableHardwareAcceleration();
+// Register secure custom app:// protocol BEFORE app.whenReady() so renderer can load native ES modules
+// under strict webSecurity + sandbox + CSP without any file:// exposure.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'app',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: false,
+      corsEnabled: false,
+    },
+  },
+]);
 
-// Single-instance lock prevents concurrent writers against the same userData SQLite DB.
+// Pure HTML/CSS local workbench UI: disabling hardware acceleration keeps tray idle RAM lean.
+app.disableHardwareAcceleration();
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.tracedesk.workbench');
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
-  if (hasFlag('--test-duplicate-check')) {
-    process.stdout.write(
-      JSON.stringify({ event: 'duplicate_instance_blocked', pid: process.pid }) + '\n',
-    );
-  }
   app.exit(0);
 }
 
@@ -76,18 +64,15 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let currentTrayTooltip = 'TraceDesk · 启动中';
 let isQuitting = false;
-let duplicateBlockedCount = 0;
 let workerHost: WorkerHost | null = null;
-let testBridge: TestControlBridge | null = null;
-const ownedSyntheticFixtures: SyntheticFixture[] = [];
+let saveBoundsTimer: NodeJS.Timeout | undefined;
 
 const distRoot = resolve(__dirname, '..');
 const workerEntryPath = join(distRoot, 'worker', 'index.js');
 const preloadPath = join(distRoot, 'preload', 'index.js');
 const rendererDirPath = join(distRoot, 'renderer');
-const rendererHtmlPath = join(rendererDirPath, 'index.html');
-const expectedRendererUrl = pathToFileURL(rendererHtmlPath).toString();
-const allowedRendererDirUrl = pathToFileURL(rendererDirPath + sep).toString();
+const APP_RENDERER_ORIGIN = 'app://tracedesk';
+const EXPECTED_RENDERER_URL = `${APP_RENDERER_ORIGIN}/index.html`;
 
 const STRICT_CSP = [
   "default-src 'self'",
@@ -100,101 +85,81 @@ const STRICT_CSP = [
   "frame-ancestors 'none'",
 ].join('; ');
 
+const MIME_BY_EXT: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
 function computeTrayTone(state: AppStatePayload): TrayVisualTone {
   if (state.runtime.workerState !== 'ready') return 'alert';
-  for (const s of state.workspaces) {
-    if (s.workspace.revoked) continue;
-    const r = s.latestReview?.result;
-    if (r && (r.historicalConflict || r.missing.length || r.collisions.length || r.fails.length)) {
-      return 'alert';
-    }
-    if (s.latestProjectSnapshot?.overview.hasBlockingConflict) {
-      return 'alert';
-    }
-    if (
-      s.latestWorktreeSnapshot?.overview.primarySummary.formalWriterConflict ||
-      s.latestWorktreeSnapshot?.overview.gaps.some((g) => g.severity === 'blocker')
-    ) {
-      return 'alert';
-    }
+  if (state.workspaces.some((w) => w.unresolvedFailCount > 0 || w.workspace.lastCheckState === 'unknown')) {
+    return 'alert';
   }
-  if (state.workspaces.some((s) => s.needsReview)) return 'warn';
+  if (state.workspaces.some((w) => w.revisitDecisionCount > 0 || w.blockedTaskCount > 0)) {
+    return 'warn';
+  }
   return 'ok';
 }
 
 function updateTrayPresentation(state: AppStatePayload): void {
   if (!tray || tray.isDestroyed()) return;
-  const active = state.workspaces.filter((w) => !w.workspace.revoked);
-  const pendingCount = active.filter((w) => w.needsReview).length;
-  const unknownCount = active.filter((w) => w.workspace.lastCheckState === 'unknown').length;
-  const lastChecks = active
-    .map((w) => w.workspace.lastSuccessCheckAt)
-    .filter((v): v is string => Boolean(v))
-    .sort();
-  const lastSuccess = lastChecks.at(-1) ?? '尚未完成';
+  const total = state.workspaces.length;
+  const attentionCount = state.workspaces.filter((w) => w.needsAttention).length;
+  const statusText = state.runtime.workerState === 'ready' ? '运行中' : `状态:${state.runtime.workerState}`;
 
-  const degradedText =
-    state.runtime.workerState !== 'ready'
-      ? `降级:${state.runtime.workerState}`
-      : unknownCount > 0
-        ? `未知:${unknownCount}`
-        : '正常';
-
-  currentTrayTooltip = `TraceDesk · 待复核 ${pendingCount} · 状态 ${degradedText} · 最近核对 ${lastSuccess}`;
+  currentTrayTooltip = `TraceDesk · ${total} 个项目 · 待关注 ${attentionCount} · ${statusText}`;
   tray.setToolTip(currentTrayTooltip.slice(0, 127));
   tray.setImage(nativeImage.createFromBuffer(buildTrayIconPng(computeTrayTone(state))));
 
   const menuItems: MenuItemConstructorOptions[] = [
     { label: `TraceDesk (${state.runtime.appVersion})`, enabled: false },
-    { label: `待复核工作区：${pendingCount} · 状态：${degradedText}`, enabled: false },
-    { label: `最近成功核对：${lastSuccess}`, enabled: false },
+    { label: `已接入项目：${total} · 待关注：${attentionCount}`, enabled: false },
     { type: 'separator' },
     {
       label: mainWindow && !mainWindow.isDestroyed() ? '聚焦工作台窗口' : '打开工作台窗口',
-      click: () => {
-        void openMainWindow();
-      },
+      click: () => void openMainWindow(),
     },
     {
-      label: '立即核对全部活动工作区',
-      enabled:
-        state.runtime.workerState === 'ready' &&
-        active.some((w) => !w.workspace.paused && !w.workspace.reauthRequired),
-      click: () => {
-        for (const w of active) {
-          if (!w.workspace.paused && !w.workspace.reauthRequired) {
-            void workerHost?.call('reconcileNow', { workspaceId: w.workspace.workspaceId }).catch(() => {});
-          }
-        }
-      },
-    },
-    {
-      label: active.some((w) => !w.workspace.paused && !w.workspace.reauthRequired)
-        ? '暂停全部活动工作区'
-        : '恢复已授权工作区',
-      enabled:
-        state.runtime.workerState === 'ready' &&
-        active.some((w) => !w.workspace.reauthRequired),
-      click: () => {
-        const eligible = active.filter((w) => !w.workspace.reauthRequired);
-        const shouldPause = eligible.some((w) => !w.workspace.paused);
-        for (const w of eligible) {
-          void workerHost?.call('setPaused', { workspaceId: w.workspace.workspaceId, paused: shouldPause }).catch(() => {});
-        }
-      },
+      label: '立即刷新全部项目',
+      enabled: state.runtime.workerState === 'ready' && total > 0,
+      click: () => void workerHost?.call('reconcileAll', undefined).catch(() => {}),
     },
     { type: 'separator' },
     {
-      label: '退出 TraceDesk（停止后台核对）',
-      click: () => {
-        void explicitQuit();
-      },
+      label: '退出 TraceDesk',
+      click: () => void explicitQuit(),
     },
   ];
   tray.setContextMenu(Menu.buildFromTemplate(menuItems));
 }
 
-function broadcastState(state: AppStatePayload, reason: string): void {
+function maybeNotifyChange(notice: WorkerChangeNotice): void {
+  if (!workerHost?.getPreferences().desktopNotificationsEnabled) return;
+  if (!Notification.isSupported()) return;
+  const focused = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused());
+  if (focused) return;
+
+  const title =
+    notice.decisionsFlaggedForRevisit > 0
+      ? `TraceDesk · ${notice.workspaceLabel} 有决策待重审`
+      : `TraceDesk · ${notice.workspaceLabel} 检测到变更`;
+  const body =
+    notice.decisionsFlaggedForRevisit > 0
+      ? `${notice.decisionsFlaggedForRevisit} 条工程决策的关联文件已更新，点击查看差异并重审。`
+      : '已记录新的项目快照，点击查看逐行差异。';
+
+  const n = new Notification({ title, body });
+  n.on('click', () => {
+    void openMainWindow();
+  });
+  n.show();
+}
+
+function broadcastState(state: AppStatePayload, _reason: string, changeNotice?: WorkerChangeNotice): void {
   updateTrayPresentation(state);
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -203,28 +168,62 @@ function broadcastState(state: AppStatePayload, reason: string): void {
       // window closing
     }
   }
-  if (testBridge) {
-    testBridge.emit('state_updated', { reason, state });
+  if (changeNotice) {
+    maybeNotifyChange(changeNotice);
   }
+}
+
+function clampWindowBounds(saved: WindowBoundsSetting | null): {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+} {
+  const fallback = { width: 1280, height: 840, maximized: false };
+  if (!saved) return fallback;
+  const width = Math.max(960, Math.min(2800, Math.floor(saved.width || 1280)));
+  const height = Math.max(640, Math.min(1800, Math.floor(saved.height || 840)));
+  if (typeof saved.x === 'number' && typeof saved.y === 'number') {
+    const display = screen.getDisplayMatching({ x: saved.x, y: saved.y, width, height });
+    const area = display.workArea;
+    const clampedW = Math.min(width, area.width);
+    const clampedH = Math.min(height, area.height);
+    const clampedX = Math.max(area.x, Math.min(saved.x, area.x + area.width - clampedW));
+    const clampedY = Math.max(area.y, Math.min(saved.y, area.y + area.height - clampedH));
+    return { x: clampedX, y: clampedY, width: clampedW, height: clampedH, maximized: Boolean(saved.maximized) };
+  }
+  return { width, height, maximized: Boolean(saved.maximized) };
+}
+
+function scheduleSaveWindowBounds(win: BrowserWindow): void {
+  if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = setTimeout(() => {
+    if (win.isDestroyed() || !workerHost) return;
+    const isMax = win.isMaximized();
+    const b = isMax ? win.getNormalBounds() : win.getBounds();
+    workerHost.saveWindowBounds({ x: b.x, y: b.y, width: b.width, height: b.height, maximized: isMax });
+  }, 400);
 }
 
 async function openMainWindow(): Promise<BrowserWindow> {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (!testControlRequested) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
     return mainWindow;
   }
 
+  const initialBounds = clampWindowBounds(workerHost?.getSavedWindowBounds() ?? null);
   const win = new BrowserWindow({
-    width: 1220,
-    height: 820,
-    minWidth: 920,
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: 940,
     minHeight: 620,
-    show: !testControlRequested,
-    title: 'TraceDesk · 独立工程复核客户端 (P2.1-B)',
+    show: false,
+    title: 'TraceDesk · 本地个人工程工作台',
     icon: nativeImage.createFromBuffer(buildTrayIconPng('ok')),
     autoHideMenuBar: true,
     webPreferences: {
@@ -240,54 +239,52 @@ async function openMainWindow(): Promise<BrowserWindow> {
     },
   });
 
-  // Block any navigation, redirects, webviews, or popups away from our bundled local page.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
-    if (url !== expectedRendererUrl) {
-      event.preventDefault();
-    }
+    if (url !== EXPECTED_RENDERER_URL) event.preventDefault();
   });
   win.webContents.on('will-redirect', (event, url) => {
-    if (url !== expectedRendererUrl) {
-      event.preventDefault();
-    }
+    if (url !== EXPECTED_RENDERER_URL) event.preventDefault();
   });
-  win.webContents.on('will-attach-webview', (event) => {
-    event.preventDefault();
+  win.webContents.on('will-attach-webview', (event) => event.preventDefault());
+
+  win.on('resize', () => scheduleSaveWindowBounds(win));
+  win.on('move', () => scheduleSaveWindowBounds(win));
+  win.on('close', () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    if (!win.isDestroyed() && workerHost) {
+      const isMax = win.isMaximized();
+      const b = isMax ? win.getNormalBounds() : win.getBounds();
+      workerHost.saveWindowBounds({ x: b.x, y: b.y, width: b.width, height: b.height, maximized: isMax });
+    }
   });
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null;
-      if (workerHost) {
-        updateTrayPresentation(workerHost.getCachedState());
-      }
+      if (workerHost) updateTrayPresentation(workerHost.getCachedState());
     }
   });
 
   mainWindow = win;
-  await win.loadFile(rendererHtmlPath);
+  await win.loadURL(EXPECTED_RENDERER_URL);
+  if (initialBounds.maximized) win.maximize();
+  win.show();
   if (workerHost) {
     win.webContents.send('tracedesk:stateUpdated', workerHost.getCachedState());
   }
   return win;
 }
 
-function destroyMainWindow(): void {
+async function explicitQuit(): Promise<void> {
+  if (isQuitting) return;
+  isQuitting = true;
+  if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.destroy();
   }
   mainWindow = null;
-  if (workerHost) {
-    updateTrayPresentation(workerHost.getCachedState());
-  }
-}
-
-async function explicitQuit(): Promise<void> {
-  if (isQuitting) return;
-  isQuitting = true;
-
-  destroyMainWindow();
 
   if (tray && !tray.isDestroyed()) {
     tray.destroy();
@@ -298,42 +295,18 @@ async function explicitQuit(): Promise<void> {
     try {
       await workerHost.shutdown();
     } catch {
-      // ignore shutdown error
+      // ignore
     }
   }
-
-  if (testBridge) {
-    testBridge.close();
-    testBridge = null;
-  }
-
-  for (const fx of ownedSyntheticFixtures) {
-    try {
-      fx.dispose();
-    } catch {
-      // ignore cleanup error
-    }
-  }
-  ownedSyntheticFixtures.length = 0;
-
   app.quit();
 }
 
-app.on('second-instance', () => {
-  duplicateBlockedCount += 1;
-  if (testBridge) {
-    testBridge.emit('second_instance_blocked', { count: duplicateBlockedCount });
-  }
-  if (!startHidden && !testControlRequested) {
-    void openMainWindow();
-  }
+app.on('second-instance', (_event, commandLine) => {
+  if (!commandLine.includes('--start-hidden')) void openMainWindow();
 });
 
-// Keep running in the Windows tray after all windows are destroyed.
 app.on('window-all-closed', () => {
-  if (isQuitting) {
-    app.quit();
-  }
+  if (isQuitting) app.quit();
 });
 
 app.on('before-quit', (event) => {
@@ -344,33 +317,57 @@ app.on('before-quit', (event) => {
 });
 
 app.whenReady().then(async () => {
-  // Deny all browser runtime permission requests (camera, mic, geolocation, notifications, etc.).
-  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
-    callback(false);
+  const rendererDirReal = realpathSync(rendererDirPath);
+
+  protocol.handle('app', (request) => {
+    try {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405 });
+      }
+      const url = new URL(request.url);
+      if (url.hostname !== 'tracedesk') {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const rawPath = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
+      if (rawPath.includes('..') || rawPath.includes('\\') || rawPath.includes('\0')) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const candidate = resolve(rendererDirReal, rawPath);
+      if (!isPathStrictlyInside(rendererDirReal, candidate)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const st = lstatSync(candidate);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return new Response('Not Found', { status: 404 });
+      }
+      const candidateReal = realpathSync(candidate);
+      if (!isPathStrictlyInside(rendererDirReal, candidateReal)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const data = readFileSync(candidateReal);
+      const contentType = MIME_BY_EXT[extname(candidate).toLowerCase()] ?? 'application/octet-stream';
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Security-Policy': STRICT_CSP,
+        },
+      });
+    } catch {
+      return new Response('Not Found', { status: 404 });
+    }
   });
 
-  // Block any outbound non-local network requests AND any file:// URL outside our bundled renderer dir (blocks UNC SMB leaks!).
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    let allowed = false;
-    if (details.url.startsWith('data:') || details.url.startsWith('devtools://')) {
-      allowed = true;
-    } else if (details.url.startsWith('file://')) {
-      try {
-        const parsed = new URL(details.url);
-        if (parsed.hostname === '') {
-          const normUrl = process.platform === 'win32' ? parsed.href.toLowerCase() : parsed.href;
-          const normPrefix =
-            process.platform === 'win32' ? allowedRendererDirUrl.toLowerCase() : allowedRendererDirUrl;
-          allowed = normUrl.startsWith(normPrefix);
-        }
-      } catch {
-        allowed = false;
-      }
-    }
+    const allowed =
+      details.url.startsWith(`${APP_RENDERER_ORIGIN}/`) ||
+      details.url.startsWith('data:') ||
+      details.url.startsWith('devtools://');
     callback({ cancel: !allowed });
   });
 
-  // Enforce strict CSP on all renderer responses.
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({
       responseHeaders: {
@@ -387,9 +384,7 @@ app.whenReady().then(async () => {
 
   tray = new Tray(nativeImage.createFromBuffer(buildTrayIconPng('ok')));
   tray.setToolTip(currentTrayTooltip);
-  tray.on('double-click', () => {
-    void openMainWindow();
-  });
+  tray.on('double-click', () => void openMainWindow());
 
   workerHost = new WorkerHost({
     workerEntryPath,
@@ -398,41 +393,16 @@ app.whenReady().then(async () => {
       backupDir,
       appVersion: app.getVersion(),
       electronVersion: process.versions.electron ?? null,
-      debounceMs: Number.isFinite(debounceMsArg) && debounceMsArg >= 10 ? debounceMsArg : 250,
-      maxWaitMs: 2000,
-      pollIntervalMs: Number.isFinite(pollMsArg) && pollMsArg >= 50 ? pollMsArg : 60_000,
     },
-    onStateUpdate: (state, reason) => {
-      broadcastState(state, reason);
-    },
+    onStateUpdate: (state, reason, notice) => broadcastState(state, reason, notice),
     isWindowOpen: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
   });
 
   registerIpcHandlers({
     worker: workerHost,
     getWindow: () => mainWindow,
-    expectedRendererUrl,
-    ownedSyntheticFixtures,
+    expectedRendererUrl: EXPECTED_RENDERER_URL,
   });
-
-  if (testControlRequested && testPipePath) {
-    const attach = loadOptionalTestControl();
-    if (attach) {
-      try {
-        testBridge = await attach(testPipePath, {
-          worker: workerHost,
-          openWindow: openMainWindow,
-          destroyWindow: destroyMainWindow,
-          getWindow: () => mainWindow,
-          getTrayTooltip: () => currentTrayTooltip,
-          getDuplicateBlockedCount: () => duplicateBlockedCount,
-          explicitQuit,
-        });
-      } catch (err) {
-        console.error('Failed to attach test pipe:', err instanceof Error ? err.message : String(err));
-      }
-    }
-  }
 
   try {
     await workerHost.start();
@@ -442,9 +412,5 @@ app.whenReady().then(async () => {
 
   if (!startHidden) {
     await openMainWindow();
-  }
-
-  if (testBridge) {
-    testBridge.emit('ready', workerHost.getCachedState());
   }
 });

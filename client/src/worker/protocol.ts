@@ -1,48 +1,27 @@
 import type {
-  AuthorizedWorktreeEntry,
+  AppPreferences,
   BackupListItem,
   BackupManifest,
   BackupStatus,
   CollectionCheck,
-  CommitDecisionResult,
-  DecisionDraft,
-  DecisionKind,
   DecisionRecord,
-  DeliveryArtifactSpec,
-  DeliveryBuildInputs,
-  DeliveryOwnerDecision,
-  DeliveryRunInput,
-  DeliveryRunRecord,
-  EpistemicLevel,
-  EvidenceFileView,
-  ManualDeliveryFileSpec,
+  DecisionStatus,
+  HandoffExportOptions,
   ManualDocMapping,
-  ProjectCandidateRecord,
-  ProjectConfirmationChoice,
-  ProjectConfirmationRecord,
   ProjectEvidenceView,
-  ProjectProfile,
   ProjectScopePreview,
   ProjectSnapshot,
-  ProjectSnapshotDiff,
-  ProjectTaskBindingRecord,
-  ProjectTaskRecord,
-  ProjectTaskStatus,
-  ProjectWorktreeConfig,
-  ProjectWorktreeSnapshot,
   ReconcileResult,
-  RegistryWorktreeConstraint,
-  RemoteVerificationReceipt,
-  ReverseFileLookupResult,
-  ReviewSnapshot,
-  SnapshotDiff,
-  SourceClass,
-  TaskBindingAction,
-  WorkflowMode,
+  RepoGitOverview,
+  RunVerdict,
+  SnapshotDiffResult,
+  TaskPriority,
+  TaskRecord,
+  TaskStatus,
+  VerificationRunRecord,
+  WindowBoundsSetting,
   WorkspaceRecord,
   WorkspaceSummary,
-  WorktreeRegistryPreview,
-  WorktreeRoleHint,
 } from '../core/types.js';
 
 export type WorkerInitParams = {
@@ -57,63 +36,83 @@ export type WorkerInitParams = {
 
 export type WorkerReadyPayload = {
   pid: number;
-  nodeVersion: string;
   sqliteVersion: string;
   journalMode: string;
+  dbSizeBytes: number | null;
   backup: BackupStatus;
+  preferences: AppPreferences;
+  windowBounds: WindowBoundsSetting | null;
   workspaces: WorkspaceSummary[];
+};
+
+export type WorkerChangeNotice = {
+  workspaceId: string;
+  workspaceLabel: string;
+  snapshotAdded: boolean;
+  decisionsFlaggedForRevisit: number;
 };
 
 export type WorkerMethodMap = {
   init: { params: WorkerInitParams; result: WorkerReadyPayload };
-  getState: { params: undefined; result: { backup: BackupStatus; workspaces: WorkspaceSummary[] } };
-  authorizeWorkspace: {
-    params: { rootPath: string; label?: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
-    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+  getState: {
+    params: undefined;
+    result: {
+      backup: BackupStatus;
+      preferences: AppPreferences;
+      dbSizeBytes: number | null;
+      workspaces: WorkspaceSummary[];
+    };
   };
   previewProjectScope: {
     params: { rootPath: string };
     result: ProjectScopePreview;
   };
-  previewExistingProjectScope: {
+  previewWorkspaceScope: {
     params: { workspaceId: string };
     result: ProjectScopePreview;
   };
-  authorizeProjectWorkspace: {
+  addProject: {
     params: {
       rootPath: string;
-      label?: string;
-      sourceClass: SourceClass;
-      profile: ProjectProfile;
+      label: string;
       allowedPaths: string[];
       manualMappings?: ManualDocMapping[];
-      permissions: { allowRetainHistory: boolean; allowGit: boolean };
-      pollIntervalMs?: number;
-      notificationsEnabled?: boolean;
+      allowGit: boolean;
+      allowRetainHistory: boolean;
     };
-    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
+    result: { workspace: WorkspaceRecord; initialReconcile: ReconcileResult };
   };
   updateProjectScope: {
     params: {
       workspaceId: string;
-      profile?: ProjectProfile;
-      sourceClass?: SourceClass;
       allowedPaths?: string[];
       manualMappings?: ManualDocMapping[];
-      permissions?: { allowRetainHistory?: boolean; allowGit?: boolean };
+      allowGit?: boolean;
+      allowRetainHistory?: boolean;
+      notificationsEnabled?: boolean;
+      pollIntervalMs?: number | null;
     };
-    result: { workspace: WorkspaceRecord; recheck: ReconcileResult };
+    result: { workspace: WorkspaceRecord; reconcile: ReconcileResult | null };
   };
-  listProjectSnapshots: { params: { workspaceId: string }; result: ProjectSnapshot[] };
-  getProjectSnapshot: {
-    params: { workspaceId: string; snapshotId: number };
-    result: ProjectSnapshot | null;
+  renameWorkspace: { params: { workspaceId: string; label: string }; result: WorkspaceRecord };
+  pinWorkspace: { params: { workspaceId: string; pinned: boolean }; result: WorkspaceRecord };
+  setPaused: { params: { workspaceId: string; paused: boolean }; result: WorkspaceRecord };
+  removeWorkspace: { params: { workspaceId: string }; result: { ok: boolean } };
+  reconcileNow: { params: { workspaceId: string }; result: ReconcileResult };
+  reconcileAll: { params: undefined; result: ReconcileResult[] };
+
+  listSnapshots: { params: { workspaceId: string }; result: ProjectSnapshot[] };
+  listChecks: { params: { workspaceId: string }; result: CollectionCheck[] };
+  diffSnapshots: {
+    params: {
+      workspaceId: string;
+      beforeSnapshotId: number | null;
+      afterSnapshotId: number | null;
+      compareLive?: boolean;
+    };
+    result: SnapshotDiffResult;
   };
-  diffProjectSnapshots: {
-    params: { workspaceId: string; beforeId: number | null; afterId: number };
-    result: ProjectSnapshotDiff | null;
-  };
-  getProjectEvidence: {
+  getEvidence: {
     params: {
       workspaceId: string;
       snapshotId: number;
@@ -124,250 +123,110 @@ export type WorkerMethodMap = {
     };
     result: ProjectEvidenceView;
   };
-  listProjectConfirmations: {
-    params: { workspaceId: string };
-    result: ProjectConfirmationRecord[];
+  getRepoGitOverview: {
+    params: { workspaceId: string; commitLimit?: number };
+    result: RepoGitOverview;
   };
-  saveProjectConfirmation: {
-    params: {
-      workspaceId: string;
-      fieldKey: string;
-      targetLabel: string;
-      choice: ProjectConfirmationChoice;
-      note: string;
-      boundPaths: string[];
-      boundSnapshotId: number;
-    };
-    result: ProjectConfirmationRecord;
-  };
-  revokeProjectConfirmation: {
-    params: { workspaceId: string; confirmationId: number };
-    result: ProjectConfirmationRecord;
-  };
-  reauthorizeWorkspace: {
-    params: { workspaceId: string; rootPath: string };
-    result: { workspace: WorkspaceRecord; initialCheck: ReconcileResult };
-  };
-  reconcileNow: { params: { workspaceId: string }; result: ReconcileResult };
-  reconfigureWorkspace: {
-    params: { workspaceId: string; pollIntervalMs?: number; notificationsEnabled?: boolean };
-    result: { ok: true };
-  };
-  setPaused: { params: { workspaceId: string; paused: boolean }; result: WorkspaceRecord };
-  revokeWorkspace: {
-    params: { workspaceId: string; retainSanitized: boolean };
-    result: WorkspaceRecord;
-  };
-  listReviews: { params: { workspaceId: string }; result: ReviewSnapshot[] };
-  diffReviews: {
-    params: { workspaceId: string; beforeId: number | null; afterId: number };
-    result: SnapshotDiff | null;
-  };
-  listChecks: { params: { workspaceId: string; limit?: number }; result: CollectionCheck[] };
-  listDecisions: { params: { workspaceId: string }; result: DecisionRecord[] };
-  getEvidenceFile: {
-    params: { workspaceId: string; relativePath: string };
-    result: EvidenceFileView;
-  };
-  saveDecisionDraft: {
-    params: {
-      workspaceId: string;
-      reviewId: number;
-      fingerprint: string;
-      authGeneration: number;
-      worktreeHead: string | null;
-      worktreeBranch: string | null;
-      worktreeStatusDigest: string | null;
-      decisionVersion: number;
-      kind: DecisionKind;
-      owner: string;
-      scopeNote: string;
-      rationale: string;
-      expiresAt: string | null;
-    };
-    result: DecisionDraft;
-  };
-  commitDecision: {
-    params: {
-      workspaceId: string;
-      reviewId: number;
-      fingerprint: string;
-      authGeneration: number;
-      worktreeHead: string | null;
-      worktreeBranch: string | null;
-      worktreeStatusDigest: string | null;
-      decisionVersion: number;
-      kind: DecisionKind;
-      owner: string;
-      scopeNote: string;
-      rationale: string;
-      expiresAt: string | null;
-    };
-    result: CommitDecisionResult;
-  };
-  exportHandoffRequest: {
-    params: { workspaceId: string; reviewId: number };
-    result: { markdown: string };
-  };
-  createBackup: {
-    params: { backupDir?: string };
-    result: { backupPath: string; manifestPath: string; manifest: BackupManifest; status: BackupStatus };
-  };
-  listBackups: {
-    params: { backupDir?: string };
-    result: BackupListItem[];
-  };
-  verifyBackup: {
-    params: { backupPath: string; manifestPath: string };
-    result: { ok: true; manifest: BackupManifest } | { ok: false; reason: string };
-  };
-  restoreBackup: {
-    params: { backupPath: string; manifestPath: string };
-    result:
-      | { ok: true; manifest: BackupManifest; ready: WorkerReadyPayload }
-      | { ok: false; reason: string };
-  };
-  rebuildHead: { params: undefined; result: { ok: true } };
-  // P2.1-B Worktree, Task & Delivery RPCs
-  previewWorktreeRegistry: {
-    params: { workspaceId: string };
-    result: WorktreeRegistryPreview;
-  };
-  getWorktreeConfig: {
-    params: { workspaceId: string };
-    result: ProjectWorktreeConfig;
-  };
-  saveWorktreeConfig: {
-    params: {
-      workspaceId: string;
-      allowWorktreeRegistry?: boolean;
-      allowWorktreeHistory?: boolean;
-      allowDeliveryFiles?: boolean;
-      historyLimit?: number;
-      mainlineRef?: string;
-      workflowMode?: WorkflowMode;
-      formalBasisWorktreeKey?: string | null;
-      viewingWorktreeKey?: string | null;
-      deliveryManifestPaths?: string[];
-      manualDeliveryFiles?: ManualDeliveryFileSpec[];
-      remoteReceipts?: RemoteVerificationReceipt[];
-    };
-    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
-  };
-  addAuthorizedWorktree: {
-    params: {
-      workspaceId: string;
-      rootPath: string;
-      alias?: string;
-      roleHint?: WorktreeRoleHint;
-      allowContentRead?: boolean;
-      allowDeliveryFiles?: boolean;
-      registryConstraint?: RegistryWorktreeConstraint;
-    };
-    result: {
-      config: ProjectWorktreeConfig;
-      added: AuthorizedWorktreeEntry;
-      warning: string | null;
-      snapshot: ProjectWorktreeSnapshot | null;
-    };
-  };
-  revokeAuthorizedWorktree: {
-    params: { workspaceId: string; worktreeKey: string };
-    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
-  };
-  reauthorizeSiblingWorktree: {
-    params: { workspaceId: string; worktreeKey: string; rootPath: string };
-    result: { config: ProjectWorktreeConfig; snapshot: ProjectWorktreeSnapshot | null };
-  };
-  listWorktreeSnapshots: {
-    params: { workspaceId: string };
-    result: ProjectWorktreeSnapshot[];
-  };
-  reconcileWorktrees: {
-    params: { workspaceId: string };
-    result: ProjectWorktreeSnapshot | null;
-  };
-  reverseLookupDeliveryFile: {
-    params: {
-      workspaceId: string;
-      worktreeKey: string;
-      relativePath: string;
-    };
-    result: ReverseFileLookupResult;
-  };
+
+  listTasks: { params: { workspaceId: string }; result: TaskRecord[] };
   createTask: {
     params: {
       workspaceId: string;
-      projectTaskKey: string;
       title: string;
-      deliveryGoal: string;
-      roundLabel?: string;
-      workflowMode?: WorkflowMode;
-      status?: ProjectTaskStatus;
-      formalWriterWorktreeKey?: string | null;
-      formalWriterTool?: string | null;
-      stopPoints?: string[];
-      origin?: EpistemicLevel;
+      description?: string;
+      status?: TaskStatus;
+      priority?: TaskPriority;
+      branchName?: string | null;
+      commitOid?: string | null;
+      sourceFile?: string | null;
+      sourceLine?: number | null;
     };
-    result: { task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null };
+    result: TaskRecord;
   };
-  handoffTaskWriter: {
+  updateTask: {
     params: {
       workspaceId: string;
       taskId: string;
-      stopCurrentWriter?: boolean;
-      newWriterWorktreeKey?: string | null;
-      newWriterTool?: string | null;
-      roundLabel?: string;
-      status?: ProjectTaskStatus;
+      title?: string;
+      description?: string;
+      status?: TaskStatus;
+      priority?: TaskPriority;
+      branchName?: string | null;
+      commitOid?: string | null;
     };
-    result: { task: ProjectTaskRecord; snapshot: ProjectWorktreeSnapshot | null };
+    result: TaskRecord;
   };
-  saveTaskBinding: {
+  deleteTask: { params: { workspaceId: string; taskId: string }; result: { ok: boolean } };
+
+  listDecisions: { params: { workspaceId: string }; result: DecisionRecord[] };
+  createDecision: {
     params: {
       workspaceId: string;
-      taskId?: string | null;
-      action: TaskBindingAction;
-      worktreeKey?: string | null;
+      title: string;
+      rationale: string;
+      alternativesRejected?: string;
+      constraints?: string;
+      linkedFiles?: string[];
+      linkedCommit?: string | null;
+    };
+    result: DecisionRecord;
+  };
+  updateDecision: {
+    params: {
+      workspaceId: string;
+      decisionId: string;
+      title?: string;
+      rationale?: string;
+      alternativesRejected?: string;
+      constraints?: string;
+      status?: DecisionStatus;
+      linkedFiles?: string[];
+      linkedCommit?: string | null;
+      reconfirmActive?: boolean;
+    };
+    result: DecisionRecord;
+  };
+  deleteDecision: { params: { workspaceId: string; decisionId: string }; result: { ok: boolean } };
+
+  listRuns: { params: { workspaceId: string }; result: VerificationRunRecord[] };
+  createRun: {
+    params: {
+      workspaceId: string;
+      title: string;
+      verdict: RunVerdict;
+      command?: string;
       commitOid?: string | null;
       branchName?: string | null;
-      handoffPath?: string | null;
-      note?: string;
-      epistemicLevel?: EpistemicLevel;
-      supersedesBindingId?: number | null;
+      artifactRef?: string;
+      outputExcerpt?: string;
+      conclusion?: string;
+      isCounterexample?: boolean;
+      relatedDecisionId?: string | null;
+      resolvedByRunId?: string | null;
     };
-    result: { binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null };
+    result: VerificationRunRecord;
   };
-  undoTaskBinding: {
-    params: { workspaceId: string; bindingId: number };
-    result: { binding: ProjectTaskBindingRecord; snapshot: ProjectWorktreeSnapshot | null };
+  markRunResolved: {
+    params: { workspaceId: string; runId: string; resolvedByRunId: string | null };
+    result: VerificationRunRecord;
   };
-  freezeCandidate: {
-    params: {
-      workspaceId: string;
-      taskId?: string | null;
-      roundLabel: string;
-      candidateLabel: string;
-      revisionLabel?: string;
-      ruleVersion?: string | null;
-      baselineCommit?: string | null;
-      frozenCodeCommit?: string | null;
-      workingCopyScope?: string;
-      integrationCommit?: string | null;
-      handoffCommit?: string | null;
-      signoffOrArchiveCommit?: string | null;
-      buildInputs?: DeliveryBuildInputs | null;
-      artifacts?: DeliveryArtifactSpec[];
-      ownerDecision?: DeliveryOwnerDecision | null;
-    };
-    result: { candidate: ProjectCandidateRecord; snapshot: ProjectWorktreeSnapshot | null };
+  deleteRun: { params: { workspaceId: string; runId: string }; result: { ok: boolean } };
+
+  buildHandoffBrief: {
+    params: { workspaceId: string; options?: HandoffExportOptions };
+    result: { markdown: string };
   };
-  recordDeliveryRun: {
-    params: {
-      workspaceId: string;
-      run: DeliveryRunInput;
-    };
-    result: { run: DeliveryRunRecord; snapshot: ProjectWorktreeSnapshot | null };
+
+  updatePreferences: { params: Partial<AppPreferences>; result: AppPreferences };
+  saveWindowBounds: { params: WindowBoundsSetting; result: { ok: boolean } };
+  createBackup: {
+    params: undefined;
+    result: { backupPath: string; manifestPath: string; manifest: BackupManifest };
+  };
+  listBackups: { params: undefined; result: BackupListItem[] };
+  restoreBackup: {
+    params: { backupPath: string; manifestPath: string };
+    result: { ok: true; manifest: BackupManifest; ready: WorkerReadyPayload } | { ok: false; reason: string };
   };
   shutdown: { params: undefined; result: { ok: true } };
 };
@@ -391,6 +250,9 @@ export type WorkerEvent =
         reason: string;
         workspaceId?: string;
         backup: BackupStatus;
+        preferences: AppPreferences;
+        dbSizeBytes: number | null;
         workspaces: WorkspaceSummary[];
+        changeNotice?: WorkerChangeNotice;
       };
     };

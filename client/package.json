@@ -1,24 +1,16 @@
 {
   "name": "tracedesk-client",
-  "version": "0.3.0-p2.1b",
+  "version": "1.0.0-dev",
   "private": true,
-  "description": "TraceDesk P2.1-B independent local read-only engineering review desktop client (worktrees, tasks and deliveries)",
+  "description": "TraceDesk local-first personal engineering workbench for Markdown projects, Git worktrees, decisions, and counterexamples",
   "main": "dist/main/index.js",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p tsconfig.renderer.json --noEmit --noUnusedLocals --noUnusedParameters",
     "build": "node scripts/build.mjs",
     "start": "npm run build && electron .",
-    "package": "npm run build && node scripts/package.mjs",
-    "package:test": "npm run build && node scripts/package.mjs --with-test-bridge",
-    "package:p2": "npm run build && node scripts/package.mjs --out-dir out/p2.1-a-c3r3-release",
-    "package:p2:test": "npm run build && node scripts/package.mjs --with-test-bridge --out-dir out/p2.1-a-c3r3-test-build",
-    "package:p2b": "npm run build && node scripts/package.mjs --out-dir out/p2.1-b-c1-release",
-    "package:p2b:test": "npm run build && node scripts/package.mjs --with-test-bridge --out-dir out/p2.1-b-c1-test-build",
-    "test": "npm run build && node --test test/core.test.mjs test/storage.test.mjs test/project-adapters.test.mjs test/worktrees-delivery.test.mjs",
-    "test:packaged": "npm run package && npm run package:test && node --test test/packaged.test.mjs",
-    "test:packaged:p2": "npm run package:p2 && npm run package:p2:test && node --test test/packaged-p2.test.mjs",
-    "test:packaged:p2b": "npm run package:p2b && npm run package:p2b:test && node --test test/packaged-p2b.test.mjs",
-    "bench:p1": "npm run package:test && node scripts/bench-p1.mjs"
+    "test": "npm run build && node --test test/core-security.test.mjs test/project-diff.test.mjs test/store-memory.test.mjs test/git-worktrees.test.mjs",
+    "icon": "node scripts/gen-icon.mjs",
+    "package": "npm run build && node scripts/gen-icon.mjs && node scripts/package.mjs"
   },
   "devDependencies": {
     "@electron/fuses": "2.1.3",

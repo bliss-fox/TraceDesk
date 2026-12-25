@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { utilityProcess, type UtilityProcess } from 'electron';
 import {
-  EVALUATOR_VERSION,
   SCHEMA_VERSION,
+  type AppPreferences,
   type AppStatePayload,
   type BackupStatus,
   type RuntimeHealth,
+  type WindowBoundsSetting,
   type WorkspaceSummary,
 } from '../core/types.js';
 import type {
+  WorkerChangeNotice,
   WorkerEvent,
   WorkerInitParams,
   WorkerMethod,
@@ -29,7 +31,7 @@ const MAX_CRASHES_PER_MINUTE = 5;
 export class WorkerHost {
   private readonly workerEntryPath: string;
   readonly initParams: WorkerInitParams;
-  private readonly onStateUpdate: (state: AppStatePayload, reason: string) => void;
+  private readonly onStateUpdate: (state: AppStatePayload, reason: string, changeNotice?: WorkerChangeNotice) => void;
   private readonly isWindowOpen: () => boolean;
 
   private proc: UtilityProcess | null = null;
@@ -43,9 +45,17 @@ export class WorkerHost {
   private workerPid: number | null = null;
   private sqliteVersion: string | null = null;
   private journalMode: string | null = null;
+  private dbSizeBytes: number | null = null;
   private workerState: RuntimeHealth['workerState'] = 'starting';
   private workerRestartCount = 0;
   private workerLastError: string | null = null;
+  private savedWindowBounds: WindowBoundsSetting | null = null;
+
+  private preferences: AppPreferences = {
+    defaultPollIntervalMs: 60_000,
+    desktopNotificationsEnabled: true,
+    theme: 'system',
+  };
 
   private backupStatus: BackupStatus = {
     verified: false,
@@ -59,13 +69,28 @@ export class WorkerHost {
   constructor(options: {
     workerEntryPath: string;
     initParams: WorkerInitParams;
-    onStateUpdate: (state: AppStatePayload, reason: string) => void;
+    onStateUpdate: (state: AppStatePayload, reason: string, changeNotice?: WorkerChangeNotice) => void;
     isWindowOpen: () => boolean;
   }) {
     this.workerEntryPath = options.workerEntryPath;
     this.initParams = options.initParams;
     this.onStateUpdate = options.onStateUpdate;
     this.isWindowOpen = options.isWindowOpen;
+  }
+
+  getSavedWindowBounds(): WindowBoundsSetting | null {
+    return this.savedWindowBounds;
+  }
+
+  saveWindowBounds(bounds: WindowBoundsSetting): void {
+    this.savedWindowBounds = bounds;
+    if (this.workerState === 'ready' && this.proc) {
+      void this.call('saveWindowBounds', bounds).catch(() => {});
+    }
+  }
+
+  getPreferences(): AppPreferences {
+    return this.preferences;
   }
 
   getRuntimeHealth(): RuntimeHealth {
@@ -76,7 +101,7 @@ export class WorkerHost {
       chromeVersion: process.versions.chrome ?? null,
       sqliteVersion: this.sqliteVersion,
       journalMode: this.journalMode,
-      evaluatorVersion: EVALUATOR_VERSION,
+      dbSizeBytes: this.dbSizeBytes,
       schemaVersion: SCHEMA_VERSION,
       mainPid: process.pid,
       workerPid: this.workerPid,
@@ -85,6 +110,7 @@ export class WorkerHost {
       workerLastError: this.workerLastError,
       windowOpen: this.isWindowOpen(),
       backup: this.backupStatus,
+      preferences: this.preferences,
     };
   }
 
@@ -117,9 +143,7 @@ export class WorkerHost {
         clearTimeout(fallback);
         resolve();
       };
-      const fallback = setTimeout(() => {
-        finish();
-      }, 2000);
+      const fallback = setTimeout(finish, 2000);
       oldChild.once('exit', finish);
       try {
         oldChild.kill();
@@ -145,7 +169,6 @@ export class WorkerHost {
 
   async restartManual(): Promise<void> {
     if (this.stopping) return;
-    // Cancel any scheduled crash-backoff restart FIRST to prevent dual-worker races (fixes STOP-SHIP-2).
     this.cancelRestartTimer();
     this.crashTimestamps = [];
     this.workerLastError = null;
@@ -156,7 +179,10 @@ export class WorkerHost {
     this.workerPid = ready.pid;
     this.sqliteVersion = ready.sqliteVersion;
     this.journalMode = ready.journalMode;
+    this.dbSizeBytes = ready.dbSizeBytes;
     this.backupStatus = ready.backup;
+    this.preferences = ready.preferences;
+    this.savedWindowBounds = ready.windowBounds;
     this.cachedWorkspaces = ready.workspaces;
     this.workerState = 'ready';
     this.workerLastError = null;
@@ -168,7 +194,6 @@ export class WorkerHost {
     this.cancelRestartTimer();
     const mySeq = ++this.spawnSeq;
 
-    // Guarantee previous worker has fully exited before spawning replacement (strict single-writer).
     await this.terminateExistingChild();
     if (this.stopping || mySeq !== this.spawnSeq) return;
 
@@ -180,7 +205,6 @@ export class WorkerHost {
       serviceName: 'tracedesk-worker',
       stdio: 'pipe',
     });
-    // Continuously drain child stdout/stderr pipes so Windows pipe buffers can never stall the worker process.
     child.stdout?.resume();
     child.stderr?.resume();
     this.proc = child;
@@ -193,19 +217,18 @@ export class WorkerHost {
         if (!call) return;
         this.pending.delete(resp.id);
         clearTimeout(call.timer);
-        if (resp.ok) {
-          call.resolve(resp.result);
-        } else {
-          call.reject(new Error(resp.error || 'worker_error'));
-        }
+        if (resp.ok) call.resolve(resp.result);
+        else call.reject(new Error(resp.error || 'worker_error'));
         return;
       }
 
       const maybeEvent = data as Partial<WorkerEvent>;
       if (maybeEvent.event === 'state_changed' && maybeEvent.payload) {
         this.backupStatus = maybeEvent.payload.backup;
+        this.preferences = maybeEvent.payload.preferences;
+        this.dbSizeBytes = maybeEvent.payload.dbSizeBytes;
         this.cachedWorkspaces = maybeEvent.payload.workspaces;
-        this.onStateUpdate(this.getCachedState(), maybeEvent.payload.reason);
+        this.onStateUpdate(this.getCachedState(), maybeEvent.payload.reason, maybeEvent.payload.changeNotice);
       }
     });
 
@@ -214,18 +237,17 @@ export class WorkerHost {
       this.proc = null;
       this.workerPid = null;
       this.rejectAllPending(new Error(`worker_exited:${code}`));
-
       if (this.stopping) return;
 
       const now = Date.now();
       this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < 60_000);
       this.crashTimestamps.push(now);
       this.workerRestartCount += 1;
-      this.workerLastError = `工作进程意外退出 (code=${code})，当前状态暂标未知，正从最近完整事务恢复`;
+      this.workerLastError = `工作进程意外退出 (code=${code})，正在恢复`;
 
       if (this.crashTimestamps.length > MAX_CRASHES_PER_MINUTE) {
         this.workerState = 'degraded';
-        this.workerLastError = `工作进程 1 分钟内连续崩溃超过 ${MAX_CRASHES_PER_MINUTE} 次，已停止自动重启，请人工检查后重启`;
+        this.workerLastError = `工作进程 1 分钟内连续崩溃超过 ${MAX_CRASHES_PER_MINUTE} 次，已停止自动重启`;
         this.onStateUpdate(this.getCachedState(), 'worker_degraded');
         return;
       }
@@ -249,10 +271,9 @@ export class WorkerHost {
       this.applyReadyPayload(ready, isRestart ? 'worker_recovered' : 'worker_ready');
     } catch (err) {
       if (this.proc !== child || mySeq !== this.spawnSeq) return;
-      // Stay alive in degraded recovery mode so the UI can list/verify/restore backups (fixes STOP-SHIP-3).
       const msg = err instanceof Error ? err.message : String(err);
       this.workerState = 'degraded';
-      this.workerLastError = `数据库初始化失败（可能已损坏）：${msg}。请从已验证备份恢复后继续。`;
+      this.workerLastError = `数据库初始化失败：${msg}。可在「设置 → 备份与恢复」中从已验证备份恢复。`;
       this.workerPid = child.pid ?? null;
       this.onStateUpdate(this.getCachedState(), 'worker_init_failed');
     }
@@ -271,9 +292,7 @@ export class WorkerHost {
     params: WorkerMethodMap[M]['params'],
     timeoutMs = 15_000,
   ): Promise<WorkerMethodMap[M]['result']> {
-    if (!this.proc) {
-      throw new Error(`worker_unavailable:${this.workerState}`);
-    }
+    if (!this.proc) throw new Error(`worker_unavailable:${this.workerState}`);
     const id = randomUUID();
     const req: WorkerRequest<M> = { id, method, params };
     return new Promise<WorkerMethodMap[M]['result']>((resolve, reject) => {
@@ -295,9 +314,7 @@ export class WorkerHost {
     manifestPath: string,
   ): Promise<WorkerMethodMap['restoreBackup']['result']> {
     const res = await this.call('restoreBackup', { backupPath, manifestPath }, 120_000);
-    if (res.ok) {
-      this.applyReadyPayload(res.ready, 'backup_restored');
-    }
+    if (res.ok) this.applyReadyPayload(res.ready, 'backup_restored');
     return res;
   }
 
@@ -305,6 +322,8 @@ export class WorkerHost {
     if (this.workerState === 'ready' && this.proc) {
       const state = await this.call('getState', undefined);
       this.backupStatus = state.backup;
+      this.preferences = state.preferences;
+      this.dbSizeBytes = state.dbSizeBytes;
       this.cachedWorkspaces = state.workspaces;
     }
     return this.getCachedState();
@@ -319,11 +338,7 @@ export class WorkerHost {
 
     await new Promise<void>((resolve) => {
       const killFallback = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
+        try { child.kill(); } catch { /* ignore */ }
         resolve();
       }, 2500);
 
@@ -333,11 +348,7 @@ export class WorkerHost {
       });
 
       this.call('shutdown', undefined, 2000).catch(() => {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
+        try { child.kill(); } catch { /* ignore */ }
       });
     });
 

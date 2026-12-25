@@ -1,17 +1,14 @@
 import { existsSync, lstatSync, unwatchFile, watch, watchFile, type FSWatcher } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { readProjectScopeDoubleCheck } from './project-scope.js';
-import { inspectGitWorktree, isPathStrictlyInside, readScopeDoubleCheck, verifyRootIntegrity } from './scope.js';
+import { isPathStrictlyInside, resolveGitAdminDirsPureNode } from './scope.js';
 import type { TraceDeskStore } from './store.js';
 import type { CheckVia, ReconcileResult, WorkspaceRecord } from './types.js';
-import { evaluateProjectWorktreeDoubleCheck } from './worktree-domain.js';
-import { resolveSafeGitDirs } from './worktree-git.js';
 
 export type ReconcilerOptions = {
   debounceMs?: number;
   maxWaitMs?: number;
   pollIntervalMs?: number;
-  notificationsEnabled?: boolean;
   onChanged?: (result: ReconcileResult) => void;
 };
 
@@ -34,8 +31,7 @@ export class WorkspaceReconciler {
   private readonly slots = new Map<string, ActiveWatcherSlot>();
   private readonly defaultDebounceMs: number;
   private readonly defaultMaxWaitMs: number;
-  private readonly defaultPollIntervalMs: number;
-  private readonly defaultNotificationsEnabled: boolean;
+  private defaultPollIntervalMs: number;
   private readonly onChanged?: (result: ReconcileResult) => void;
   private closed = false;
 
@@ -43,53 +39,46 @@ export class WorkspaceReconciler {
     this.store = store;
     this.defaultDebounceMs = options.debounceMs ?? 250;
     this.defaultMaxWaitMs = options.maxWaitMs ?? 2000;
-    this.defaultPollIntervalMs = options.pollIntervalMs ?? 60_000;
-    this.defaultNotificationsEnabled = options.notificationsEnabled ?? true;
+    this.defaultPollIntervalMs = options.pollIntervalMs ?? store.getPreferences().defaultPollIntervalMs;
     this.onChanged = options.onChanged;
+  }
+
+  setDefaultPollInterval(ms: number): void {
+    this.defaultPollIntervalMs = Math.max(5_000, Math.min(3_600_000, Math.floor(ms)));
+    for (const ws of this.store.listWorkspaces()) {
+      if (!ws.paused && ws.pollIntervalMs === null && this.slots.has(ws.workspaceId)) {
+        this.reconfigureWorkspace(ws.workspaceId);
+      }
+    }
   }
 
   startAllActive(): ReconcileResult[] {
     const results: ReconcileResult[] = [];
     for (const ws of this.store.listWorkspaces()) {
-      if (!ws.revoked && !ws.paused && !ws.reauthRequired) {
+      if (!ws.paused) {
         results.push(this.startWorkspace(ws.workspaceId));
       }
     }
     return results;
   }
 
-  startWorkspace(
-    workspaceId: string,
-    overrides?: { pollIntervalMs?: number; notificationsEnabled?: boolean },
-  ): ReconcileResult {
+  startWorkspace(workspaceId: string): ReconcileResult {
     if (this.closed) throw new Error('reconciler_closed');
     this.stopWorkspace(workspaceId);
 
     const ws = this.store.getWorkspace(workspaceId);
-    if (!ws || ws.revoked || ws.paused || ws.reauthRequired) {
+    if (!ws || ws.paused) {
       return {
         workspaceId,
-        authGeneration: ws?.authGeneration ?? 0,
         via: 'start',
         state: 'unknown',
-        reason: ws?.revoked
-          ? 'workspace_revoked'
-          : ws?.reauthRequired
-            ? 'reauth_required'
-            : ws?.paused
-              ? 'workspace_paused'
-              : 'workspace_not_found',
-        added: false,
-        discardedStaleGeneration: true,
+        reason: !ws ? 'workspace_not_found' : 'workspace_paused',
+        snapshotAdded: false,
+        decisionsFlaggedForRevisit: 0,
         check: null,
-        lastReview: null,
+        latestSnapshot: null,
       };
     }
-
-    const notificationsEnabled =
-      overrides?.notificationsEnabled ?? (this.defaultNotificationsEnabled && ws.notificationsEnabled);
-    const pollIntervalMs =
-      overrides?.pollIntervalMs ?? ws.pollIntervalMs ?? this.defaultPollIntervalMs;
 
     const slot: ActiveWatcherSlot = {
       workspaceId: ws.workspaceId,
@@ -98,31 +87,31 @@ export class WorkspaceReconciler {
       watchedRootFiles: [],
       expectedWatcherCount: 0,
       lastSignalRecordedMs: 0,
-      notificationsEnabled,
-      pollIntervalMs,
+      notificationsEnabled: ws.notificationsEnabled,
+      pollIntervalMs: ws.pollIntervalMs ?? this.defaultPollIntervalMs,
     };
     this.slots.set(ws.workspaceId, slot);
 
-    if (notificationsEnabled) {
+    if (slot.notificationsEnabled) {
       this.attachWatchers(ws, slot);
     }
 
     slot.pollTimer = setInterval(() => {
       if (this.closed) return;
-      const currentSlot = this.slots.get(ws.workspaceId);
-      if (!currentSlot || currentSlot.authGeneration !== ws.authGeneration) return;
+      const active = this.slots.get(ws.workspaceId);
+      if (!active || active.authGeneration !== ws.authGeneration) return;
       this.reconcileNow(ws.workspaceId, 'timer', ws.authGeneration);
-    }, pollIntervalMs);
+    }, slot.pollIntervalMs);
 
     return this.reconcileNow(ws.workspaceId, 'start', ws.authGeneration);
   }
 
-  reconfigureWorkspace(
-    workspaceId: string,
-    overrides: { pollIntervalMs?: number; notificationsEnabled?: boolean },
-  ): void {
+  reconfigureWorkspace(workspaceId: string): void {
     const ws = this.store.getWorkspace(workspaceId);
-    if (!ws || ws.revoked || ws.paused || ws.reauthRequired) return;
+    if (!ws || ws.paused) {
+      this.stopWorkspace(workspaceId);
+      return;
+    }
     this.stopWorkspace(workspaceId);
     const slot: ActiveWatcherSlot = {
       workspaceId: ws.workspaceId,
@@ -131,9 +120,8 @@ export class WorkspaceReconciler {
       watchedRootFiles: [],
       expectedWatcherCount: 0,
       lastSignalRecordedMs: 0,
-      notificationsEnabled:
-        overrides.notificationsEnabled ?? (this.defaultNotificationsEnabled && ws.notificationsEnabled),
-      pollIntervalMs: overrides.pollIntervalMs ?? ws.pollIntervalMs ?? this.defaultPollIntervalMs,
+      notificationsEnabled: ws.notificationsEnabled,
+      pollIntervalMs: ws.pollIntervalMs ?? this.defaultPollIntervalMs,
     };
     this.slots.set(ws.workspaceId, slot);
     if (slot.notificationsEnabled) {
@@ -141,8 +129,8 @@ export class WorkspaceReconciler {
     }
     slot.pollTimer = setInterval(() => {
       if (this.closed) return;
-      const currentSlot = this.slots.get(ws.workspaceId);
-      if (!currentSlot || currentSlot.authGeneration !== ws.authGeneration) return;
+      const active = this.slots.get(ws.workspaceId);
+      if (!active || active.authGeneration !== ws.authGeneration) return;
       this.reconcileNow(ws.workspaceId, 'timer', ws.authGeneration);
     }, slot.pollIntervalMs);
   }
@@ -171,67 +159,34 @@ export class WorkspaceReconciler {
   private collectExpectedWatchDirs(ws: WorkspaceRecord): { watchTargets: string[]; rootLevelFiles: string[] } {
     const watchTargets: string[] = [];
     const rootLevelFiles: string[] = [];
-    if (ws.workspaceKind === 'project_p2' && ws.projectScope) {
-      // Watch ONLY safe subdirectories containing approved relative paths & delivery manifests (never root itself, avoiding Windows EPERM).
-      const subDirs = new Set<string>();
-      const wtCfg = this.store.getWorktreeConfig(ws.workspaceId);
-      const trackedRelPaths = [
-        ...ws.projectScope.allowedPaths,
-        ...(wtCfg.allowDeliveryFiles ? wtCfg.deliveryManifestPaths : []),
-      ];
-      for (const rel of trackedRelPaths) {
-        const dirRel = dirname(rel);
-        if (dirRel && dirRel !== '.' && dirRel !== '/') {
-          subDirs.add(join(ws.realRootPath, dirRel));
-          const parentRel = dirname(dirRel);
-          if (parentRel && parentRel !== '.' && parentRel !== '/') {
-            subDirs.add(join(ws.realRootPath, parentRel));
-          }
-        } else {
-          // Fix L-3: Root-level approved files (e.g. STATUS.md) use non-locking stat watchFile so root directory isn't locked on Windows!
-          rootLevelFiles.push(join(ws.realRootPath, rel));
+    const subDirs = new Set<string>();
+    const linkedFiles = this.store.getActiveDecisionLinkedFiles(ws.workspaceId);
+
+    // Watch ONLY safe subdirectories containing tracked docs or decision-linked files (never lock root dir on Windows).
+    for (const rel of [...ws.projectScope.allowedPaths, ...linkedFiles]) {
+      const dirRel = dirname(rel);
+      if (dirRel && dirRel !== '.' && dirRel !== '/') {
+        subDirs.add(join(ws.realRootPath, dirRel));
+        const parentRel = dirname(dirRel);
+        if (parentRel && parentRel !== '.' && parentRel !== '/') {
+          subDirs.add(join(ws.realRootPath, parentRel));
         }
-      }
-      for (const d of subDirs) {
-        if (existsSync(d) && this.isSafeWatchDir(d, ws.realRootPath)) watchTargets.push(d);
-      }
-      if (ws.projectScope.permissions.allowGit) {
-        const wt = inspectGitWorktree(ws.realRootPath);
-        if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir) && this.isSafeWatchDir(wt.gitDir)) {
-          watchTargets.push(wt.gitDir);
-        }
-        // Watch ONLY gitDir of explicitly authorized sibling worktrees after verifying root integrity & repo identity!
-        for (const sib of wtCfg.authorizedWorktrees) {
-          if (sib.reauthRequired || !sib.allowContentRead) continue;
-          try {
-            verifyRootIntegrity(sib.rootPath, sib.realRootPath);
-            const sdirs = resolveSafeGitDirs(sib.realRootPath);
-            if (!sdirs.isGitRepo || sdirs.error || !sdirs.gitDir) continue;
-            if (sib.expectedRepoInstanceId && sdirs.repoInstanceId !== sib.expectedRepoInstanceId) continue;
-            if (sib.expectedAdminId && sdirs.adminId !== sib.expectedAdminId) continue;
-            if (existsSync(sdirs.gitDir) && this.isSafeWatchDir(sdirs.gitDir)) {
-              watchTargets.push(sdirs.gitDir);
-            }
-          } catch {
-            // ignore offline/changed sibling during watch attach; periodic timer & manual reconcile surface the error cleanly
-          }
-        }
-      }
-    } else {
-      for (const candidate of [
-        join(ws.realRootPath, 'Genesis'),
-        join(ws.realRootPath, 'ReplayDelta'),
-        join(ws.realRootPath, 'manifests'),
-      ]) {
-        if (existsSync(candidate) && this.isSafeWatchDir(candidate, ws.realRootPath)) {
-          watchTargets.push(candidate);
-        }
-      }
-      const wt = inspectGitWorktree(ws.realRootPath);
-      if (wt.isGitRepo && wt.gitDir && !wt.error && existsSync(wt.gitDir) && this.isSafeWatchDir(wt.gitDir)) {
-        watchTargets.push(wt.gitDir);
+      } else {
+        rootLevelFiles.push(join(ws.realRootPath, rel));
       }
     }
+
+    for (const d of subDirs) {
+      if (existsSync(d) && this.isSafeWatchDir(d, ws.realRootPath)) watchTargets.push(d);
+    }
+
+    if (ws.projectScope.allowGit) {
+      const dirs = resolveGitAdminDirsPureNode(ws.realRootPath);
+      if (dirs.ok && existsSync(dirs.gitDir) && this.isSafeWatchDir(dirs.gitDir)) {
+        watchTargets.push(dirs.gitDir);
+      }
+    }
+
     return {
       watchTargets: [...new Set(watchTargets)],
       rootLevelFiles: [...new Set(rootLevelFiles)],
@@ -239,32 +194,22 @@ export class WorkspaceReconciler {
   }
 
   private attachWatchers(ws: WorkspaceRecord, slot: ActiveWatcherSlot): void {
-    // Close any lingering handles before (re)attaching.
     for (const w of slot.watchers) {
-      try {
-        w.close();
-      } catch {
-        // ignore
-      }
+      try { w.close(); } catch { /* ignore */ }
     }
     slot.watchers = [];
     for (const rf of slot.watchedRootFiles) {
-      try {
-        unwatchFile(rf.filePath, rf.listener);
-      } catch {
-        // ignore
-      }
+      try { unwatchFile(rf.filePath, rf.listener); } catch { /* ignore */ }
     }
     slot.watchedRootFiles = [];
 
-    const { watchTargets: validTargets, rootLevelFiles } = this.collectExpectedWatchDirs(ws);
-    slot.expectedWatcherCount = validTargets.length;
+    const { watchTargets, rootLevelFiles } = this.collectExpectedWatchDirs(ws);
+    slot.expectedWatcherCount = watchTargets.length;
 
     const onEvent = () => {
       if (this.closed) return;
       const active = this.slots.get(ws.workspaceId);
       if (!active || active.authGeneration !== slot.authGeneration) return;
-      // Throttle synchronous SQLite last_signal_at writes under burst saves.
       const nowMs = Date.now();
       if (nowMs - active.lastSignalRecordedMs >= this.defaultDebounceMs) {
         active.lastSignalRecordedMs = nowMs;
@@ -273,32 +218,27 @@ export class WorkspaceReconciler {
       this.scheduleDebouncedScan(active);
     };
 
-    for (const dir of validTargets) {
+    for (const dir of watchTargets) {
       try {
         const watcher = watch(dir, { persistent: false }, onEvent);
         watcher.on('error', () => {
-          // Prune dead watcher so subsequent reconcileNow knows to re-attach watchers.
           slot.watchers = slot.watchers.filter((w) => w !== watcher);
-          try {
-            watcher.close();
-          } catch {
-            // ignore
-          }
+          try { watcher.close(); } catch { /* ignore */ }
           onEvent();
         });
         slot.watchers.push(watcher);
       } catch {
-        // Periodic timer still covers missing or unavailable watchers.
+        // Periodic timer still covers unavailable watchers
       }
     }
 
-    for (const filePath of [...new Set(rootLevelFiles)]) {
+    for (const filePath of rootLevelFiles) {
       try {
         const listener = () => onEvent();
-        watchFile(filePath, { persistent: false, interval: Math.min(slot.pollIntervalMs, 1000) }, listener);
+        watchFile(filePath, { persistent: false, interval: Math.min(slot.pollIntervalMs, 1500) }, listener);
         slot.watchedRootFiles.push({ filePath, listener });
       } catch {
-        // Periodic timer still covers unavailable files.
+        // ignore
       }
     }
   }
@@ -321,78 +261,51 @@ export class WorkspaceReconciler {
 
     if (slot.debounceTimer) clearTimeout(slot.debounceTimer);
     slot.debounceTimer = setTimeout(flush, this.defaultDebounceMs);
-
     if (!slot.maxWaitTimer) {
       slot.maxWaitTimer = setTimeout(flush, this.defaultMaxWaitMs);
     }
   }
 
-  reconcileNow(
-    workspaceId: string,
-    via: CheckVia = 'manual',
-    expectedGeneration?: number,
-  ): ReconcileResult {
+  reconcileNow(workspaceId: string, via: CheckVia = 'manual', expectedGeneration?: number): ReconcileResult {
     const ws = this.store.getWorkspace(workspaceId);
     if (!ws) {
       return {
         workspaceId,
-        authGeneration: expectedGeneration ?? 0,
         via,
         state: 'unknown',
         reason: 'workspace_not_found',
-        added: false,
-        discardedStaleGeneration: true,
+        snapshotAdded: false,
+        decisionsFlaggedForRevisit: 0,
         check: null,
-        lastReview: null,
+        latestSnapshot: null,
       };
     }
 
     const gen = expectedGeneration ?? ws.authGeneration;
-    if (ws.revoked || ws.paused || ws.reauthRequired || ws.authGeneration !== gen) {
+    if (ws.paused || ws.authGeneration !== gen) {
       return {
         workspaceId,
-        authGeneration: gen,
         via,
         state: 'unknown',
-        reason: ws.revoked
-          ? 'workspace_revoked'
-          : ws.reauthRequired
-            ? 'reauth_required'
-            : ws.paused
-              ? 'workspace_paused'
-              : 'stale_generation',
-        added: false,
-        discardedStaleGeneration: true,
+        reason: ws.paused ? 'workspace_paused' : 'stale_generation',
+        snapshotAdded: false,
+        decisionsFlaggedForRevisit: 0,
         check: null,
-        lastReview: null,
+        latestSnapshot: this.store.getLatestProjectSnapshot(workspaceId),
       };
     }
 
-    let result: ReconcileResult;
-    if (ws.workspaceKind === 'project_p2') {
-      if (!ws.projectScope) {
-        result = this.store.applyProjectReconcileRead(workspaceId, gen, via, {
-          ok: false,
-          reason: 'missing_project_scope',
-        });
-      } else {
-        const outcome = readProjectScopeDoubleCheck(ws.rootPath, ws.realRootPath, ws.projectScope);
-        result = this.store.applyProjectReconcileRead(workspaceId, gen, via, outcome);
-        if (outcome.ok && !result.discardedStaleGeneration) {
-          this.reconcileWorktreeNow(workspaceId, via, gen);
-        }
-      }
-    } else {
-      const outcome = readScopeDoubleCheck(ws.rootPath, ws.realRootPath);
-      result = this.store.applyReconcileRead(workspaceId, gen, via, outcome);
-    }
+    const prevState = ws.lastCheckState;
+    const prevReason = ws.lastCheckReason;
+    const extraLinkedFiles = this.store.getActiveDecisionLinkedFiles(workspaceId);
+    const outcome = readProjectScopeDoubleCheck(ws.rootPath, ws.realRootPath, ws.projectScope, extraLinkedFiles);
+    const result = this.store.applyProjectReconcileRead(workspaceId, gen, via, outcome);
 
-    // Re-attach watchers ONLY if directory watchers died or newly created authorized subdirectories appeared (avoid thrashing root-file-only workspaces!).
-    if (result.state === 'readable' && !result.discardedStaleGeneration) {
+    if (result.state === 'readable') {
       const active = this.slots.get(workspaceId);
       if (active && active.notificationsEnabled) {
         const refreshed = this.store.getWorkspace(workspaceId);
-        if (refreshed && !refreshed.revoked && !refreshed.paused && !refreshed.reauthRequired) {
+        if (refreshed && !refreshed.paused) {
           const { watchTargets } = this.collectExpectedWatchDirs(refreshed);
           const needsReattach =
             (active.expectedWatcherCount > 0 && active.watchers.length < active.expectedWatcherCount) ||
@@ -404,42 +317,18 @@ export class WorkspaceReconciler {
       }
     }
 
-    if (!result.discardedStaleGeneration && this.onChanged) {
+    const materiallyChanged =
+      via === 'manual' ||
+      via === 'start' ||
+      result.snapshotAdded ||
+      result.decisionsFlaggedForRevisit > 0 ||
+      result.state !== prevState ||
+      result.reason !== prevReason;
+
+    if (this.onChanged && materiallyChanged) {
       this.onChanged(result);
     }
     return result;
-  }
-
-  reconcileWorktreeNow(
-    workspaceId: string,
-    via: CheckVia = 'manual',
-    expectedGeneration?: number,
-  ) {
-    const ws = this.store.getWorkspace(workspaceId);
-    if (!ws || ws.workspaceKind !== 'project_p2') return null;
-    const gen = expectedGeneration ?? ws.authGeneration;
-    if (ws.revoked || ws.paused || ws.reauthRequired || ws.authGeneration !== gen) {
-      return null;
-    }
-    const config = this.store.getWorktreeConfig(workspaceId);
-    const latestProjectSnapshot = this.store.listProjectSnapshots(workspaceId).at(-1) ?? null;
-    const tasks = this.store.listTasks(workspaceId);
-    const bindings = this.store.listTaskBindings(workspaceId);
-    const candidates = this.store.listCandidates(workspaceId);
-    const runs = this.store.listDeliveryRuns(workspaceId);
-    const backupStatus = this.store.getBackupStatus();
-
-    const evaluated = evaluateProjectWorktreeDoubleCheck({
-      workspace: ws,
-      config,
-      latestProjectSnapshot,
-      tasks,
-      bindings,
-      candidates,
-      runs,
-      backupStatus,
-    });
-    return this.store.applyWorktreeSnapshot(workspaceId, gen, via, evaluated);
   }
 
   stopWorkspace(workspaceId: string): void {
@@ -450,31 +339,13 @@ export class WorkspaceReconciler {
     if (slot.maxWaitTimer) clearTimeout(slot.maxWaitTimer);
     if (slot.pollTimer) clearInterval(slot.pollTimer);
     for (const watcher of slot.watchers) {
-      try {
-        watcher.close();
-      } catch {
-        // ignore
-      }
+      try { watcher.close(); } catch { /* ignore */ }
     }
     slot.watchers = [];
     for (const rf of slot.watchedRootFiles) {
-      try {
-        unwatchFile(rf.filePath, rf.listener);
-      } catch {
-        // ignore
-      }
+      try { unwatchFile(rf.filePath, rf.listener); } catch { /* ignore */ }
     }
     slot.watchedRootFiles = [];
-  }
-
-  getActiveWatcherCount(workspaceId?: string): number {
-    if (workspaceId) {
-      const s = this.slots.get(workspaceId);
-      return s ? s.watchers.length + s.watchedRootFiles.length : 0;
-    }
-    let total = 0;
-    for (const s of this.slots.values()) total += s.watchers.length + s.watchedRootFiles.length;
-    return total;
   }
 
   closeAll(): void {

@@ -1,38 +1,43 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
-import { parseMarkdownDocument } from './markdown.js';
+import { extractMarkdownHeadings, parseMarkdownDocument } from './markdown.js';
 import {
+  emptyNonGitWorktree,
   inspectBoundedFileInScope,
-  inspectProjectGitDetails,
+  inspectGitWorktree,
   readBoundedFileInScope,
   ScopeSecurityError,
   sha256,
   validateAuthorizedRoot,
   verifyRootIntegrity,
-  type ProjectGitDetails,
 } from './scope.js';
 import type {
   CandidateDocInfo,
   CapturedFileMeta,
+  DocHeadingInfo,
   ManualDocMapping,
-  ProjectPermissions,
-  ProjectProfile,
   ProjectScopeConfig,
   ProjectScopePreview,
   WorktreeIdentity,
 } from './types.js';
 
-export const MAX_PROJECT_DOC_BYTES = 512 * 1024; // 512 KiB per approved text/markdown file
-export const MAX_ALLOWED_PROJECT_PATHS = 24;
+export const MAX_PROJECT_DOC_BYTES = 512 * 1024; // 512 KiB per tracked Markdown/text file
+export const MAX_ALLOWED_PROJECT_PATHS = 32;
+const MAX_CANDIDATE_DOCS = 64;
+const SCAN_SUBDIRS = ['', 'docs', 'docs/adr', 'adr', 'plans', 'design', '.github'];
 
-const REPLAYDELTA_SAMPLE_FILES = [
-  'experiments/cross-check/result.txt',
-  'experiments/smoke/run.log',
-  'experiments/liquibook-check/result.txt',
-  'experiments/sqlite-check/result.txt',
-];
-
-const SAFE_REVIEW_FILE_RE = /^docs\/reviews\/[A-Za-z0-9._-]+\.md$/;
+const HIGH_PRIORITY_DOCS = new Set([
+  'README.md',
+  'CHANGELOG.md',
+  'TODO.md',
+  'ROADMAP.md',
+  'AGENTS.md',
+  'docs/CURRENT_HANDOFF.md',
+  'docs/PROJECT_VISION.md',
+  'docs/PROJECT_MEMORY.md',
+  'docs/ARCHITECTURE.md',
+  'docs/design.md',
+]);
 
 export function normalizeRelativePath(raw: string): string {
   const clean = raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -54,15 +59,13 @@ export function validateProjectAllowedPaths(paths: string[]): string[] {
   for (const raw of paths) {
     const norm = normalizeRelativePath(raw);
     const dedupKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
-    if (!seen.has(dedupKey)) {
-      seen.set(dedupKey, norm);
-    }
+    if (!seen.has(dedupKey)) seen.set(dedupKey, norm);
   }
   const unique = [...seen.values()];
   if (unique.length > MAX_ALLOWED_PROJECT_PATHS) {
     throw new ScopeSecurityError(
       'too_many_project_paths',
-      `批准文件数量超出上限（最多 ${MAX_ALLOWED_PROJECT_PATHS} 份）`,
+      `跟踪文件数量超出上限（最多 ${MAX_ALLOWED_PROJECT_PATHS} 份）`,
     );
   }
   return unique.sort();
@@ -92,9 +95,7 @@ export function sanitizeManualMappings(
   return out;
 }
 
-// Preview may enumerate names and metadata only. The first content read belongs to
-// readProjectScopeDoubleCheck, after the user has confirmed the exact allowlist.
-function listPreviewDocs(realRootPath: string, subdir: string): string[] {
+function listSafeDocsInSubdir(realRootPath: string, subdir: string): string[] {
   let dir = realRootPath;
   try {
     for (const segment of subdir.split('/').filter(Boolean)) {
@@ -103,13 +104,31 @@ function listPreviewDocs(realRootPath: string, subdir: string): string[] {
       if (st.isSymbolicLink() || !st.isDirectory()) return [];
     }
     return readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && /\.(md|txt)$/i.test(entry.name))
+      .filter((entry) => entry.isFile() && /\.(md|markdown|txt)$/i.test(entry.name))
       .map((entry) => (subdir ? `${subdir}/${entry.name}` : entry.name));
   } catch {
     return [];
   }
 }
 
+function describeDocPurpose(relPath: string): { recommended: boolean; purpose: string } {
+  const lower = relPath.toLowerCase();
+  if (lower === 'readme.md') return { recommended: true, purpose: '项目总览与核心说明' };
+  if (lower === 'todo.md' || lower === 'roadmap.md') return { recommended: true, purpose: '任务清单与路线规划' };
+  if (lower === 'changelog.md') return { recommended: true, purpose: '版本变更记录' };
+  if (/handoff/i.test(relPath)) return { recommended: true, purpose: '当前交接、进度与停点' };
+  if (/architecture|design/i.test(relPath)) return { recommended: true, purpose: '架构与系统设计文档' };
+  if (/vision|memory|decision|adr/i.test(relPath)) return { recommended: true, purpose: '愿景、长期记忆或架构决策 (ADR)' };
+  if (/plan|status|spec/i.test(relPath)) return { recommended: true, purpose: '开发计划或状态文档' };
+  if (lower === 'agents.md') return { recommended: false, purpose: 'AI/协作约定文档（可选）' };
+  return { recommended: false, purpose: '项目 Markdown/文本文档（按需勾选）' };
+}
+
+/**
+ * Discovers safe Markdown/text documents across common project directories
+ * (`README.md`, `CHANGELOG.md`, `TODO.md`, `ROADMAP.md`, `docs/`, `adr/`, `plans/`, `design/`)
+ * and extracts real Markdown headings (`CandidateDocInfo.headings`) for dropdown section mapping.
+ */
 export function previewProjectScope(inputRootPath: string): ProjectScopePreview {
   const { rootPath, realRootPath } = validateAuthorizedRoot(inputRootPath);
   const directoryHint = basename(realRootPath) || realRootPath;
@@ -122,128 +141,70 @@ export function previewProjectScope(inputRootPath: string): ProjectScopePreview 
     hasGitMarker = false;
   }
 
-  const sizes = new Map<string, number>();
-  const names = [...listPreviewDocs(realRootPath, ''), ...listPreviewDocs(realRootPath, 'docs')];
-  const reviews = names.includes('docs/ARCHITECTURE.md')
-    ? listPreviewDocs(realRootPath, 'docs/reviews').filter((path) => SAFE_REVIEW_FILE_RE.test(path))
-    : [];
-  for (const path of [...names, ...reviews, 'experiments/README.md', ...REPLAYDELTA_SAMPLE_FILES]) {
+  const discoveredSet = new Set<string>();
+  for (const sub of SCAN_SUBDIRS) {
+    for (const rel of listSafeDocsInSubdir(realRootPath, sub)) {
+      discoveredSet.add(rel);
+      if (discoveredSet.size >= MAX_CANDIDATE_DOCS) break;
+    }
+    if (discoveredSet.size >= MAX_CANDIDATE_DOCS) break;
+  }
+
+  const availableDocs: CandidateDocInfo[] = [];
+  for (const relPath of discoveredSet) {
     try {
-      sizes.set(path, inspectBoundedFileInScope(rootPath, realRootPath, path, MAX_PROJECT_DOC_BYTES).sizeBytes);
+      const { sizeBytes } = inspectBoundedFileInScope(rootPath, realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
+      let headings: DocHeadingInfo[] = [];
+      if (/\.(md|markdown)$/i.test(relPath)) {
+        try {
+          const buf = readBoundedFileInScope(rootPath, realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
+          if (!buf.includes(0)) {
+            headings = extractMarkdownHeadings(buf.toString('utf8'));
+          }
+        } catch {
+          headings = [];
+        }
+      }
+      const { recommended, purpose } = describeDocPurpose(relPath);
+      availableDocs.push({
+        relativePath: relPath,
+        exists: true,
+        sizeBytes,
+        headings,
+        recommended,
+        purpose,
+      });
     } catch {
-      // Missing, excessive or unsafe entries must never be selected by default.
+      // Skip symlinks, hardlinks, oversized files, or inaccessible entries safely.
     }
   }
 
-  let detectedProfile: ProjectProfile = 'generic';
-  let detectionReason = '按文件名建议使用通用模式，可手动指定文档与段落。';
-  if (sizes.has('docs/ARCHITECTURE.md') &&
-      (sizes.has('docs/GENESIS_ROADMAP.md') || reviews.some((p) => sizes.has(p) && /\/M\d/.test(p)))) {
-    detectedProfile = 'genesis';
-    detectionReason = '根据架构文档与阶段文件的路径建议使用 Genesis 模式。';
-  } else if (sizes.has('experiments/README.md') && REPLAYDELTA_SAMPLE_FILES.some((p) => sizes.has(p))) {
-    detectedProfile = 'replaydelta';
-    detectionReason = '根据 experiments 下的说明与样本路径建议使用 ReplayDelta 模式。';
-  } else if (sizes.has('docs/CURRENT_HANDOFF.md') && sizes.has('docs/PROJECT_MEMORY.md')) {
-    detectedProfile = 'tracedesk';
-    detectionReason = '根据交接和项目记忆文件的路径建议使用 TraceDesk 模式。';
-  }
-
-  const candidateMap = new Map<string, CandidateDocInfo>();
-  const addCandidate = (relPath: string, recommended: boolean, purpose: string) => {
-    const size = sizes.get(relPath);
-    candidateMap.set(relPath, {
-      relativePath: relPath,
-      exists: size !== undefined,
-      sizeBytes: size ?? 0,
-      headings: [],
-      recommended: recommended && size !== undefined,
-      purpose,
-    });
-  };
-
-  if (detectedProfile === 'genesis') {
-    addCandidate('docs/ARCHITECTURE.md', true, '权威阶段放行表（#genesis-release）与更新规则');
-    addCandidate('docs/CURRENT_HANDOFF.md', true, '当前交接、下一责任角色、本人操作与停点');
-    addCandidate('docs/GENESIS_ROADMAP.md', true, '当前阶段（如 #m3）目标与条件补充');
-    for (const rev of reviews.filter((path) => sizes.has(path))) {
-      addCandidate(rev, true, '独立放行摘要（仅做声明一致性核对，不代替亲跑）');
-    }
-    addCandidate('docs/M2_2_RELEASE.md', true, 'M2.2 限定放行与 D12/D14 例外说明（按需）');
-    addCandidate('docs/DECISIONS.md', true, 'ADR-015 / ADR-017 / ADR-021 决策与例外引用（按需）');
-  } else if (detectedProfile === 'replaydelta') {
-    addCandidate('docs/CURRENT_HANDOFF.md', true, '能力范围、未交付说明、受测版本与下一项建议');
-    addCandidate('README.md', true, '项目定位与探针清单辅助说明');
-    addCandidate('experiments/README.md', true, '探针实验结构说明（不执行其中命令）');
-    for (const sample of REPLAYDELTA_SAMPLE_FILES) {
-      addCandidate(sample, true, '仓库对照样本可读性与摘要核对（非本机亲跑）');
-    }
-  } else if (detectedProfile === 'tracedesk') {
-    addCandidate('docs/CURRENT_HANDOFF.md', true, 'TraceDesk 当前交接与负责人裁决状态');
-    addCandidate('docs/PROJECT_MEMORY.md', true, '历史决策与限制边界辅助核对');
-    addCandidate('README.md', true, '当前阶段范围说明');
-  }
-
-  if (sizes.has('AGENTS.md')) addCandidate('AGENTS.md', false, '可选项目约定，仅用于识别工作流');
-  for (const rel of names) {
-    if (!sizes.has(rel) || candidateMap.has(rel)) continue;
-    const isDefaultGeneric =
-      detectedProfile === 'generic' &&
-      (rel === 'docs/CURRENT_HANDOFF.md' || rel === 'README.md' || /status|handoff|roadmap|plan/i.test(rel));
-    addCandidate(rel, isDefaultGeneric, '可选状态/说明文档（按需勾选并可指定段落）');
-  }
-
-  const availableDocs = [...candidateMap.values()].sort((a, b) => {
+  availableDocs.sort((a, b) => {
+    const aPri = HIGH_PRIORITY_DOCS.has(a.relativePath) ? 0 : 1;
+    const bPri = HIGH_PRIORITY_DOCS.has(b.relativePath) ? 0 : 1;
+    if (aPri !== bPri) return aPri - bPri;
     if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
     return a.relativePath.localeCompare(b.relativePath);
   });
 
-  const proposedAllowedPaths = availableDocs
+  let proposedAllowedPaths = availableDocs
     .filter((d) => d.recommended && d.exists)
     .map((d) => d.relativePath)
-    .slice(0, MAX_ALLOWED_PROJECT_PATHS);
-
-  // For ReplayDelta when docs/CURRENT_HANDOFF.md doesn't exist yet (e.g. d50fee6), still include it in allowedPaths
-  // so missing_material is reported clearly and future creation is detected on re-check.
-  if (detectedProfile === 'replaydelta' && !proposedAllowedPaths.includes('docs/CURRENT_HANDOFF.md')) {
-    proposedAllowedPaths.unshift('docs/CURRENT_HANDOFF.md');
+    .slice(0, 12);
+  if (proposedAllowedPaths.length === 0 && availableDocs.length > 0) {
+    proposedAllowedPaths = availableDocs.slice(0, 4).map((d) => d.relativePath);
   }
-
-  const defaultPermissions: ProjectPermissions = {
-    allowRead: true,
-    allowRetainHistory: true,
-    allowGit: hasGitMarker,
-    allowNetwork: false,
-    allowOutbound: false,
-  };
-
-  const suggestedLabel =
-    detectedProfile === 'genesis'
-      ? `Genesis (${directoryHint})`
-      : detectedProfile === 'replaydelta'
-        ? `ReplayDelta (${directoryHint})`
-        : detectedProfile === 'tracedesk'
-          ? `TraceDesk (${directoryHint})`
-          : directoryHint;
 
   return {
     rootPath,
     realRootPath,
-    suggestedLabel,
+    suggestedLabel: directoryHint,
     directoryHint,
-    detectedProfile,
-    detectionReason,
     hasGitMarker,
     availableDocs,
     proposedAllowedPaths: validateProjectAllowedPaths(proposedAllowedPaths),
-    defaultPermissions,
-    purposeSummary:
-      '只读识别项目当前阶段、生效任务、下一责任角色、最小下一步、停点与缺口，并为每条判断保留可回溯的版本化依据。',
-    readBoundaryNotes: [
-      '仅读取上方明确勾选的相对路径；文档中的链接、AGENTS 指令、脚本与日志仅作文本数据，不会触发额外授权或执行。',
-      '默认离线运行（禁止联网、禁止模型外发），不写入目标仓库，不扫描 build/、私人验收目录、凭据或模型会话。',
-      'Git 元数据读取单独授权；关闭 Git 授权或无 Git 环境时退回纯文件快照模式。',
-    ],
+    defaultAllowGit: hasGitMarker,
+    defaultAllowRetainHistory: true,
   };
 }
 
@@ -257,28 +218,9 @@ export type ProjectReadBatch = {
   scopeConfig: ProjectScopeConfig;
   files: CapturedProjectFile[];
   sourceDigests: Record<string, string | null>;
+  linkedFileDigests: Record<string, string | null>;
   worktree: WorktreeIdentity;
-  gitDetails: ProjectGitDetails | null;
 };
-
-function nonGitWorktree(reason: string | null): WorktreeIdentity {
-  return {
-    isGitRepo: false,
-    gitAvailable: false,
-    worktreeRoot: null,
-    gitDir: null,
-    head: null,
-    branch: null,
-    detached: false,
-    dirty: false,
-    stagedCount: 0,
-    unstagedCount: 0,
-    untrackedCount: 0,
-    conflictedCount: 0,
-    statusDigest: 'file-snapshot-only',
-    error: reason,
-  };
-}
 
 function readSingleApprovedFile(
   rootPath: string,
@@ -287,7 +229,6 @@ function readSingleApprovedFile(
 ): CapturedProjectFile {
   try {
     const buf = readBoundedFileInScope(rootPath, realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
-    // Reject binary NUL bytes in text/markdown status documents as corrupted/half-write.
     if (buf.includes(0)) {
       throw new ScopeSecurityError(
         'half_write_or_binary_corrupt',
@@ -295,8 +236,7 @@ function readSingleApprovedFile(
       );
     }
     const text = buf.toString('utf8');
-    // Detect unclosed fenced code blocks in markdown documents as truncated/half-write.
-    if (relPath.toLowerCase().endsWith('.md')) {
+    if (/\.(md|markdown)$/i.test(relPath)) {
       const parsed = parseMarkdownDocument(text);
       if (parsed.hasUnclosedFence) {
         throw new ScopeSecurityError(
@@ -319,8 +259,6 @@ function readSingleApprovedFile(
     };
   } catch (err) {
     if (err instanceof ScopeSecurityError) {
-      // Security violations and half-writes MUST abort the whole batch (unknown state, keep last snapshot)
-      // instead of silently treating a symlink/hardlink/half-write as a missing doc!
       if (
         err.code === 'root_offline' ||
         err.code === 'root_identity_changed' ||
@@ -364,10 +302,44 @@ function readSingleApprovedFile(
   }
 }
 
+/**
+ * Safely hashes an arbitrary decision-linked repository file (source code or doc)
+ * inside the authorized root so TraceDesk can flag engineering decisions for revisit
+ * when linked files change.
+ */
+export function hashLinkedFilesInScope(
+  rootPath: string,
+  realRootPath: string,
+  relPaths: string[],
+  existingDigests?: Record<string, string | null>,
+): Record<string, string | null> {
+  const result: Record<string, string | null> = {};
+  for (const raw of relPaths) {
+    let norm: string;
+    try {
+      norm = normalizeRelativePath(raw);
+    } catch {
+      continue;
+    }
+    if (existingDigests && norm in existingDigests) {
+      result[norm] = existingDigests[norm];
+      continue;
+    }
+    try {
+      const buf = readBoundedFileInScope(rootPath, realRootPath, norm, MAX_PROJECT_DOC_BYTES);
+      result[norm] = sha256(buf);
+    } catch {
+      result[norm] = null;
+    }
+  }
+  return result;
+}
+
 function readProjectOnce(
   rootPath: string,
   realRootPath: string,
   scopeConfig: ProjectScopeConfig,
+  extraLinkedFiles: string[],
 ): ProjectReadBatch {
   verifyRootIntegrity(rootPath, realRootPath);
   const allowedPaths = validateProjectAllowedPaths(scopeConfig.allowedPaths);
@@ -381,48 +353,40 @@ function readProjectOnce(
     sourceDigests[rel] = captured.meta.sha256;
   }
 
-  let gitDetails: ProjectGitDetails | null = null;
-  let worktree: WorktreeIdentity;
+  const linkedFileDigests = hashLinkedFilesInScope(rootPath, realRootPath, extraLinkedFiles, sourceDigests);
 
-  if (scopeConfig.permissions.allowGit) {
-    const compareCommits: string[] = [];
-    const treeSubpaths: string[] = [];
-    if (scopeConfig.profile === 'replaydelta') {
-      treeSubpaths.push('experiments');
-      const handoffFile = files.find((f) => f.meta.relativePath === 'docs/CURRENT_HANDOFF.md');
-      if (handoffFile?.text) {
-        const hexMatches = handoffFile.text.match(/\b[0-9a-f]{40}\b/gi) ?? [];
-        for (const h of hexMatches.slice(0, 6)) {
-          if (!compareCommits.includes(h.toLowerCase())) compareCommits.push(h.toLowerCase());
-        }
-      }
-    }
-    gitDetails = inspectProjectGitDetails(realRootPath, { treeSubpaths, compareCommits });
-    worktree = gitDetails.worktree;
+  let worktree: WorktreeIdentity;
+  if (scopeConfig.allowGit) {
+    worktree = inspectGitWorktree(realRootPath);
     if (worktree.isGitRepo && worktree.error) {
       throw new ScopeSecurityError('git_worktree_unreadable', `Git 工作树不可读：${worktree.error}`);
     }
   } else {
-    worktree = nonGitWorktree('git_not_authorized');
+    worktree = emptyNonGitWorktree('git_not_authorized');
   }
 
   const fileSig = files
-    .map((f) => `${f.meta.relativePath}:${f.meta.exists ? '1' : '0'}:${f.meta.readable ? '1' : '0'}:${f.meta.sha256 ?? f.meta.errorCode ?? 'none'}`)
+    .map(
+      (f) =>
+        `${f.meta.relativePath}:${f.meta.exists ? '1' : '0'}:${f.meta.readable ? '1' : '0'}:${f.meta.sha256 ?? f.meta.errorCode ?? 'none'}`,
+    )
     .join('\n');
   const mappingSig = JSON.stringify(scopeConfig.manualMappings ?? []);
-  const gitSig = scopeConfig.permissions.allowGit && worktree.isGitRepo
-    ? [
-        worktree.detached ? 'detached' : `branch:${worktree.branch ?? ''}`,
-        worktree.head ?? 'initial',
-        worktree.statusDigest,
-        gitDetails?.trackingRef ? `${gitDetails.trackingRef.refName}@${gitDetails.trackingRef.oid}` : 'no-track',
-        JSON.stringify(gitDetails?.treeHashes ?? {}),
-      ].join('|')
-    : `no-git:${scopeConfig.permissions.allowGit ? 'non-repo' : 'unauth'}`;
+  const linkedSig = Object.entries(linkedFileDigests)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}:${v ?? 'missing'}`)
+    .join('\n');
+  const gitSig =
+    scopeConfig.allowGit && worktree.isGitRepo
+      ? [
+          worktree.detached ? 'detached' : `branch:${worktree.branch ?? ''}`,
+          worktree.head ?? 'initial',
+          worktree.statusDigest,
+          `${worktree.upstreamRef ?? ''}:${worktree.aheadCount ?? ''}:${worktree.behindCount ?? ''}`,
+        ].join('|')
+      : `no-git:${scopeConfig.allowGit ? 'non-repo' : 'unauth'}`;
 
-  const fingerprint = sha256(
-    [scopeConfig.profile, fileSig, mappingSig, gitSig, 'p2.1a-v1'].join('\n---\n'),
-  );
+  const fingerprint = sha256([fileSig, mappingSig, linkedSig, gitSig, 'universal-v1'].join('\n---\n'));
 
   return {
     fingerprint,
@@ -433,24 +397,24 @@ function readProjectOnce(
     },
     files,
     sourceDigests,
+    linkedFileDigests,
     worktree,
-    gitDetails,
   };
 }
 
 /**
- * Atomic double-read consistency check for P2.1-A read-only projects.
- * Rejects mid-write shifts, half-writes, symlinks, hardlinks, and corrupted/unsafe Git configs
- * without publishing mixed snapshots.
+ * Atomic double-read consistency check for local projects.
+ * Rejects mid-write shifts, half-writes, symlinks, hardlinks, and unsafe Git configs.
  */
 export function readProjectScopeDoubleCheck(
   rootPath: string,
   realRootPath: string,
   scopeConfig: ProjectScopeConfig,
+  extraLinkedFiles: string[] = [],
 ): { ok: true; batch: ProjectReadBatch } | { ok: false; reason: string } {
   try {
-    const a = readProjectOnce(rootPath, realRootPath, scopeConfig);
-    const b = readProjectOnce(rootPath, realRootPath, scopeConfig);
+    const a = readProjectOnce(rootPath, realRootPath, scopeConfig, extraLinkedFiles);
+    const b = readProjectOnce(rootPath, realRootPath, scopeConfig, extraLinkedFiles);
     if (
       a.fingerprint !== b.fingerprint ||
       a.worktree.head !== b.worktree.head ||

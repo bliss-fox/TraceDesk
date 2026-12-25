@@ -3,115 +3,136 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
-  <title>TraceDesk · 独立工程复核客户端 (P2.1-B)</title>
+  <title>TraceDesk · 本地个人工程工作台</title>
   <link rel="stylesheet" href="app.css">
-  <script defer src="shared.js"></script>
-  <script defer src="worktree-view.js"></script>
-  <script defer src="project-view.js"></script>
-  <script defer src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <svg width="30" height="28" viewBox="0 0 34 30" fill="none" aria-hidden="true">
-          <path d="M3 6h28M1 15h21M0 24h11" stroke="#8ae8c0" stroke-width="4"/>
+      <button id="btnBrandHome" class="brand" type="button" title="返回多项目总览首页">
+        <svg width="28" height="26" viewBox="0 0 34 30" fill="none" aria-hidden="true">
+          <path d="M3 6h28M1 15h21M0 24h11" stroke="#8ae8c0" stroke-width="4" stroke-linecap="round"/>
           <path d="M27 4 18 26h5l9-22Z" fill="#ffca4e"/>
         </svg>
         <span>TraceDesk</span>
-        <span class="tag">P2.1-B 离线桌面客户端 · 工作树与交付</span>
-      </div>
+        <span class="tag">工程工作台</span>
+      </button>
+
       <div class="top-actions">
-        <span id="workerBadge" class="pill amber">工作进程启动中</span>
-        <button id="btnAddProject" class="btn primary" type="button">添加只读项目…</button>
-        <button id="btnChooseWorkspace" class="btn ghost-dark" type="button">选择 P1 合成工作区…</button>
-        <button id="btnCreateSynthetic" class="btn ghost-dark" type="button">创建 P0/P1 合成示例</button>
+        <span id="workerBadge" class="pill amber">启动中</span>
+        <button id="btnAddProject" class="btn primary" type="button">+ 添加项目</button>
+        <button id="btnOpenSettings" class="btn ghost-dark" type="button">设置与备份</button>
       </div>
     </div>
   </header>
 
-  <div id="globalBanner" class="banner hidden" role="alert"></div>
-
-  <div id="projectScopeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="scopeModalTitle">
-    <div class="modal-card">
-      <div class="line">
-        <h2 id="scopeModalTitle">首次添加只读项目 · 确认读取范围与权限</h2>
-        <button id="btnCloseScopeModal" class="btn quiet" type="button">取消</button>
-      </div>
-      <div id="projectScopeModalBody" class="mt-md"></div>
-    </div>
-  </div>
+  <div id="globalBanner" class="banner hidden" role="status" aria-live="polite"></div>
 
   <div class="layout">
     <aside class="sidebar">
-      <div class="panel">
-        <div class="line">
-          <h2>工作区与项目</h2>
-          <span id="pendingCounter" class="pill green">待关注 0</span>
-        </div>
-        <div id="sourceClassCounts" class="small muted mt-sm"></div>
-        <p class="muted small mt-sm">关闭窗口后托盘与独立工作进程继续核对；右键托盘「退出」即全部停止。</p>
-        <div id="workspaceList" class="ws-list"></div>
-      </div>
+      <div class="panel sidebar-panel">
+        <button id="btnNavDashboard" class="nav-home-btn active" type="button">
+          <span>多项目总览</span>
+          <span id="totalProjectsPill" class="pill gray">0</span>
+        </button>
 
-      <div id="scopePanel" class="panel hidden">
-        <div class="line">
-          <h3>范围与控制</h3>
-          <span id="authGenBadge" class="mono small muted"></span>
+        <div class="search-wrap">
+          <input
+            id="sidebarSearch"
+            type="search"
+            placeholder="搜索项目 / 分支… (Ctrl+K)"
+            aria-label="搜索项目或分支"
+          >
         </div>
-        <div id="timestampsBox" class="kv-list"></div>
-        <div class="btn-stack">
-          <button id="btnReauthorize" class="btn primary hidden" type="button">重新授权目录访问…</button>
-          <button id="btnReconcile" class="btn primary" type="button">立即核对</button>
-          <button id="btnTogglePause" class="btn quiet" type="button">暂停核对</button>
-          <button id="btnBackupSide" class="btn quiet" type="button">创建并验证备份</button>
-          <button id="btnRevokeFull" class="btn danger" type="button">撤权（清除全部本地副本）</button>
-          <button id="btnRevokeSanitized" class="btn warn-outline" type="button">撤权（仅留脱敏摘要）</button>
-        </div>
+
+        <div id="workspaceList" class="ws-list"></div>
       </div>
     </aside>
 
     <main class="main">
-      <div id="emptyState" class="panel empty-state">
-        <div class="eyebrow">OFFLINE LOCAL-FIRST ENGINEERING WORKBENCH · ZERO AGENT REQUIRED</div>
-        <h1>不看原聊天，也能核对项目进度与下一步</h1>
-        <p class="muted">
-          点击右上角「添加只读项目…」预览并授权本地只读项目（支持 Genesis、ReplayDelta、TraceDesk 及普通仓库手动映射），
-          或点击「创建 P0/P1 合成示例」体验 P1 持续复核与反证保留。示例与真实资料分开标识和计数。
-        </p>
-      </div>
+      <section id="dashboardView"></section>
 
-      <div id="workspaceDetail" class="hidden">
-        <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="review" type="button">待复核与证据</button>
-          <button class="tab" data-tab="diff" type="button">快照差异</button>
-          <button class="tab" data-tab="decision" type="button">负责人决定与备份</button>
-          <button class="tab" data-tab="audit" type="button">采集审计与运行状态</button>
+      <section id="projectView" class="hidden">
+        <div id="projectHeader" class="panel project-header"></div>
+
+        <div class="tabs-scroller">
+          <div id="projectTablist" class="tabs" role="tablist" aria-label="项目功能标签页">
+            <button id="ptab-btn-overview" class="tab" role="tab" type="button" data-tab="overview" aria-selected="true">概览与提交</button>
+            <button id="ptab-btn-diff" class="tab" role="tab" type="button" data-tab="diff" aria-selected="false">快照与差异</button>
+            <button id="ptab-btn-tasks" class="tab" role="tab" type="button" data-tab="tasks" aria-selected="false">任务管理</button>
+            <button id="ptab-btn-memory" class="tab" role="tab" type="button" data-tab="memory" aria-selected="false">决策与反证</button>
+            <button id="ptab-btn-scope" class="tab" role="tab" type="button" data-tab="scope" aria-selected="false">范围与映射</button>
+          </div>
         </div>
 
-        <section id="tab-review" class="tab-pane active"></section>
-        <section id="tab-diff" class="tab-pane hidden"></section>
-        <section id="tab-decision" class="tab-pane hidden"></section>
-        <section id="tab-audit" class="tab-pane hidden"></section>
-      </div>
-
-      <div id="projectDetail" class="hidden">
-        <div class="tabs" role="tablist">
-          <button class="ptab active" data-ptab="overview" type="button">项目概况</button>
-          <button class="ptab" data-ptab="worktrees" type="button">工作树与交付</button>
-          <button class="ptab" data-ptab="snapshots" type="button">快照与版本差异</button>
-          <button class="ptab" data-ptab="scope" type="button">范围与手动映射</button>
-          <button class="ptab" data-ptab="audit" type="button">采集审计与备份</button>
-        </div>
-
-        <section id="ptab-overview" class="tab-pane active"></section>
-        <section id="ptab-worktrees" class="tab-pane hidden"></section>
-        <section id="ptab-snapshots" class="tab-pane hidden"></section>
-        <section id="ptab-scope" class="tab-pane hidden"></section>
-        <section id="ptab-audit" class="tab-pane hidden"></section>
-      </div>
+        <div id="panel-overview" role="tabpanel" aria-labelledby="ptab-btn-overview"></div>
+        <div id="panel-diff" role="tabpanel" aria-labelledby="ptab-btn-diff" hidden></div>
+        <div id="panel-tasks" role="tabpanel" aria-labelledby="ptab-btn-tasks" hidden></div>
+        <div id="panel-memory" role="tabpanel" aria-labelledby="ptab-btn-memory" hidden></div>
+        <div id="panel-scope" role="tabpanel" aria-labelledby="ptab-btn-scope" hidden></div>
+      </section>
     </main>
   </div>
+
+  <!-- Native Modal Dialogs (no redundant role="dialog" or aria-modal) -->
+  <dialog id="addProjectDialog" class="td-dialog td-dialog-lg" closedby="any" aria-labelledby="addProjectTitle">
+    <div class="dialog-header">
+      <h1 id="addProjectTitle">添加本地项目</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>取消</button>
+    </div>
+    <div id="addProjectBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="settingsDialog" class="td-dialog td-dialog-lg" closedby="any" aria-labelledby="settingsTitle">
+    <div class="dialog-header">
+      <h1 id="settingsTitle">工作台设置与备份</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
+    </div>
+    <div id="settingsBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="handoffDialog" class="td-dialog td-dialog-lg" closedby="any" aria-labelledby="handoffTitle">
+    <div class="dialog-header">
+      <h1 id="handoffTitle">导出工程交接简报 (Handoff Brief)</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
+    </div>
+    <div id="handoffBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="evidenceDialog" class="td-dialog td-dialog-xl" closedby="any" aria-labelledby="evidenceTitle">
+    <div class="dialog-header">
+      <h1 id="evidenceTitle">版本化原文依据</h1>
+      <button type="button" class="btn quiet btn-sm" data-close-dialog>关闭</button>
+    </div>
+    <div id="evidenceBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="confirmDialog" class="td-dialog td-dialog-sm" closedby="closerequest" aria-labelledby="confirmTitle">
+    <div class="dialog-header">
+      <h1 id="confirmTitle">确认操作</h1>
+    </div>
+    <div id="confirmBody" class="dialog-body"></div>
+    <form method="dialog" class="dialog-footer">
+      <button id="confirmCancelBtn" value="cancel" class="btn quiet" autofocus>取消</button>
+      <button id="confirmOkBtn" value="confirm" class="btn danger">确认</button>
+    </form>
+  </dialog>
+
+  <dialog id="promptDialog" class="td-dialog td-dialog-sm" closedby="closerequest" aria-labelledby="promptTitle">
+    <div class="dialog-header">
+      <h1 id="promptTitle">编辑名称</h1>
+    </div>
+    <form id="promptForm" method="dialog" class="dialog-body">
+      <label id="promptLabel" class="field-label" for="promptInput"></label>
+      <input id="promptInput" class="input" type="text" maxlength="80" required autofocus>
+      <div class="dialog-footer">
+        <button value="cancel" type="button" class="btn quiet" id="promptCancelBtn">取消</button>
+        <button value="ok" type="submit" class="btn primary">保存</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

@@ -71,7 +71,7 @@ export function buildTrayIconPng(tone: TrayVisualTone = 'ok'): Buffer {
     }
   }
 
-  // Three stepped mint trace bars (matching examples/client/index.html SVG brand mark)
+  // Three stepped mint trace bars (matching renderer brand mark SVG)
   for (let x = 4; x <= 25; x++) {
     for (let dy = 0; dy < 3; dy++) setPixel(x, 7 + dy, mint);
   }

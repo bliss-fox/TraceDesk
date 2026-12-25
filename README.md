@@ -3,111 +3,45 @@
 **当 AI 能够替我完成越来越多的工作时，我怎样才能确保自己也在变得越来越强大？**<br>
 *As AI takes on more of my work, how can I tell whether I’m growing as an engineer?*
 
-我想做一款本地优先的个人工程工作台。几个月后，换掉模型，关掉对话，我依然能解释当初为什么这样设计，找到足以推翻它的反例，亲手改出下一版。另一个没读过对话的人，也能从这里接着做。
+TraceDesk 是一款本地优先、零外部运行时依赖的个人工程工作台（Electron + TypeScript + `node:sqlite`）。关掉对话、换掉模型后，依然能一目了然地掌握多个本地 Git 项目的状态与变更，解释当初为什么这样设计，在关联代码或文档变动时收到决策重审提醒，并排保留历史失败反证与后续验证，并一键导出结构化交接简报。
 
-I’m designing a local-first engineering workbench. Months later, with a different model and the chat closed, I want to explain why I chose a design, find a case that could prove me wrong and build the next version. Someone who never saw the conversation should be able to pick up where I left off.
+TraceDesk is a local-first, zero-runtime-dependency personal engineering workbench built with Electron, TypeScript, and Node's built-in `node:sqlite`. Even after closing chat sessions or switching AI models, you can track local Git repositories and Markdown docs, inspect line-by-line snapshot diffs, revisit engineering decisions when linked files change, keep failed counterexamples alongside passing runs, and export clean Markdown handoff briefs.
 
 > **最终，我希望自己能够创造出那些让别人也成为创造者的工具。**<br>
 > **Ultimately, I want to make tools that help other people become creators too.**<br>
-> [三个项目的共同愿景 / Our shared vision](docs/PROJECT_VISION.md#shared-vision)
+> [共同愿景 / Shared vision](docs/PROJECT_VISION.md#shared-vision)
 
-**现在可以从项目交接接着工作。** P2.1-A 候选 #3 rev 3 已按限定范围验收归档。本分支的 P2.1-B 正在开发。Windows 离线客户端先列出路径与文件元数据，确认后读取勾选的项目材料，展示阶段、下一步和原文依据。开发中的“工作树与交付”页可按任务和轮次冻结代码提交，单独核对交付包、运行和负责人决定。
+[愿景 / Vision](docs/PROJECT_VISION.md) · [系统设计 / Architecture](docs/design.md) · [长期记忆 / Memory](docs/PROJECT_MEMORY.md) · [当前状态 / Status](docs/CURRENT_HANDOFF.md) · [开发约定 / Guide](AGENTS.md)
 
-**Resume work from a project handoff.** P2.1-A candidate #3 rev 3 has been accepted and archived within its tested scope. P2.1-B is in development on this branch. The offline Windows client previews paths and file metadata. Once you confirm your selection, it reads the selected records to show the current stage, the next step and the sources behind them. The worktrees and deliveries view under development lets you pin a commit for a task and round, then check packages, runs and owner decisions separately.
+## 核心能力 · Key Capabilities
 
-**[打开九步实验回放 / Offline walkthrough](examples/client/index.html)** · [产品蓝图 / Product](docs/product-form.md) · [架构与选型 / Architecture](docs/design.md) · [调研与里程碑 / Research & delivery](docs/client-study.md) · [交接 / Status](docs/CURRENT_HANDOFF.md)
-
-## 三种记忆 · What should survive a project?
-
-| 长期设计 / Long-term design | 下次我能做什么？ | What can I do next time? |
+| 模块 / Feature | 说明 | What it does |
 | --- | --- | --- |
-| 工程记忆 · Decisions | 找到当初放弃某条路的理由，判断今天是否值得再试。 | Recover a constraint that ruled out a design and ask whether it still applies. |
-| 实验记忆 · Experiments | 重做一次能推翻我猜想的对照，把失败记录也交给接手人。 | Repeat a test that could overturn my hypothesis and let the next engineer inspect the failed runs. |
-| 个人认知记忆 · Personal learning | 私下换一道题，看看离开提示后还能否独立判断。 | Try an unfamiliar problem in private and see what I can work out without hints. |
+| **多项目总览 Dashboard** | 一屏汇总全部已接入项目、分支/HEAD、脏文件数、活跃任务、待重审决策与未解反证；支持置顶、重命名、实时搜索（`Ctrl+K`）与移出工作台。 | Overview cards across all local repos with pin, rename, live search (`Ctrl+K`), and safe removal (never touches repo files). |
+| **通用 Markdown + Git 工作树** | 自动扫描根目录、`docs/`、`adr/`、`plans/`、`design/` 下的文档并提取标题下拉列表；展示具体脏文件清单、关联 Git Worktrees（含领先/落后主线）与提交历史。 | Auto-discovers Markdown docs with real heading dropdowns, dirty file lists, linked worktrees (ahead/behind mainline), and commit history. |
+| **逐行快照 Diff** | 基于本地 SQLite 版本化快照正文，支持任意两个历史快照或「快照 vs 当前磁盘副本」的逐行红绿差异对比。 | Line-by-line unified diffs between any two snapshots or against the live working tree on disk. |
+| **工程记忆与失败反证** | 记录任务全周期、工程决策（理由/放弃方案/约束）与验证运行；关联文件修改自动高亮「建议重审」而不覆写原理由，历史失败反证永久保留。 | Tracks tasks, engineering decisions (auto-flagged `needs_revisit` when linked files change), and verification runs preserving failed counterexamples. |
+| **一键交接简报与桌面集成** | 自动汇总仓库状态、变更、任务、决策与反证，一键复制到剪贴板或导出 `.md`；支持资源管理器定位、窗口位置记忆、系统通知与 SQLite 一致性备份恢复。 | Generates copy/export-ready Markdown handoff briefs plus Explorer reveal, persisted window bounds, desktop notifications, and verified SQLite backup/restore. |
 
-交接只带走获准分享的理由与证据。私人练习由本人选择、保留或删除，关闭后仍能完整复核项目。详见[产品蓝图](docs/product-form.md#memories)。
+## 本地运行与打包 · Quick Start
 
-The [design](docs/product-form.md#memories) keeps personal practice optional and private. Project review must work in full with it turned off.
+环境要求：Node.js 24+ 与 Git（仅本地只读元数据，可选）。
 
-## 先看一条消失的反证 · Start with a missing counterexample
+Requirements: Node.js 24+ and Git (optional, read-only local metadata only).
 
-[合成实验](examples/client/index.html)里，Genesis 的一次执行器观察符合第 17 步生效的要求。采集停止期间，另一份记录显示同条件下第 16 步就已生效。重开后客户端应保留冲突。稍后来源清单只剩通过的记录，怎么办？
-
-In the simulated project, one run fires on time and another fires one step early. After the second record disappears, the remaining success still describes one run. It cannot resolve the earlier conflict.
-
-| 回放 / Step | 工程决定 | Review decision |
-| --- | --- | --- |
-| 02–03 | ReplayDelta 换了命令匹配键。保留单侧观察，重算依赖该键的比较。 | Retain local observations and recompute comparisons affected by the key. |
-| 04–05 | 重开后补查迟到反证。下一份清单写到一半时，显示当前未知，保留上一份完整快照。 | Recover late evidence on startup. Keep the last review separate from an incomplete read. |
-| 06–07 | 清单回退，原件暂缺。点「回看反证」找回当时的争议。 | Track missing evidence without silently clearing disagreement. |
-| 08–09 | 产物换了。预计生效步即使刚好是 17，也不能代替执行器的实际观察。 | Require evidence for the new artifact. A scheduled time cannot prove actual use. |
-
-## 本地复跑 · Run locally
-
-在仓库根目录用 Node.js 24 运行。无需安装依赖、开启网络或配置 Agent。脚本创建两个临时合成目录和一个 SQLite 数据库，结束时清理自己的实验副本。`--json` 可查看本次明细。网页读取[一次留存的结果](examples/client/sample.js)，没有实时连接本机。
-
-Tested with Node.js 24.20.0. The demo uses temporary fixture directories and a local database, then cleans them up. The HTML view replays a captured run. It never watches your files.
-
-```sh
-node examples/client/demo.mts
-node --test examples/client/client.test.mts examples/timing.test.cjs examples/review/scenario.test.cjs examples/workbench/report.test.cjs
-
-# Windows 桌面客户端构建及 P1 / P2.1-A / P2.1-B 回归。仅在独立构建目录运行，保留既有冻结产物。
-# Build the Windows client and run P1 / P2.1-A / P2.1-B regression suites in an isolated output directory to preserve frozen packages.
+```powershell
 npm --prefix client install
 npm --prefix client run typecheck
 npm --prefix client test
+npm --prefix client start
 npm --prefix client run package
-npm --prefix client run test:packaged
-npm --prefix client run test:packaged:p2
-npm --prefix client run test:packaged:p2b
 ```
 
-**已验收范围**　P0 提供合成回放。P1（`8eb7e6b`）交付了 Windows 单用户离线[桌面客户端](client/package.json)，在合成工程环境验证了托盘、沙箱窗口、SQLite 历史、撤权和恢复后重新授权。该版本固定使用 Electron `45.8.2` 和安全熔丝，由 `utilityProcess` 单独写入内建的 `node:sqlite`（`3.54.1`）。本地正式包已剥离测试桥。P2.1-A（`39aa927`）增加只读项目概况、依据追溯和本机确认。核对使用 Genesis、ReplayDelta 和 TraceDesk 的固定公开版本及合成对照，覆盖 A 候选 #2 和 #3 rev 2 到 rev 3 的升级。私人项目实测和跨项目协作不在本次验收范围内。未发布二进制 Release。详见[当前交接与限制](docs/CURRENT_HANDOFF.md)。
+- `npm --prefix client test`：构建并运行全部 4 组核心单测（安全边界、通用解析与 Diff、SQLite 迁移/记忆/备份、Git Worktrees）。
+- `npm --prefix client run package`：生成带应用图标与 `@electron/fuses` 安全熔丝的 `client/out/TraceDesk-win32-x64` 目录及便携 `.zip`。
 
-**Accepted scope**　P0 provides synthetic replay. P1 (`8eb7e6b`) delivered the offline, single-user [Windows client](client/package.json). Tests on synthetic workspaces covered the tray, sandboxed window, SQLite history, revocation and reauthorization after restore. That build uses Electron `45.8.2` with security fuses and a single `utilityProcess` writer for `node:sqlite` (`3.54.1`). The local production package excludes the test bridge. P2.1-A (`39aa927`) adds a read-only project overview, links to supporting records and local confirmations. Checks used fixed public versions of Genesis, ReplayDelta and TraceDesk, synthetic cases and upgrades from A candidates #2 and #3 rev 2 to rev 3. Private project trials and cross-project collaboration remain outside this acceptance. No binary release has been published. See [handoff and limits](docs/CURRENT_HANDOFF.md).
+## 架构与安全底线 · Architecture & Safety
 
-## 目标架构 · How a decision is reviewed
-
-由 Windows 托盘管理工作区授权，独立工作进程核对材料，SQLite 保存复核历史（已在 P1 合成环境中落地）。人可把最小补验请求带回原来的 Codex 窗口。关闭所有 Agent 后，客户端仍能发现新反证。
-
-In the Windows tray app (delivered for synthetic workspaces in P1), users choose which sources to share. A worker reconciles changes and SQLite retains review history. Engineers can take a focused request back to Codex. The client still notices new counterevidence when every agent is offline.
-
-```mermaid
-flowchart LR
-    A["授权项目<br/>Approved sources"] --> B["变更提示与重新核对<br/>Reconciliation"]
-    B --> C["受影响的工程判断<br/>Affected claims"]
-    C --> D["保留、重算、补采或重验<br/>Scoped review"]
-    D --> E["历史快照与反证<br/>Review history"]
-    E --> F["负责人决定<br/>Owner decision"]
-    F --> C
-    D -.-> G["按需交给人或工具<br/>Optional handoff"]
-```
-
-| 模块 / Owner | 负责什么 | Responsibility |
-| --- | --- | --- |
-| [Genesis](https://github.com/bliss-fox/Genesis) | 定义工程语义、物理要求和项目放行条件。 | Defines domain behavior and owns acceptance. |
-| [ReplayDelta](https://github.com/bliss-fox/ReplayDelta) | 提供输入顺序与差异探针。统一回放仍在设计。 | Investigates ordering and differences. Unified replay is planned. |
-| **TraceDesk** | 跟踪变化、解释依赖、保存争议、重审历史结论。 | Tracks changes, evidence, review history and unresolved dissent. |
-| 人、CI、T3、Codex、Antigravity | 按需提出方案、执行任务和独立复验。 | Optional producers and consumers of review material. |
-
-**未来协作示例。** AI 移动了支点，又减轻了负载。方案通过了测试，凭什么说是移动支点起了作用？[怎样重做这次对照](docs/product-form.md#controlled-comparison)
-
-**A future workflow.** An AI moves the pivot and reduces the load. The design passes. What evidence would let us credit the pivot? [Design a controlled comparison](docs/product-form.md#controlled-comparison).
-
-## 案例与规范 · Cases and contracts
-
-- [联合时序推演 / Timing](examples/timing.md) · [方案摘要与反例 / Proposal review](examples/workbench/index.html) · [跨工作树合入 / Worktrees](examples/integration.md)
-- [取消与迟到结果 / Cancellation](examples/cancel.md) · [离线复核 / Local review](examples/review/index.html)
-- [复核契约 / Contract](docs/review-contract.md) · [任务模板 / Handoff](templates/handoff.md) · [对照试验 / Comparison](templates/comparison.md)
-- [与 T3 加 Skills 的价值对照 / Alternative tools](docs/value-study.md) · [历次入口研究 / Earlier entry points](docs/entry-study.md)
-
-<a id="lab"></a>
-
-## 换一道题 · Testing what I learned
-
-C++20 里，一次计算已经取消，它投递的消息却仍在队列里。换成[已提交但丢了回执的请求](docs/product-form.md#transfer)，旧结果应该丢弃，还是保留给重试者？我想看看自己能否说清楚，什么时候该核对计算代次，什么时候该查请求身份。现在可以做[两道纸上推演](docs/field-notes.md)。可编译实验室仍在设计中。
-
-A cancelled C++20 task can leave a result in a queue. Now consider [a request that committed but lost its reply](docs/product-form.md#transfer). Should we discard the old result or keep it for a retry? When should I check the run number and when should I check the request ID? Try [two reasoning exercises](docs/field-notes.md) today. An executable lab is still a design goal.
-
-[愿景 / Vision](docs/PROJECT_VISION.md) · [长期记忆 / Memory](docs/PROJECT_MEMORY.md) · [换机 / Migration](docs/PROJECT_MEMORY.md#move) · [接手约定 / Agent guide](AGENTS.md)
+- **单写入者架构**：Electron 主进程承载托盘与沙箱窗口，独立 `utilityProcess` 独占写入本地 SQLite（`node:sqlite`，schema v4）。
+- **离线沙箱渲染**：渲染层通过自定义 `app://tracedesk/` 协议加载原生 ES Module，启用 `sandbox: true`、`contextIsolation: true`、`webSecurity: true` 与严格 CSP，阻断所有外网请求。
+- **只读目标仓库**：绝不写入目标项目目录；纯 Node 校验符号链接/目录联接/硬链接与 Git 配置词法安全，阻断恶意 `filter`/`include` 注入。详见 [系统设计](docs/design.md)。
