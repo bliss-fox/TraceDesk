@@ -57,6 +57,10 @@ if (customDataDir) {
   app.setPath('userData', absDataDir);
 }
 
+// Pure HTML/CSS local engineering review UI (no WebGL/video): disabling GPU hardware acceleration
+// eliminates ~65–95 MiB of resident GPU-process private memory in headless tray mode.
+app.disableHardwareAcceleration();
+
 // Single-instance lock prevents concurrent writers against the same userData SQLite DB.
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {

@@ -621,11 +621,184 @@ export function inspectRepoGitConfigSafety(
   return { safe: true, overrideArgs, overrideConfigPairs };
 }
 
+export type PureNodeGitDirsResult =
+  | {
+      ok: true;
+      isGitRepo: true;
+      worktreeRoot: string;
+      gitDir: string;
+      commonDir: string;
+    }
+  | {
+      ok: false;
+      isGitRepo: boolean;
+      error: string | null;
+    };
+
+const MAX_DOTGIT_FILE_BYTES = 4096;
+const FULL_HEX_OID_RE = /^[0-9a-f]{40}$/i;
+
 /**
- * Strictly read-only Git worktree inspection. Never executes hooks, clean/smudge/process filters,
- * or external diff drivers. Falls back gracefully to non-git file-level facts if not a Git repo.
+ * Pure-Node Git worktree root/admin directory resolution (zero `git.exe` spawns).
+ * - Only accepts `realRootPath` when `.git` sits directly at `realRootPath` (rejects subfolders of parent repos).
+ * - Rejects symlinks/junctions on `.git`, `HEAD`, `commondir`, `gitDir`, and `commonDir` BEFORE invoking Git.
  */
-export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
+export function resolveGitAdminDirsPureNode(realRootPath: string): PureNodeGitDirsResult {
+  const dotGitPath = join(realRootPath, '.git');
+  let dotGitSt;
+  try {
+    dotGitSt = lstatSync(dotGitPath);
+  } catch {
+    return { ok: false, isGitRepo: false, error: null };
+  }
+
+  if (dotGitSt.isSymbolicLink()) {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+  }
+
+  let gitDirRaw: string;
+  if (dotGitSt.isDirectory()) {
+    gitDirRaw = dotGitPath;
+  } else if (dotGitSt.isFile()) {
+    if (dotGitSt.size <= 0 || dotGitSt.size > MAX_DOTGIT_FILE_BYTES) {
+      return { ok: false, isGitRepo: false, error: null };
+    }
+    let rawBuf: Buffer;
+    try {
+      rawBuf = readFileSync(dotGitPath);
+    } catch {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+    }
+    if (rawBuf.includes(0)) {
+      return { ok: false, isGitRepo: false, error: null };
+    }
+    const firstLine = rawBuf.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/)[0]?.trim() ?? '';
+    const m = /^gitdir:\s*(.+)$/.exec(firstLine);
+    if (!m || !m[1].trim()) {
+      return { ok: false, isGitRepo: false, error: null };
+    }
+    gitDirRaw = resolve(realRootPath, m[1].trim());
+  } else {
+    return { ok: false, isGitRepo: false, error: null };
+  }
+
+  let gst;
+  try {
+    gst = lstatSync(gitDirRaw);
+  } catch {
+    return { ok: false, isGitRepo: false, error: null };
+  }
+  if (gst.isSymbolicLink() || !gst.isDirectory()) {
+    return {
+      ok: false,
+      isGitRepo: true,
+      error: gst.isSymbolicLink() ? 'git_admin_dir_symlink_rejected' : 'git_admin_dir_unreadable',
+    };
+  }
+
+  // Valid Git admin directories must contain a non-symlink regular HEAD file.
+  try {
+    const headSt = lstatSync(join(gitDirRaw, 'HEAD'));
+    if (headSt.isSymbolicLink()) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+    }
+    if (!headSt.isFile()) {
+      return { ok: false, isGitRepo: false, error: null };
+    }
+  } catch {
+    return { ok: false, isGitRepo: false, error: null };
+  }
+
+  let commonDirRaw = gitDirRaw;
+  const commonDirFile = join(gitDirRaw, 'commondir');
+  try {
+    const cmSt = lstatSync(commonDirFile);
+    if (cmSt.isSymbolicLink()) {
+      return { ok: false, isGitRepo: true, error: 'git_admin_dir_symlink_rejected' };
+    }
+    if (cmSt.isFile() && cmSt.size > 0 && cmSt.size <= MAX_DOTGIT_FILE_BYTES) {
+      const cmBuf = readFileSync(commonDirFile);
+      if (cmBuf.includes(0)) {
+        return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+      }
+      const cmText = cmBuf.toString('utf8').trim();
+      if (cmText) {
+        commonDirRaw = resolve(gitDirRaw, cmText);
+      }
+    }
+  } catch {
+    // No commondir file -> main worktree (commonDir === gitDir).
+  }
+
+  let cst;
+  try {
+    cst = lstatSync(commonDirRaw);
+  } catch {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+  }
+  if (cst.isSymbolicLink() || !cst.isDirectory()) {
+    return {
+      ok: false,
+      isGitRepo: true,
+      error: cst.isSymbolicLink() ? 'git_admin_dir_symlink_rejected' : 'git_admin_dir_unreadable',
+    };
+  }
+
+  try {
+    const gitDir = realpathSync(gitDirRaw);
+    const commonDir = realpathSync(commonDirRaw);
+    return { ok: true, isGitRepo: true, worktreeRoot: realRootPath, gitDir, commonDir };
+  } catch {
+    return { ok: false, isGitRepo: true, error: 'git_admin_dir_unreadable' };
+  }
+}
+
+function resolveRefOidPureNode(commonDir: string, refPath: string, depth = 0): string | null {
+  if (depth > 5 || !refPath.startsWith('refs/') || refPath.includes('..') || refPath.includes('\\')) {
+    return null;
+  }
+  const loosePath = join(commonDir, ...refPath.split('/'));
+  try {
+    const st = lstatSync(loosePath);
+    if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_DOTGIT_FILE_BYTES) {
+      const raw = readFileSync(loosePath, 'utf8').trim();
+      if (FULL_HEX_OID_RE.test(raw)) return raw.toLowerCase();
+      if (raw.startsWith('ref:')) {
+        return resolveRefOidPureNode(commonDir, raw.slice(4).trim(), depth + 1);
+      }
+    }
+  } catch {
+    // Fall through to packed-refs
+  }
+
+  const packedPath = join(commonDir, 'packed-refs');
+  try {
+    const st = lstatSync(packedPath);
+    if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= 4 * 1024 * 1024) {
+      const raw = readFileSync(packedPath, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t || t.startsWith('#') || t.startsWith('^')) continue;
+        if (t.length > 41 && t[40] === ' ' && t.slice(41).trim() === refPath) {
+          const oid = t.slice(0, 40);
+          if (FULL_HEX_OID_RE.test(oid)) return oid.toLowerCase();
+        }
+      }
+    }
+  } catch {
+    // No packed-refs
+  }
+  return null;
+}
+
+type GitWorktreeCoreResult = {
+  worktree: WorktreeIdentity;
+  upstreamRefName: string | null;
+  commonDir: string | null;
+  safety: { safe: true; overrideArgs: string[]; overrideConfigPairs: [string, string][] } | null;
+};
+
+function inspectGitWorktreeCore(realRootPath: string): GitWorktreeCoreResult {
   const empty: WorktreeIdentity = {
     isGitRepo: false,
     gitAvailable: true,
@@ -645,100 +818,52 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
 
   const gitExe = resolveTrustedGitExecutable();
   if (!gitExe) {
-    return { ...empty, gitAvailable: false, error: 'git_not_installed' };
+    return { worktree: { ...empty, gitAvailable: false, error: 'git_not_installed' }, upstreamRefName: null, commonDir: null, safety: null };
   }
   // Never execute a git binary located inside the workspace itself.
   if (isPathStrictlyInside(realRootPath, gitExe)) {
-    return { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' };
+    return {
+      worktree: { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' },
+      upstreamRefName: null,
+      commonDir: null,
+      safety: null,
+    };
   }
 
-  // Reject symlinked `.git` entry at authorized root BEFORE invoking Git.
-  try {
-    const dotGitSt = lstatSync(join(realRootPath, '.git'));
-    if (dotGitSt.isSymbolicLink()) {
-      return {
+  const dirs = resolveGitAdminDirsPureNode(realRootPath);
+  if (!dirs.ok) {
+    if (!dirs.isGitRepo) {
+      return { worktree: empty, upstreamRefName: null, commonDir: null, safety: null };
+    }
+    return {
+      worktree: {
         ...empty,
         isGitRepo: true,
         worktreeRoot: realRootPath,
         statusDigest: 'git-unsafe-config',
-        error: 'git_admin_dir_symlink_rejected',
-      };
-    }
-  } catch {
-    // `.git` may not exist in non-git directories
-  }
-
-  const gitEnv = buildSafeGitEnv();
-  let revOut: string;
-  try {
-    revOut = execFileSync(
-      gitExe,
-      [...BASE_SAFE_GIT_ARGS, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'],
-      {
-        cwd: realRootPath,
-        env: gitEnv,
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000,
-        maxBuffer: 512 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        error: dirs.error,
       },
-    );
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      return { ...empty, gitAvailable: false, error: 'git_not_installed' };
-    }
-    return empty;
-  }
-
-  const revLines = revOut
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const worktreeRoot = revLines[0] ? resolve(revLines[0]) : null;
-  const gitDirRaw = revLines[1] ? resolve(revLines[1]) : null;
-  const commonDirRaw = revLines[2] ? resolve(realRootPath, revLines[2]) : null;
-  // Ensure this directory isn't merely inside a parent repo outside the authorized root!
-  if (!worktreeRoot || !gitDirRaw || !commonDirRaw || normalizeForCompare(worktreeRoot) !== normalizeForCompare(realRootPath)) {
-    return empty;
-  }
-
-  let gitDir: string;
-  let commonDir: string;
-  try {
-    const gst = lstatSync(gitDirRaw);
-    const cst = lstatSync(commonDirRaw);
-    if (gst.isSymbolicLink() || !gst.isDirectory() || cst.isSymbolicLink() || !cst.isDirectory()) {
-      return {
-        ...empty,
-        isGitRepo: true,
-        worktreeRoot,
-        statusDigest: 'git-unsafe-config',
-        error: 'git_admin_dir_symlink_rejected',
-      };
-    }
-    gitDir = realpathSync(gitDirRaw);
-    commonDir = realpathSync(commonDirRaw);
-  } catch {
-    return {
-      ...empty,
-      isGitRepo: true,
-      worktreeRoot,
-      statusDigest: 'git-unsafe-config',
-      error: 'git_admin_dir_unreadable',
+      upstreamRefName: null,
+      commonDir: null,
+      safety: null,
     };
   }
 
+  const { worktreeRoot, gitDir, commonDir } = dirs;
   const safety = inspectRepoGitConfigSafety(gitDir, commonDir);
   if (!safety.safe) {
     return {
-      ...empty,
-      isGitRepo: true,
-      worktreeRoot,
-      gitDir,
-      statusDigest: 'git-unsafe-config',
-      error: safety.reason,
+      worktree: {
+        ...empty,
+        isGitRepo: true,
+        worktreeRoot,
+        gitDir,
+        statusDigest: 'git-unsafe-config',
+        error: safety.reason,
+      },
+      upstreamRefName: null,
+      commonDir,
+      safety: null,
     };
   }
 
@@ -760,19 +885,24 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
         cwd: realRootPath,
         env: statusEnv,
         windowsHide: true,
-        timeout: 4000,
+        timeout: 8000,
         maxBuffer: 4 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
   } catch (err) {
     return {
-      ...empty,
-      isGitRepo: true,
-      worktreeRoot,
-      gitDir,
-      statusDigest: 'git-status-error',
-      error: err instanceof Error ? err.message : String(err),
+      worktree: {
+        ...empty,
+        isGitRepo: true,
+        worktreeRoot,
+        gitDir,
+        statusDigest: 'git-status-error',
+        error: err instanceof Error ? err.message : String(err),
+      },
+      upstreamRefName: null,
+      commonDir,
+      safety,
     };
   }
 
@@ -780,6 +910,7 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
   let head: string | null = null;
   let branch: string | null = null;
   let detached = false;
+  let upstreamRefName: string | null = null;
   let stagedCount = 0;
   let unstagedCount = 0;
   let untrackedCount = 0;
@@ -799,6 +930,9 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
       } else {
         branch = b;
       }
+    } else if (rec.startsWith('# branch.upstream ')) {
+      const u = rec.slice('# branch.upstream '.length).trim();
+      if (u) upstreamRefName = u;
     } else if (rec.startsWith('1 ') || rec.startsWith('2 ')) {
       const xy = rec.slice(2, 4);
       if (xy[0] && xy[0] !== '.') stagedCount++;
@@ -815,21 +949,34 @@ export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
   const statusDigest = sha256(statusBuf);
 
   return {
-    isGitRepo: true,
-    gitAvailable: true,
-    worktreeRoot,
-    gitDir,
-    head,
-    branch,
-    detached,
-    dirty,
-    stagedCount,
-    unstagedCount,
-    untrackedCount,
-    conflictedCount,
-    statusDigest,
-    error: null,
+    worktree: {
+      isGitRepo: true,
+      gitAvailable: true,
+      worktreeRoot,
+      gitDir,
+      head,
+      branch,
+      detached,
+      dirty,
+      stagedCount,
+      unstagedCount,
+      untrackedCount,
+      conflictedCount,
+      statusDigest,
+      error: null,
+    },
+    upstreamRefName,
+    commonDir,
+    safety,
   };
+}
+
+/**
+ * Strictly read-only Git worktree inspection. Never executes hooks, clean/smudge/process filters,
+ * or external diff drivers. Falls back gracefully to non-git file-level facts if not a Git repo.
+ */
+export function inspectGitWorktree(realRootPath: string): WorktreeIdentity {
+  return inspectGitWorktreeCore(realRootPath).worktree;
 }
 
 export type ProjectGitDetails = {
@@ -851,13 +998,14 @@ export function inspectProjectGitDetails(
   realRootPath: string,
   options?: { treeSubpaths?: string[]; compareCommits?: string[] },
 ): ProjectGitDetails {
-  const worktree = inspectGitWorktree(realRootPath);
+  const core = inspectGitWorktreeCore(realRootPath);
+  const { worktree, upstreamRefName, commonDir, safety } = core;
   const emptyResult: ProjectGitDetails = {
     worktree,
     trackingRef: null,
     treeHashes: {},
   };
-  if (!worktree.isGitRepo || !worktree.gitAvailable || worktree.error || !worktree.gitDir) {
+  if (!worktree.isGitRepo || !worktree.gitAvailable || worktree.error || !worktree.gitDir || !commonDir || !safety) {
     return emptyResult;
   }
 
@@ -865,131 +1013,22 @@ export function inspectProjectGitDetails(
   if (!gitExe || isPathStrictlyInside(realRootPath, gitExe)) {
     return emptyResult;
   }
-  const gitEnv = buildSafeGitEnv();
-
-  let commonDir: string | null = null;
-  try {
-    const out = execFileSync(gitExe, [...BASE_SAFE_GIT_ARGS, 'rev-parse', '--git-common-dir'], {
-      cwd: realRootPath,
-      env: gitEnv,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    commonDir = out ? resolve(realRootPath, out) : null;
-  } catch {
-    return emptyResult;
-  }
-
-  const safety = inspectRepoGitConfigSafety(worktree.gitDir, commonDir);
-  if (!safety.safe) {
-    return {
-      worktree: {
-        ...worktree,
-        statusDigest: 'git-unsafe-config',
-        error: safety.reason,
-      },
-      trackingRef: null,
-      treeHashes: {},
-    };
-  }
 
   const safeEnv = buildSafeGitEnv(safety.overrideConfigPairs);
 
-  // Query local tracking ref ONLY (never contacts remote).
+  // Query local tracking ref ONLY when porcelain v2 reported `# branch.upstream` (never contacts remote).
   let trackingRef: { refName: string; oid: string } | null = null;
-  if (!worktree.detached && worktree.branch) {
-    try {
-      const refName = execFileSync(
-        gitExe,
-        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
-        {
-          cwd: realRootPath,
-          env: safeEnv,
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      ).trim();
-      const oid = execFileSync(
-        gitExe,
-        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', '@{upstream}'],
-        {
-          cwd: realRootPath,
-          env: safeEnv,
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      ).trim();
-      if (refName && SAFE_HEX_REF_RE.test(oid)) {
-        trackingRef = { refName, oid };
-      }
-    } catch {
-      // No local upstream tracking ref configured — normal.
-    }
-  }
-
-  const treeHashes: ProjectGitDetails['treeHashes'] = {};
-  const subpaths = (options?.treeSubpaths ?? []).filter((p) => SAFE_SUBPATH_RE.test(p) && !p.includes('..'));
-  const commits = (options?.compareCommits ?? []).filter((c) => SAFE_HEX_REF_RE.test(c));
-
-  for (const sub of subpaths) {
-    let headTree: string | null = null;
-    try {
-      const out = execFileSync(
-        gitExe,
-        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `HEAD:${sub}`],
-        {
-          cwd: realRootPath,
-          env: safeEnv,
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      ).trim();
-      if (SAFE_HEX_REF_RE.test(out)) headTree = out;
-    } catch {
-      headTree = null;
-    }
-
-    let dirty = false;
-    try {
-      const stBuf = execFileSync(
-        gitExe,
-        [
-          ...BASE_SAFE_GIT_ARGS,
-          ...safety.overrideArgs,
-          'status',
-          '--porcelain=v2',
-          '-z',
-          '--untracked-files=all',
-          '--',
-          sub,
-        ],
-        {
-          cwd: realRootPath,
-          env: safeEnv,
-          windowsHide: true,
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
-      dirty = stBuf.length > 0;
-    } catch {
-      dirty = true;
-    }
-
-    const commitTrees: Record<string, string | null> = {};
-    for (const c of commits) {
+  if (!worktree.detached && worktree.branch && upstreamRefName) {
+    const pureOid =
+      resolveRefOidPureNode(commonDir, `refs/remotes/${upstreamRefName}`) ??
+      resolveRefOidPureNode(commonDir, `refs/heads/${upstreamRefName}`);
+    if (pureOid) {
+      trackingRef = { refName: upstreamRefName, oid: pureOid };
+    } else {
       try {
-        const out = execFileSync(
+        const oid = execFileSync(
           gitExe,
-          [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', `${c}:${sub}`],
+          [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'rev-parse', '--verify', '@{upstream}'],
           {
             cwd: realRootPath,
             env: safeEnv,
@@ -999,13 +1038,90 @@ export function inspectProjectGitDetails(
             stdio: ['ignore', 'pipe', 'pipe'],
           },
         ).trim();
-        commitTrees[c] = SAFE_HEX_REF_RE.test(out) ? out : null;
+        if (SAFE_HEX_REF_RE.test(oid)) {
+          trackingRef = { refName: upstreamRefName, oid };
+        }
       } catch {
-        commitTrees[c] = null;
+        // Upstream ref not locally fetched yet — normal.
       }
     }
+  }
 
-    treeHashes[sub] = { headTree, dirty, commitTrees };
+  const treeHashes: ProjectGitDetails['treeHashes'] = {};
+  const subpaths = (options?.treeSubpaths ?? []).filter((p) => SAFE_SUBPATH_RE.test(p) && !p.includes('..'));
+  const commits = (options?.compareCommits ?? []).filter((c) => SAFE_HEX_REF_RE.test(c));
+
+  if (subpaths.length > 0) {
+    // Batch all HEAD:<subpath> and <commit>:<subpath> lookups into ONE cat-file --batch-check spawn.
+    const batchSpecs: string[] = [];
+    for (const sub of subpaths) {
+      batchSpecs.push(`HEAD:${sub}`);
+      for (const c of commits) batchSpecs.push(`${c}:${sub}`);
+    }
+    const batchOids: (string | null)[] = new Array(batchSpecs.length).fill(null);
+    try {
+      const batchOut = execFileSync(
+        gitExe,
+        [...BASE_SAFE_GIT_ARGS, ...safety.overrideArgs, 'cat-file', '--batch-check=%(objecttype) %(objectname)'],
+        {
+          cwd: realRootPath,
+          env: safeEnv,
+          input: `${batchSpecs.join('\n')}\n`,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 3000,
+          maxBuffer: 1024 * 1024,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      );
+      const outLines = batchOut.split(/\r?\n/);
+      for (let i = 0; i < batchSpecs.length && i < outLines.length; i++) {
+        const parts = outLines[i].trim().split(/\s+/);
+        if (parts.length === 2 && (parts[0] === 'tree' || parts[0] === 'blob') && SAFE_HEX_REF_RE.test(parts[1])) {
+          batchOids[i] = parts[1].toLowerCase();
+        }
+      }
+    } catch {
+      // Leave null entries on error
+    }
+
+    let cursor = 0;
+    for (const sub of subpaths) {
+      const headTree = batchOids[cursor++];
+      const commitTrees: Record<string, string | null> = {};
+      for (const c of commits) {
+        commitTrees[c] = batchOids[cursor++];
+      }
+
+      let dirty = false;
+      try {
+        const stBuf = execFileSync(
+          gitExe,
+          [
+            ...BASE_SAFE_GIT_ARGS,
+            ...safety.overrideArgs,
+            'status',
+            '--porcelain=v2',
+            '-z',
+            '--untracked-files=all',
+            '--',
+            sub,
+          ],
+          {
+            cwd: realRootPath,
+            env: safeEnv,
+            windowsHide: true,
+            timeout: 2000,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        dirty = stBuf.length > 0;
+      } catch {
+        dirty = true;
+      }
+
+      treeHashes[sub] = { headTree, dirty, commitTrees };
+    }
   }
 
   return { worktree, trackingRef, treeHashes };

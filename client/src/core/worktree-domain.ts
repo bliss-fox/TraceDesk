@@ -16,7 +16,6 @@ import {
   detectProjectWorkflowMode,
   getCommitAuthorIso,
   inspectAuthorizedWorktree,
-  isAncestorInRepo,
   previewWorktreeRegistry,
   readBoundedCommitHistory,
   resolveCommitOidInRepo,
@@ -147,7 +146,13 @@ function deliveryPaths(ws: WorkspaceRecord, config: ProjectWorktreeConfig, entry
 }
 
 function readDeliveryBasis(ws: WorkspaceRecord, config: ProjectWorktreeConfig, basis?: AuthorizedWorktreeEntry) {
-  if (!basis) return { sources: [], errors: [{ path: '正式依据', reason: '所选工作树不可用，请重新核对授权。' }] };
+  if (!basis) {
+    return {
+      sources: [] as ParsedDeliverySource[],
+      errors: [{ path: '正式依据', reason: '所选工作树不可用，请重新核对授权。' }],
+      fileDigests: {} as Record<string, string | null>,
+    };
+  }
   return loadDeliverySourcesFromWorktree(basis.rootPath, basis.realRootPath, deliveryPaths(ws, config, basis));
 }
 
@@ -270,6 +275,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   overview: ProjectWorktreeOverview;
   fingerprint: string;
   parsedSources: ParsedDeliverySource[];
+  consistencyToken: string;
 } {
   const { workspace: ws, config, latestProjectSnapshot, tasks, bindings, candidates, runs, backupStatus } = input;
   const sampledAt = nowIso();
@@ -280,9 +286,44 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const primaryDirs = primaryGitDirs(ws);
   const repoInstanceId = primaryDirs.repoInstanceId;
   const mainlineRef = config.mainlineRef || 'main';
+  const consistencyParts: string[] = [`gen:${ws.authGeneration}`];
+
+  const oidCache = new Map<string, ReturnType<typeof resolveCommitOidInRepo>>();
+  const resolveOidCached = (refOrOid: string) => {
+    const key = refOrOid.trim();
+    const hit = oidCache.get(key);
+    if (hit) return hit;
+    const res = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, key);
+    oidCache.set(key, res);
+    return res;
+  };
+
+  const compareCache = new Map<string, CommitComparison>();
+  const compareCached = (params: {
+    baseLabel: string;
+    baseRef: string;
+    targetLabel: string;
+    targetRef: string;
+    subpaths?: string[];
+  }): CommitComparison => {
+    const key = `${params.baseLabel}\0${params.baseRef}\0${params.targetLabel}\0${params.targetRef}\0${(params.subpaths ?? []).join(',')}`;
+    const hit = compareCache.get(key);
+    if (hit) return hit;
+    const res = compareCommitsInRepo({
+      realRootPath: ws.realRootPath,
+      overrideArgs: primaryDirs.overrideArgs,
+      repoInstanceId: repoInstanceId!,
+      commonDir: primaryDirs.commonDir,
+      ...params,
+    });
+    compareCache.set(key, res);
+    return res;
+  };
+
   let mainlineOid: string | null = null;
   if (allowGit && primaryDirs.isGitRepo && !primaryDirs.error) {
-    const resolvedMain = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, mainlineRef);
+    const resolvedMain = resolveOidCached(mainlineRef);
+    consistencyParts.push(`main:${resolvedMain.ok ? resolvedMain.oid : resolvedMain.reason}`);
     if (resolvedMain.ok) mainlineOid = resolvedMain.oid;
   }
 
@@ -336,10 +377,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
       registryOnlyCount += 1;
       let vsMainline: CommitComparison | null = null;
       if (reg.headOid && mainlineOid && repoInstanceId) {
-        vsMainline = compareCommitsInRepo({
-          realRootPath: ws.realRootPath,
-          overrideArgs: primaryDirs.overrideArgs,
-          repoInstanceId,
+        vsMainline = compareCached({
           baseLabel: `主线(${mainlineRef})`,
           baseRef: mainlineOid,
           targetLabel: reg.suggestedAlias,
@@ -394,7 +432,26 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const viewingSample = worktrees.find((w) => w.worktreeKey === viewingWorktreeKey) ?? worktrees[0];
 
   // 4. Load only the approved delivery catalog at the requested basis.
-  const { sources: parsedSources, errors } = readDeliveryBasis(ws, config, formalBasisEntry);
+  const { sources: parsedSources, errors, fileDigests: basisFileDigests } = readDeliveryBasis(ws, config, formalBasisEntry);
+
+  // Assemble Pass-1 consistency token from the exact worktree samples & manifest bytes already read.
+  for (let i = 0; i < authorizedEntries.length; i++) {
+    const entry = authorizedEntries[i];
+    if (entry.reauthRequired) {
+      consistencyParts.push(`wt:${entry.worktreeKey}:reauth`);
+      continue;
+    }
+    const sample = worktrees[i];
+    consistencyParts.push(
+      `wt:${entry.worktreeKey}:${sample.authorizationState}:${sample.headOid ?? 'none'}:${sample.workingCopy.statusDigest ?? 'unknown'}`,
+    );
+    if (sample.authorizationState !== 'authorized' || entry.worktreeKey !== formalBasisWorktreeKey) continue;
+    for (const rel of deliveryPaths(ws, config, entry)) {
+      const digest = basisFileDigests[rel];
+      consistencyParts.push(`mf:${rel}:${digest ?? 'missing'}`);
+    }
+  }
+  const consistencyToken = sha256(consistencyParts.join('\n'));
   const gaps: ProjectWorktreeOverview['gaps'] = [];
   for (const err of errors) {
     gaps.push({
@@ -430,7 +487,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     ? delivery?.frozenCodeCommit ?? null
     : latestProjectSnapshot?.overview.versionContext.identities.find((i) => i.role === 'tested_commit')?.value ?? null;
   const resolvedTargetCode = targetCodeCommit && allowGit && primaryDirs.isGitRepo && !primaryDirs.error
-    ? resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, targetCodeCommit)
+    ? resolveOidCached(targetCodeCommit)
     : null;
   const recommendedVerifyCodeOid = resolvedTargetCode?.ok ? resolvedTargetCode.oid : null;
   const commitAuthorIso = recommendedVerifyCodeOid
@@ -609,30 +666,21 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   const deliveredOidRaw = delivery?.handoffCommit ?? delivery?.frozenCodeCommit ?? null;
 
   if (deliveredOidRaw && allowGit && primaryDirs.isGitRepo && !primaryDirs.error && repoInstanceId) {
-    const resolvedDel = resolveCommitOidInRepo(ws.realRootPath, primaryDirs.overrideArgs, deliveredOidRaw);
+    const resolvedDel = resolveOidCached(deliveredOidRaw);
     const activeTargetWt =
       worktrees.find((w) => w.worktreeKey === (formalWriterWorktreeKey ?? viewingWorktreeKey) && w.authorizationState === 'authorized') ??
       viewingSample;
     const currentOid = activeTargetWt?.headOid ?? null;
 
     if (resolvedDel.ok && currentOid) {
-      const cmp = compareCommitsInRepo({
-        realRootPath: ws.realRootPath,
-        overrideArgs: primaryDirs.overrideArgs,
-        repoInstanceId,
+      const cmp = compareCached({
         baseLabel: '交付时',
         baseRef: resolvedDel.oid,
         targetLabel: '现在',
         targetRef: currentOid,
         subpaths: compareSubpaths,
       });
-      const stillAncestor = isAncestorInRepo(
-        ws.realRootPath,
-        primaryDirs.overrideArgs,
-        resolvedDel.oid,
-        currentOid,
-      );
-      const historyRewritten = stillAncestor === false;
+      const historyRewritten = cmp.targetContainsMain === false;
       const codeSub = cmp.scopedTrees.find((s) => s.subpath === 'client' || s.subpath === 'experiments');
       const driftCount = currentFiles.filter(
         (d) => d.reviewStatus === 'mismatch' || d.reviewStatus === 'missing_in_authorized_trees',
@@ -692,10 +740,11 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
     worktrees.find((w) => w.worktreeKey === (formalWriterWorktreeKey ?? viewingWorktreeKey)) ?? viewingSample;
   const focusVsMain = focusWt?.vsMainline;
   const targetVsMain = recommendedVerifyCodeOid && mainlineOid && repoInstanceId
-    ? compareCommitsInRepo({
-        realRootPath: ws.realRootPath, overrideArgs: primaryDirs.overrideArgs, repoInstanceId,
-        baseLabel: `主线(${mainlineRef})`, baseRef: mainlineOid,
-        targetLabel: '目标提交', targetRef: recommendedVerifyCodeOid,
+    ? compareCached({
+        baseLabel: `主线(${mainlineRef})`,
+        baseRef: mainlineOid,
+        targetLabel: '目标提交',
+        targetRef: recommendedVerifyCodeOid,
       })
     : null;
   let mainlineInclusion: DeliveryStatusAxes['mainlineInclusion'];
@@ -1195,7 +1244,7 @@ export function evaluateProjectWorktreeOverview(input: EvaluateWorktreeInput): {
   };
   const fingerprint = sha256(JSON.stringify(fpPayload));
 
-  return { overview, fingerprint, parsedSources };
+  return { overview, fingerprint, parsedSources, consistencyToken };
 }
 
 /**
@@ -1212,22 +1261,23 @@ export function evaluateProjectWorktreeDoubleCheck(
   if (ws.revoked) return { ok: false, reason: 'workspace_revoked' };
   if (ws.reauthRequired) return { ok: false, reason: 'reauth_required' };
 
-  const dirsA = primaryGitDirs(ws);
-  const before = snapshotConsistencyToken(ws, config, dirsA);
-  if (!before.ok) return before;
-
   const evaluated = evaluateProjectWorktreeOverview(input);
 
   const dirsB = primaryGitDirs(ws);
   const after = snapshotConsistencyToken(ws, config, dirsB);
   if (!after.ok) return after;
 
-  if (before.token !== after.token) {
+  if (evaluated.consistencyToken !== after.token) {
     return {
       ok: false,
       reason: 'inconsistent_cross_tree_read: 读取期间工作树提交、未提交状态或主线引用发生变化，已放弃发布混合结果',
     };
   }
 
-  return { ok: true, ...evaluated };
+  return {
+    ok: true,
+    overview: evaluated.overview,
+    fingerprint: evaluated.fingerprint,
+    parsedSources: evaluated.parsedSources,
+  };
 }

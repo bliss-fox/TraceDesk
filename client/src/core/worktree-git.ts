@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   BASE_SAFE_GIT_ARGS,
@@ -8,6 +8,7 @@ import {
   isPathStrictlyInside,
   normalizeForCompare,
   readBoundedFileInScope,
+  resolveGitAdminDirsPureNode,
   resolveTrustedGitExecutable,
   ScopeSecurityError,
   sha256,
@@ -100,86 +101,18 @@ export function resolveSafeGitDirs(realRootPath: string): ResolvedGitDirs {
     return { ...empty, gitAvailable: false, error: 'git_executable_inside_workspace_rejected' };
   }
 
-  try {
-    const dotGitSt = lstatSync(join(realRootPath, '.git'));
-    if (dotGitSt.isSymbolicLink()) {
-      return {
-        ...empty,
-        isGitRepo: true,
-        worktreeRoot: realRootPath,
-        error: 'git_admin_dir_symlink_rejected',
-      };
-    }
-  } catch {
-    // `.git` may not exist in non-git directories
-  }
-
-  const gitEnv = buildSafeGitEnv();
-  let revOut: string;
-  try {
-    revOut = execFileSync(
-      gitExe,
-      [...BASE_SAFE_GIT_ARGS, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'],
-      {
-        cwd: realRootPath,
-        env: gitEnv,
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000,
-        maxBuffer: 512 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      return { ...empty, gitAvailable: false, error: 'git_not_installed' };
-    }
-    return empty;
-  }
-
-  const lines = revOut
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const worktreeRoot = lines[0] ? resolve(lines[0]) : null;
-  const gitDirRaw = lines[1] ? resolve(lines[1]) : null;
-  const commonDirRaw = lines[2] ? resolve(realRootPath, lines[2]) : null;
-
-  // Reject if authorized dir is merely a subfolder of a parent repository outside authorized root!
-  if (
-    !worktreeRoot ||
-    !gitDirRaw ||
-    !commonDirRaw ||
-    normalizeForCompare(worktreeRoot) !== normalizeForCompare(realRootPath)
-  ) {
-    return empty;
-  }
-
-  let gitDir: string;
-  let commonDir: string;
-  try {
-    const gst = lstatSync(gitDirRaw);
-    const cst = lstatSync(commonDirRaw);
-    if (gst.isSymbolicLink() || !gst.isDirectory() || cst.isSymbolicLink() || !cst.isDirectory()) {
-      return {
-        ...empty,
-        isGitRepo: true,
-        worktreeRoot,
-        error: 'git_admin_dir_symlink_rejected',
-      };
-    }
-    gitDir = realpathSync(gitDirRaw);
-    commonDir = realpathSync(commonDirRaw);
-  } catch {
+  const pure = resolveGitAdminDirsPureNode(realRootPath);
+  if (!pure.ok) {
+    if (!pure.isGitRepo) return empty;
     return {
       ...empty,
       isGitRepo: true,
-      worktreeRoot,
-      error: 'git_admin_dir_unreadable',
+      worktreeRoot: realRootPath,
+      error: pure.error,
     };
   }
 
+  const { worktreeRoot, gitDir, commonDir } = pure;
   const safety = inspectRepoGitConfigSafety(gitDir, commonDir);
   if (!safety.safe) {
     return {
@@ -617,6 +550,51 @@ function unknownWorkingCopy(note: string): WorktreeWorkingCopy {
   };
 }
 
+type BatchCheckItem =
+  | { found: true; type: string; oid: string }
+  | { found: false; ambiguous: boolean };
+
+function execSafeGitBatchCheck(
+  realRootPath: string,
+  overrideArgs: string[],
+  specs: string[],
+  timeout = 3000,
+): BatchCheckItem[] | null {
+  if (!specs.length) return [];
+  const gitExe = resolveTrustedGitExecutable();
+  if (!gitExe || isPathStrictlyInside(realRootPath, gitExe)) return null;
+  try {
+    const stdout = execFileSync(
+      gitExe,
+      [...BASE_SAFE_GIT_ARGS, ...overrideArgs, 'cat-file', '--batch-check=%(objecttype) %(objectname)'],
+      {
+        cwd: realRootPath,
+        env: buildSafeGitEnv(pairsFromOverrideArgs(overrideArgs)),
+        input: `${specs.join('\n')}\n`,
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout,
+        maxBuffer: 4 * 1024 * 1024,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    const lines = stdout.split(/\r?\n/);
+    const out: BatchCheckItem[] = [];
+    for (let i = 0; i < specs.length; i++) {
+      const line = (lines[i] ?? '').trim();
+      const parts = line.split(/\s+/);
+      if (parts.length === 2 && FULL_OID_RE.test(parts[1])) {
+        out.push({ found: true, type: parts[0], oid: parts[1].toLowerCase() });
+      } else {
+        out.push({ found: false, ambiguous: /\bambiguous$/i.test(line) });
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolves a safe ref or unambiguous short/full commit OID strictly within an authorized Git repo.
  */
@@ -629,21 +607,33 @@ export function resolveCommitOidInRepo(
   if (!raw) return { ok: false, reason: 'invalid_ref' };
 
   if (FULL_OID_RE.test(raw)) {
-    const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', '--quiet', `${raw}^{commit}`], 2000);
-    if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
-      return { ok: true, oid: res.stdout.trim().toLowerCase() };
+    const batch = execSafeGitBatchCheck(realRootPath, overrideArgs, [`${raw}^{commit}`], 2000);
+    const item = batch?.[0];
+    if (item?.found && item.type === 'commit') {
+      return { ok: true, oid: item.oid };
     }
     return { ok: false, reason: 'not_found' };
   }
 
   if (SHORT_HEX_RE.test(raw)) {
     // Check uniqueness explicitly via disambiguate!
-    const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${raw}^{commit}`], 2000);
-    if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
-      return { ok: true, oid: res.stdout.trim().toLowerCase() };
+    const batch = execSafeGitBatchCheck(realRootPath, overrideArgs, [`${raw}^{commit}`], 2000);
+    const item = batch?.[0];
+    if (item?.found && item.type === 'commit') {
+      return { ok: true, oid: item.oid };
     }
-    if (!res.ok && /ambiguous/i.test(res.stderr)) {
+    if (item && !item.found && item.ambiguous) {
       return { ok: false, reason: 'ambiguous_short_hash' };
+    }
+    // Fallback to rev-parse if batch-check itself failed to execute
+    if (!batch) {
+      const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${raw}^{commit}`], 2000);
+      if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
+        return { ok: true, oid: res.stdout.trim().toLowerCase() };
+      }
+      if (!res.ok && /ambiguous/i.test(res.stderr)) {
+        return { ok: false, reason: 'ambiguous_short_hash' };
+      }
     }
     return { ok: false, reason: 'not_found' };
   }
@@ -652,21 +642,68 @@ export function resolveCommitOidInRepo(
     return { ok: false, reason: 'invalid_ref' };
   }
 
+  // Fast pure-Node resolution for HEAD, refs/heads/*, refs/remotes/* (0 git.exe spawns!).
+  const pureDirs = resolveGitAdminDirsPureNode(realRootPath);
+  if (pureDirs.ok) {
+    const packed = parsePackedRefs(pureDirs.commonDir);
+    if (raw === 'HEAD') {
+      const head = parseHeadFilePureNode(pureDirs.commonDir, join(pureDirs.gitDir, 'HEAD'), packed);
+      if (head.headOid) return { ok: true, oid: head.headOid };
+      return { ok: false, reason: 'not_found' };
+    }
+    if (raw.startsWith('refs/heads/') || raw.startsWith('refs/remotes/')) {
+      const oid = resolveRefPureNode(pureDirs.commonDir, raw, packed);
+      if (oid) return { ok: true, oid };
+      return { ok: false, reason: 'not_found' };
+    }
+    if (!raw.startsWith('refs/')) {
+      const headOid = resolveRefPureNode(pureDirs.commonDir, `refs/heads/${raw}`, packed);
+      if (headOid) return { ok: true, oid: headOid };
+      const remOid = resolveRefPureNode(pureDirs.commonDir, `refs/remotes/${raw}`, packed);
+      if (remOid) return { ok: true, oid: remOid };
+      // Check if a tag exists before spawning git (peels annotated tags accurately via batch-check).
+      const tagOid = resolveRefPureNode(pureDirs.commonDir, `refs/tags/${raw}`, packed);
+      if (!tagOid) return { ok: false, reason: 'not_found' };
+      const peeled = execSafeGitBatchCheck(realRootPath, overrideArgs, [`refs/tags/${raw}^{commit}`], 2000);
+      if (peeled?.[0]?.found && peeled[0].type === 'commit') {
+        return { ok: true, oid: peeled[0].oid };
+      }
+      return { ok: false, reason: 'not_found' };
+    }
+  }
+
   const candidates =
     raw === 'HEAD' || raw.startsWith('refs/')
       ? [raw]
       : [`refs/heads/${raw}`, `refs/remotes/${raw}`, `refs/tags/${raw}`];
-
-  for (const cand of candidates) {
-    const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', '--quiet', `${cand}^{commit}`], 2000);
-    if (res.ok && FULL_OID_RE.test(res.stdout.trim())) {
-      return { ok: true, oid: res.stdout.trim().toLowerCase() };
+  const batch = execSafeGitBatchCheck(
+    realRootPath,
+    overrideArgs,
+    candidates.map((c) => `${c}^{commit}`),
+    2000,
+  );
+  if (batch) {
+    for (const item of batch) {
+      if (item.found && item.type === 'commit') return { ok: true, oid: item.oid };
     }
   }
   return { ok: false, reason: 'not_found' };
 }
 
-export function isShallowRepo(realRootPath: string, overrideArgs: string[]): boolean {
+export function isShallowRepo(realRootPath: string, overrideArgs: string[], commonDir?: string | null): boolean {
+  let effectiveCommonDir = commonDir ?? null;
+  if (!effectiveCommonDir) {
+    const pure = resolveGitAdminDirsPureNode(realRootPath);
+    if (pure.ok) effectiveCommonDir = pure.commonDir;
+  }
+  if (effectiveCommonDir) {
+    try {
+      const st = lstatSync(join(effectiveCommonDir, 'shallow'));
+      return !st.isSymbolicLink() && st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
   const res = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--is-shallow-repository'], 1500);
   return res.ok && res.stdout.trim() === 'true';
 }
@@ -689,6 +726,7 @@ export function compareCommitsInRepo(input: {
   realRootPath: string;
   overrideArgs: string[];
   repoInstanceId: string;
+  commonDir?: string | null;
   baseLabel: string;
   baseRef: string;
   targetLabel: string;
@@ -696,75 +734,96 @@ export function compareCommitsInRepo(input: {
   subpaths?: string[];
 }): CommitComparison {
   const { realRootPath, overrideArgs, repoInstanceId, baseLabel, baseRef, targetLabel, targetRef } = input;
-  const shallowHistory = isShallowRepo(realRootPath, overrideArgs);
+  const shallowHistory = isShallowRepo(realRootPath, overrideArgs, input.commonDir);
+  const validSubpaths = (input.subpaths ?? []).filter((s) => isSafeSubpath(s));
 
-  const baseRes = resolveCommitOidInRepo(realRootPath, overrideArgs, baseRef);
-  const targetRes = resolveCommitOidInRepo(realRootPath, overrideArgs, targetRef);
+  const failCompare = (
+    baseOid: string | null,
+    targetOid: string | null,
+    errMsg: string,
+  ): CommitComparison => ({
+    repoInstanceId,
+    baseLabel,
+    baseRef,
+    baseOid,
+    targetLabel,
+    targetRef,
+    targetOid,
+    mainOnlyCount: null,
+    targetOnlyCount: null,
+    directionSummary: '无法比较（对象不可解析）',
+    mainContainsTarget: null,
+    targetContainsMain: null,
+    canFastForwardMainToTarget: null,
+    diverged: false,
+    noCommonHistory: false,
+    shallowHistory,
+    commonAncestorOid: null,
+    sameTreeAsBase: null,
+    scopedTrees: [],
+    note: errMsg,
+    error: errMsg,
+  });
 
-  if (!baseRes.ok || !targetRes.ok) {
-    const errMsg = !baseRes.ok
-      ? `基线引用无法解析 (${baseRef}: ${baseRes.reason})`
-      : `目标引用无法解析 (${targetRef}: ${!targetRes.ok ? targetRes.reason : 'unknown'})`;
-    return {
-      repoInstanceId,
-      baseLabel,
-      baseRef,
-      baseOid: baseRes.ok ? baseRes.oid : null,
-      targetLabel,
-      targetRef,
-      targetOid: targetRes.ok ? targetRes.oid : null,
-      mainOnlyCount: null,
-      targetOnlyCount: null,
-      directionSummary: '无法比较（对象不可解析）',
-      mainContainsTarget: null,
-      targetContainsMain: null,
-      canFastForwardMainToTarget: null,
-      diverged: false,
-      noCommonHistory: false,
-      shallowHistory,
-      commonAncestorOid: null,
-      sameTreeAsBase: null,
-      scopedTrees: [],
-      note: errMsg,
-      error: errMsg,
-    };
+  // Resolve ref names / short hashes without redundant spawns when full OIDs are already supplied.
+  const baseTrim = baseRef.trim();
+  const targetTrim = targetRef.trim();
+  let baseCandidate: string | null = null;
+  let baseFailReason: string | null = null;
+  let targetCandidate: string | null = null;
+  let targetFailReason: string | null = null;
+
+  if (FULL_OID_RE.test(baseTrim)) {
+    baseCandidate = baseTrim.toLowerCase();
+  } else {
+    const r = resolveCommitOidInRepo(realRootPath, overrideArgs, baseTrim);
+    if (r.ok) baseCandidate = r.oid;
+    else baseFailReason = r.reason;
   }
 
-  const baseOid = baseRes.oid;
-  const targetOid = targetRes.oid;
+  if (FULL_OID_RE.test(targetTrim)) {
+    targetCandidate = targetTrim.toLowerCase();
+  } else if (targetTrim === baseTrim && baseCandidate) {
+    targetCandidate = baseCandidate;
+  } else {
+    const r = resolveCommitOidInRepo(realRootPath, overrideArgs, targetTrim);
+    if (r.ok) targetCandidate = r.oid;
+    else targetFailReason = r.reason;
+  }
 
-  // 1. Check root tree equality (detects cherry-pick / squash / rebase / revert with identical content!)
-  const baseTreeRes = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${baseOid}^{tree}`], 2000);
-  const targetTreeRes = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', `${targetOid}^{tree}`], 2000);
-  const sameTreeAsBase =
-    baseTreeRes.ok && targetTreeRes.ok ? baseTreeRes.stdout.trim() === targetTreeRes.stdout.trim() : null;
+  if (!baseCandidate || !targetCandidate) {
+    const errMsg = !baseCandidate
+      ? `基线引用无法解析 (${baseRef}: ${baseFailReason ?? 'not_found'})`
+      : `目标引用无法解析 (${targetRef}: ${targetFailReason ?? 'not_found'})`;
+    return failCompare(baseCandidate, targetCandidate, errMsg);
+  }
 
-  // 2. Scoped subpath tree comparisons (e.g. client, experiments, docs/CURRENT_HANDOFF.md)
-  const scopedTrees: CommitComparison['scopedTrees'] = [];
-  for (const sub of input.subpaths ?? []) {
-    if (!isSafeSubpath(sub)) continue;
-    const bSub = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', '--quiet', `${baseOid}:${sub}`], 2000);
-    const tSub = execSafeGitText(realRootPath, overrideArgs, ['rev-parse', '--verify', '--quiet', `${targetOid}:${sub}`], 2000);
-    const baseTree = bSub.ok && FULL_OID_RE.test(bSub.stdout.trim()) ? bSub.stdout.trim().toLowerCase() : null;
-    const targetTree = tSub.ok && FULL_OID_RE.test(tSub.stdout.trim()) ? tSub.stdout.trim().toLowerCase() : null;
-    scopedTrees.push({
-      subpath: sub,
-      baseTree,
-      targetTree,
-      sameTree: baseTree !== null && targetTree !== null ? baseTree === targetTree : null,
+  // Same commit fast-path: ONE single cat-file --batch-check verifies commit + all subpath trees!
+  if (baseCandidate === targetCandidate) {
+    const specs = [`${baseCandidate}^{commit}`, ...validSubpaths.map((s) => `${baseCandidate}:${s}`)];
+    const batch = execSafeGitBatchCheck(realRootPath, overrideArgs, specs, 2500);
+    if (!batch || !batch[0]?.found || batch[0].type !== 'commit') {
+      return failCompare(null, null, `基线引用无法解析 (${baseRef}: not_found)`);
+    }
+    const oid = batch[0].oid;
+    const scopedTrees: CommitComparison['scopedTrees'] = validSubpaths.map((subpath, idx) => {
+      const item = batch[idx + 1];
+      const subOid = item?.found && (item.type === 'tree' || item.type === 'blob') ? item.oid : null;
+      return {
+        subpath,
+        baseTree: subOid,
+        targetTree: subOid,
+        sameTree: subOid !== null ? true : null,
+      };
     });
-  }
-
-  // Same commit shortcut
-  if (baseOid === targetOid) {
     return {
       repoInstanceId,
       baseLabel,
       baseRef,
-      baseOid,
+      baseOid: oid,
       targetLabel,
       targetRef,
-      targetOid,
+      targetOid: oid,
       mainOnlyCount: 0,
       targetOnlyCount: 0,
       directionSummary: `${baseLabel}独有 0 / ${targetLabel}独有 0（同一提交）`,
@@ -774,7 +833,7 @@ export function compareCommitsInRepo(input: {
       diverged: false,
       noCommonHistory: false,
       shallowHistory,
-      commonAncestorOid: baseOid,
+      commonAncestorOid: oid,
       sameTreeAsBase: true,
       scopedTrees,
       note: shallowHistory
@@ -784,10 +843,118 @@ export function compareCommitsInRepo(input: {
     };
   }
 
-  // 3. Common ancestor (merge-base) — NEVER treated as task start commit!
-  const mbRes = execSafeGitText(realRootPath, overrideArgs, ['merge-base', baseOid, targetOid], 3000);
-  const noCommonHistory = !mbRes.ok;
-  const commonAncestorOid = mbRes.ok && FULL_OID_RE.test(mbRes.stdout.trim()) ? mbRes.stdout.trim().toLowerCase() : null;
+  // Different commits: ONE single cat-file --batch-check verifies both commits, root trees, and all subpaths!
+  const specs = [
+    `${baseCandidate}^{commit}`,
+    `${targetCandidate}^{commit}`,
+    `${baseCandidate}^{tree}`,
+    `${targetCandidate}^{tree}`,
+    ...validSubpaths.flatMap((s) => [`${baseCandidate}:${s}`, `${targetCandidate}:${s}`]),
+  ];
+  const batch = execSafeGitBatchCheck(realRootPath, overrideArgs, specs, 2500);
+  const baseValid = Boolean(batch?.[0]?.found && batch[0].type === 'commit');
+  const targetValid = Boolean(batch?.[1]?.found && batch[1].type === 'commit');
+  if (!baseValid || !targetValid) {
+    const resolvedBase = baseValid && batch?.[0]?.found ? batch[0].oid : null;
+    const resolvedTarget = targetValid && batch?.[1]?.found ? batch[1].oid : null;
+    const errMsg = !baseValid
+      ? `基线引用无法解析 (${baseRef}: not_found)`
+      : `目标引用无法解析 (${targetRef}: not_found)`;
+    return failCompare(resolvedBase, resolvedTarget, errMsg);
+  }
+
+  const baseOid = (batch![0] as { found: true; oid: string }).oid;
+  const targetOid = (batch![1] as { found: true; oid: string }).oid;
+  const baseTreeItem = batch![2];
+  const targetTreeItem = batch![3];
+  const sameTreeAsBase =
+    baseTreeItem?.found && baseTreeItem.type === 'tree' && targetTreeItem?.found && targetTreeItem.type === 'tree'
+      ? baseTreeItem.oid === targetTreeItem.oid
+      : null;
+
+  const scopedTrees: CommitComparison['scopedTrees'] = [];
+  for (let i = 0; i < validSubpaths.length; i++) {
+    const bItem = batch![4 + i * 2];
+    const tItem = batch![5 + i * 2];
+    const baseTree = bItem?.found && (bItem.type === 'tree' || bItem.type === 'blob') ? bItem.oid : null;
+    const targetTree = tItem?.found && (tItem.type === 'tree' || tItem.type === 'blob') ? tItem.oid : null;
+    scopedTrees.push({
+      subpath: validSubpaths[i],
+      baseTree,
+      targetTree,
+      sameTree: baseTree !== null && targetTree !== null ? baseTree === targetTree : null,
+    });
+  }
+
+  // Topological comparison: derive ancestor inclusion directly from symmetric-difference counts;
+  // only run `git merge-base` when both sides have unique commits (diverged or disjoint roots)!
+  const lrRes = execSafeGitText(
+    realRootPath,
+    overrideArgs,
+    ['rev-list', '--left-right', '--count', `${baseOid}...${targetOid}`],
+    3500,
+  );
+  let mainOnlyCount: number | null = null;
+  let targetOnlyCount: number | null = null;
+  if (lrRes.ok) {
+    const parts = lrRes.stdout.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      const l = Number(parts[0]);
+      const r = Number(parts[1]);
+      if (Number.isFinite(l) && Number.isFinite(r)) {
+        mainOnlyCount = l;
+        targetOnlyCount = r;
+      }
+    }
+  }
+
+  let noCommonHistory = false;
+  let commonAncestorOid: string | null = null;
+  let mainContainsTarget: boolean | null = null;
+  let targetContainsMain: boolean | null = null;
+
+  if (mainOnlyCount !== null && targetOnlyCount !== null) {
+    if (targetOnlyCount === 0) {
+      // Every commit reachable from target is reachable from base => target is ancestor of base.
+      commonAncestorOid = targetOid;
+      mainContainsTarget = true;
+      targetContainsMain = mainOnlyCount === 0;
+    } else if (mainOnlyCount === 0) {
+      // Every commit reachable from base is reachable from target => base is ancestor of target.
+      commonAncestorOid = baseOid;
+      mainContainsTarget = false;
+      targetContainsMain = true;
+    } else {
+      // Both sides have exclusive commits: merge-base distinguishes diverged vs disjoint history.
+      const mbRes = execSafeGitText(realRootPath, overrideArgs, ['merge-base', baseOid, targetOid], 3000);
+      noCommonHistory = !mbRes.ok;
+      commonAncestorOid =
+        mbRes.ok && FULL_OID_RE.test(mbRes.stdout.trim()) ? mbRes.stdout.trim().toLowerCase() : null;
+      mainContainsTarget = false;
+      targetContainsMain = false;
+    }
+  } else {
+    const mbRes = execSafeGitText(realRootPath, overrideArgs, ['merge-base', baseOid, targetOid], 3000);
+    noCommonHistory = !mbRes.ok;
+    commonAncestorOid =
+      mbRes.ok && FULL_OID_RE.test(mbRes.stdout.trim()) ? mbRes.stdout.trim().toLowerCase() : null;
+    if (!noCommonHistory) {
+      const ancTargetInBase = execSafeGitText(
+        realRootPath,
+        overrideArgs,
+        ['merge-base', '--is-ancestor', targetOid, baseOid],
+        2000,
+      );
+      const ancBaseInTarget = execSafeGitText(
+        realRootPath,
+        overrideArgs,
+        ['merge-base', '--is-ancestor', baseOid, targetOid],
+        2000,
+      );
+      mainContainsTarget = ancTargetInBase.ok ? true : ancTargetInBase.code === 1 ? false : null;
+      targetContainsMain = ancBaseInTarget.ok ? true : ancBaseInTarget.code === 1 ? false : null;
+    }
+  }
 
   if (noCommonHistory) {
     return {
@@ -819,42 +986,6 @@ export function compareCommitsInRepo(input: {
     };
   }
 
-  // 4. Left-right commit counts: left = base-only, right = target-only
-  const lrRes = execSafeGitText(
-    realRootPath,
-    overrideArgs,
-    ['rev-list', '--left-right', '--count', `${baseOid}...${targetOid}`],
-    3500,
-  );
-  let mainOnlyCount: number | null = null;
-  let targetOnlyCount: number | null = null;
-  if (lrRes.ok) {
-    const parts = lrRes.stdout.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      const l = Number(parts[0]);
-      const r = Number(parts[1]);
-      if (Number.isFinite(l) && Number.isFinite(r)) {
-        mainOnlyCount = l;
-        targetOnlyCount = r;
-      }
-    }
-  }
-
-  const ancTargetInBase = execSafeGitText(
-    realRootPath,
-    overrideArgs,
-    ['merge-base', '--is-ancestor', targetOid, baseOid],
-    2000,
-  );
-  const ancBaseInTarget = execSafeGitText(
-    realRootPath,
-    overrideArgs,
-    ['merge-base', '--is-ancestor', baseOid, targetOid],
-    2000,
-  );
-
-  const mainContainsTarget = ancTargetInBase.ok ? true : ancTargetInBase.code === 1 ? false : null;
-  const targetContainsMain = ancBaseInTarget.ok ? true : ancBaseInTarget.code === 1 ? false : null;
   // Fast-forward is strictly a topological condition (main is strict ancestor of target); NEVER acceptance/authorization!
   const canFastForwardMainToTarget =
     mainContainsTarget === false && targetContainsMain === true;
@@ -1113,7 +1244,7 @@ export function inspectAuthorizedWorktree(input: {
         cwd: entry.realRootPath,
         env: buildSafeGitEnv(dirs.overrideConfigPairs),
         windowsHide: true,
-        timeout: 4000,
+        timeout: 8000,
         maxBuffer: 4 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
@@ -1232,6 +1363,7 @@ export function inspectAuthorizedWorktree(input: {
       realRootPath: input.primaryRootPath,
       overrideArgs: input.primaryOverrideArgs,
       repoInstanceId: dirs.repoInstanceId,
+      commonDir: dirs.commonDir,
       baseLabel: `主线(${input.mainlineRef})`,
       baseRef: input.mainlineOid,
       targetLabel: entry.alias,
@@ -1387,26 +1519,4 @@ export function readBoundedCommitHistory(
     });
   }
   return { truncated, shallow, commits, error: null };
-}
-
-/**
- * Checks whether `ancestorOid` is an ancestor of `descendantOid` in the same repo.
- * Used to detect rewritten history when a previously bound commit disappears from a branch's ancestry.
- */
-export function isAncestorInRepo(
-  realRootPath: string,
-  overrideArgs: string[],
-  ancestorOid: string,
-  descendantOid: string,
-): boolean | null {
-  if (!FULL_OID_RE.test(ancestorOid) || !FULL_OID_RE.test(descendantOid)) return null;
-  const res = execSafeGitText(
-    realRootPath,
-    overrideArgs,
-    ['merge-base', '--is-ancestor', ancestorOid, descendantOid],
-    2000,
-  );
-  if (res.ok) return true;
-  if (res.code === 1) return false;
-  return null;
 }

@@ -620,15 +620,21 @@ export function loadDeliverySourcesFromWorktree(
   rootPath: string,
   realRootPath: string,
   manifestPaths: string[],
-): { sources: ParsedDeliverySource[]; errors: { path: string; reason: string }[] } {
+): {
+  sources: ParsedDeliverySource[];
+  errors: { path: string; reason: string }[];
+  fileDigests: Record<string, string | null>;
+} {
   const sources: ParsedDeliverySource[] = [];
   const errors: { path: string; reason: string }[] = [];
+  const fileDigests: Record<string, string | null> = {};
 
   for (const rel of manifestPaths) {
     let cleanRel: string;
     try {
       cleanRel = normalizeRelativePath(rel);
     } catch (err) {
+      fileDigests[rel] = null;
       errors.push({ path: rel, reason: err instanceof Error ? err.message : '非法清单路径' });
       continue;
     }
@@ -637,12 +643,15 @@ export function loadDeliverySourcesFromWorktree(
     try {
       buf = readBoundedFileInScope(rootPath, realRootPath, cleanRel, MAX_DELIVERY_MANIFEST_BYTES);
     } catch (err) {
+      fileDigests[rel] = null;
       errors.push({
         path: cleanRel,
         reason: err instanceof Error ? err.message : String(err),
       });
       continue;
     }
+
+    fileDigests[rel] = sha256(buf);
 
     if (buf.includes(0)) {
       errors.push({ path: cleanRel, reason: '清单文件包含 NUL 字节，疑似损坏或半写' });
@@ -662,7 +671,7 @@ export function loadDeliverySourcesFromWorktree(
     }
   }
 
-  return { sources, errors };
+  return { sources, errors, fileDigests };
 }
 
 // A decision is a historical record. Only its applicability changes with time.
