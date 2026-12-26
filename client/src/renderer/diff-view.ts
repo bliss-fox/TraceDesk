@@ -1,5 +1,6 @@
 import type {
   CollectionCheck,
+  DecisionFileReviewView,
   DecisionRecord,
   FileTextDiff,
   ProjectSnapshot,
@@ -14,6 +15,7 @@ export type DiffViewState = {
   compareLive: boolean;
   result: SnapshotDiffResult | null;
   fileFilter?: string;
+  reviewContext?: DecisionFileReviewView | null;
 };
 
 export type DiffTimelineData = {
@@ -28,6 +30,7 @@ export type DiffTabHandlers = {
   onFilterChange?: (query: string) => void;
   onJumpToMemoryItem?: (itemId: string) => void;
   onPruneSnapshots?: (keepLatest: number) => void;
+  onInspectLiveGitFile?: (relativePath: string) => void;
 };
 
 function serializeSnapshotDiff(diff: SnapshotDiffResult, files: FileTextDiff[]): string {
@@ -243,8 +246,28 @@ export function renderDiffTab(
   ].join('');
 
   const renderFileDiff = (file: FileTextDiff, idx: number): string => {
-    const tone = file.changeType === 'added' ? 'green' : file.changeType === 'removed' ? 'red' : 'amber';
-    const typeLabel = file.changeType === 'added' ? '新增' : file.changeType === 'removed' ? '删除' : '修改';
+    const tone =
+      file.changeType === 'added'
+        ? 'green'
+        : file.changeType === 'removed'
+          ? 'red'
+          : file.changeType === 'excluded'
+            ? 'gray'
+            : file.changeType === 'unreadable' || file.changeType === 'ambiguous'
+              ? 'amber'
+              : 'amber';
+    const typeLabel =
+      file.changeType === 'added'
+        ? '新增'
+        : file.changeType === 'removed'
+          ? '删除'
+          : file.changeType === 'excluded'
+            ? '移出范围'
+            : file.changeType === 'unreadable'
+              ? '不可读'
+              : file.changeType === 'ambiguous'
+                ? '状态不明'
+                : '修改';
 
     const bodyHtml =
       file.hunks.length === 0
@@ -300,6 +323,37 @@ export function renderDiffTab(
     `;
   };
 
+  const reviewCtx = state.reviewContext ?? null;
+  const reviewBannerHtml = reviewCtx
+    ? `
+      <div class="panel">
+        <div class="between">
+          <div>
+            <h3>决策重审变更定位 · ${esc(reviewCtx.decisionTitle)}</h3>
+            <div class="xs muted mt-xs mono">
+              文件：${esc(reviewCtx.relativePath)}
+              · 基线快照：${reviewCtx.baselineSnapshotId ? `#${reviewCtx.baselineSnapshotId}` : '无（快照间采样或未跟踪）'}
+              → 触发快照：${reviewCtx.triggerSnapshotId ? `#${reviewCtx.triggerSnapshotId}` : '无'}
+            </div>
+            <div class="xs muted mt-xs mono">
+              基线摘要：${esc(shortHash(reviewCtx.baselineSha256))}
+              · 触发摘要：${esc(shortHash(reviewCtx.triggerSha256))}
+              · 现行摘要：${esc(shortHash(reviewCtx.currentSha256))}
+            </div>
+          </div>
+          <div class="row">
+            ${
+              reviewCtx.liveGitDirty && handlers.onInspectLiveGitFile
+                ? `<button id="btnReviewLiveGit" type="button" class="btn quiet btn-sm">查看实时 Git 改动</button>`
+                : ''
+            }
+          </div>
+        </div>
+        ${reviewCtx.reason ? `<div class="banner warn banner-flush mt-sm">${esc(reviewCtx.reason)}</div>` : ''}
+      </div>
+    `
+    : '';
+
   const diff = state.result;
   const initialFilter = state.fileFilter ?? '';
   const summaryHtml = diff
@@ -316,6 +370,9 @@ export function renderDiffTab(
             <span class="pill green">新增 ${diff.addedCount}</span>
             <span class="pill amber">修改 ${diff.modifiedCount}</span>
             <span class="pill red">删除 ${diff.removedCount}</span>
+            ${diff.excludedCount > 0 ? `<span class="pill gray">移出范围 ${diff.excludedCount}</span>` : ''}
+            ${diff.unreadableCount > 0 ? `<span class="pill amber">不可读 ${diff.unreadableCount}</span>` : ''}
+            ${diff.ambiguousCount > 0 ? `<span class="pill amber">状态不明 ${diff.ambiguousCount}</span>` : ''}
             ${
               diff.files.length > 0 && handlers.onCopyDiff
                 ? '<button id="btnCopyDiff" class="btn quiet btn-sm" type="button">复制差异</button>'
@@ -351,12 +408,14 @@ export function renderDiffTab(
         }
       </div>
     `
-    : '<div class="panel"><p class="small muted">正在加载快照差异…</p></div>';
+    : reviewCtx
+      ? ''
+      : '<div class="panel"><p class="small muted">正在加载快照差异…</p></div>';
 
   const keepPruneTarget = snapshots.length > 20 ? 20 : 5;
   const pruneBtnHtml =
     snapshots.length > 5 && handlers.onPruneSnapshots
-      ? `<button id="btnPruneSnapshots" class="btn quiet btn-sm" type="button" title="保留最近 ${keepPruneTarget} 份快照及待重审决策引用的快照，释放本地数据库空间">精简旧快照 (共 ${snapshots.length} 份)</button>`
+      ? `<button id="btnPruneSnapshots" class="btn quiet btn-sm" type="button" title="保留最近 ${keepPruneTarget} 份快照，并额外保护有效决策基线与待重审对比两端快照">精简旧快照 (共 ${snapshots.length} 份)</button>`
       : '';
 
   container.innerHTML = `
@@ -376,11 +435,15 @@ export function renderDiffTab(
         </div>
       </div>
     </div>
+    ${reviewBannerHtml}
     ${summaryHtml}
     ${timelineHtml}
   `;
 
   wireTimelineEvents();
+  container.querySelector('#btnReviewLiveGit')?.addEventListener('click', () => {
+    if (reviewCtx) handlers.onInspectLiveGitFile?.(reviewCtx.relativePath);
+  });
   container.querySelector('#btnPruneSnapshots')?.addEventListener('click', () => {
     handlers.onPruneSnapshots?.(keepPruneTarget);
   });

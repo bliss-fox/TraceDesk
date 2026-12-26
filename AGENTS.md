@@ -5,7 +5,7 @@ TraceDesk 是一款基于 Electron + TypeScript + 内建 `node:sqlite` 的本地
 ## 技术栈与目录结构
 
 - `client/src/shared/types.d.ts`：主进程、工作进程、预加载层与渲染层共享的纯类型契约。
-- `client/src/core/`：通用 Markdown 解析、项目扫描、逐行 Diff、只读 Git/Worktree、SQLite 存储（schema v4）、目录监听与交接简报生成。
+- `client/src/core/`：通用 Markdown 解析、项目扫描、逐行 Diff、只读 Git/Worktree、SQLite 存储（schema v5，含统一迁移前检查与只读历史证据归档）、目录监听与交接简报生成。
 - `client/src/worker/`：独立 `utilityProcess` 单写入者进程。
 - `client/src/main/` & `client/src/preload/`：Electron 主进程（自定义 `app://tracedesk/` 协议、托盘、原生对话框、系统集成）与受限预加载桥。
 - `client/src/renderer/`：零外部运行时依赖的原生 ES Module 桌面界面。

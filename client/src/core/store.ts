@@ -1,31 +1,42 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
   copyFileSync,
   existsSync,
-  fstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
-  readSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  createVerifiedConsistentBackup,
+  ensureV5CoreTables,
+  importMissingLegacyEvidenceFromBackup,
+  normalizeLegacyVerdict,
+  prepareDatabaseForCurrentSchema,
+  previewLegacyEvidenceRecovery,
+  readBoundedManifestJson,
+  repairDanglingRunLinksOnDb,
+  streamHashAndOptionalCopy,
+  verifyBackupPair,
+  verifySqliteAllowlistAndIntegrity,
+  type MigrationPreflightOptions,
+  type MigrationPreflightResult,
+} from './migration.js';
 import { analyzeProjectBatch, buildSnapshotDiff } from './project-analyzer.js';
 import {
-  hashLinkedFilesInScope,
   MAX_PROJECT_DOC_BYTES,
   normalizeRelativePath,
+  probeLinkedFilesInScope,
+  probeLiveTrackedFile,
   sanitizeManualMappings,
   validateProjectAllowedPaths,
+  type LinkedFileProbe,
   type ProjectReadBatch,
 } from './project-scope.js';
+import { indexRunsById, isUnresolvedFailure, validateRunResolutionLink } from './run-links.js';
 import {
   inspectGitWorktree,
   normalizeForCompare,
@@ -42,17 +53,29 @@ import {
   type BackupListItem,
   type BackupManifest,
   type BackupStatus,
+  type CapturedFileMeta,
   type CheckVia,
   type CollectionCheck,
+  type DecisionAcknowledgementRecord,
+  type DecisionFileReviewView,
   type DecisionRecord,
   type DecisionStatus,
+  type EvidenceUnavailableReason,
   type GlobalSearchHit,
+  type LegacyArchiveBundle,
+  type LegacyCandidateArchiveRecord,
+  type LegacyEvidenceImportPreview,
+  type LegacyEvidenceImportResult,
+  type LegacyRunArchiveRecord,
   type ManualDocMapping,
   type ProjectEvidenceView,
   type ProjectOverview,
   type ProjectScopeConfig,
   type ProjectSnapshot,
+  type PruneSnapshotsResult,
   type ReconcileResult,
+  type RunLinkRepairReason,
+  type RunLinkRepairRecord,
   type RunVerdict,
   type SnapshotDiffResult,
   type TaskPriority,
@@ -65,56 +88,13 @@ import {
   type WorktreeIdentity,
 } from './types.js';
 
-const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 256 * 1024;
-
 const DEFAULT_PREFERENCES: AppPreferences = {
   defaultPollIntervalMs: 60_000,
   desktopNotificationsEnabled: true,
   theme: 'system',
 };
 
-// Allowlist covering v4 tables plus legacy v1–v3 tables so old backups can be safely verified & auto-migrated.
-const ALLOWED_SQLITE_TABLES = new Set<string>([
-  'meta',
-  'app_settings',
-  'workspaces',
-  'project_snapshots',
-  'project_snapshot_blobs',
-  'collection_checks',
-  'tasks',
-  'decisions',
-  'verification_runs',
-  'sqlite_sequence',
-  // Legacy v1–v3 tables accepted only during backup inspection before v4 migration cleans them up
-  'source_revisions',
-  'run_variants',
-  'reviews',
-  'decision_drafts',
-  'current_head',
-  'project_confirmations',
-  'project_worktree_configs',
-  'project_worktree_snapshots',
-  'project_tasks',
-  'project_task_bindings',
-  'project_candidates',
-  'project_delivery_runs',
-]);
-
-const LEGACY_OBSOLETE_TABLES = [
-  'source_revisions',
-  'run_variants',
-  'reviews',
-  'decision_drafts',
-  'current_head',
-  'project_confirmations',
-  'project_worktree_configs',
-  'project_worktree_snapshots',
-  'project_tasks',
-  'project_task_bindings',
-  'project_candidates',
-  'project_delivery_runs',
-];
+export type TraceDeskStoreOptions = MigrationPreflightOptions;
 
 export type StagedVerifiedBackup = {
   manifest: BackupManifest;
@@ -123,10 +103,6 @@ export type StagedVerifiedBackup = {
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-function escapeSqlString(val: string): string {
-  return val.replace(/'/g, "''");
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -233,118 +209,24 @@ function normalizeScopeJson(raw: unknown): ProjectScopeConfig {
   return { allowedPaths, manualMappings, allowGit, allowRetainHistory };
 }
 
-function streamHashAndOptionalCopy(srcPath: string, destPath?: string): { sha256: string; sizeBytes: number } {
-  const srcFd = openSync(srcPath, 'r');
-  let dstFd: number | null = null;
-  try {
-    const st = fstatSync(srcFd);
-    if (!st.isFile()) throw new Error('backup_not_regular_file');
-    if (st.size > MAX_BACKUP_BYTES) throw new Error('backup_too_large');
-    if (destPath) {
-      mkdirSync(dirname(destPath), { recursive: true });
-      dstFd = openSync(destPath, 'w');
-    }
-    const hash = createHash('sha256');
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    let total = 0;
-    while (true) {
-      const n = readSync(srcFd, chunk, 0, chunk.length, null);
-      if (n <= 0) break;
-      total += n;
-      if (total > MAX_BACKUP_BYTES) throw new Error('backup_too_large');
-      const view = n === chunk.length ? chunk : chunk.subarray(0, n);
-      hash.update(view);
-      if (dstFd !== null) {
-        let written = 0;
-        while (written < n) written += writeSync(dstFd, view, written, n - written);
-      }
-    }
-    return { sha256: hash.digest('hex'), sizeBytes: total };
-  } catch (err) {
-    if (dstFd !== null) {
-      try { closeSync(dstFd); } catch { /* ignore */ }
-      dstFd = null;
-    }
-    if (destPath && existsSync(destPath)) {
-      try { rmSync(destPath, { force: true }); } catch { /* ignore */ }
-    }
-    throw err;
-  } finally {
-    try { closeSync(srcFd); } catch { /* ignore */ }
-    if (dstFd !== null) {
-      try { closeSync(dstFd); } catch { /* ignore */ }
-    }
-  }
-}
-
-function readBoundedManifestJson(manifestPath: string): BackupManifest {
-  const fd = openSync(manifestPath, 'r');
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_MANIFEST_BYTES) {
-      throw new Error('backup_manifest_invalid_size');
-    }
-    const buf = Buffer.allocUnsafe(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const n = readSync(fd, buf, offset, st.size - offset, null);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return JSON.parse(buf.subarray(0, offset).toString('utf8')) as BackupManifest;
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function verifySqliteSnapshotAllowlistAndIntegrity(
-  sqlitePath: string,
-  manifest: BackupManifest,
-): { ok: true } | { ok: false; reason: string } {
-  const db = new DatabaseSync(sqlitePath, { readOnly: true });
-  try {
-    const integrity = db.prepare('PRAGMA integrity_check').get() as { integrity_check: string };
-    if (integrity.integrity_check !== 'ok') {
-      return { ok: false, reason: `integrity_failed:${integrity.integrity_check}` };
-    }
-
-    // Strict sqlite_master allowlist: zero triggers, zero views, zero virtual tables, zero unknown tables.
-    const masterRows = db
-      .prepare('SELECT type, name, tbl_name, sql FROM sqlite_master')
-      .all() as { type: string; name: string; tbl_name: string; sql: string | null }[];
-    for (const obj of masterRows) {
-      if (obj.type !== 'table' && obj.type !== 'index') {
-        return { ok: false, reason: `unsafe_sqlite_object:${obj.type}:${obj.name}` };
-      }
-      if (!ALLOWED_SQLITE_TABLES.has(obj.tbl_name)) {
-        return { ok: false, reason: `unexpected_sqlite_table:${obj.tbl_name}` };
-      }
-      if (obj.type === 'table' && obj.sql && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(obj.sql)) {
-        return { ok: false, reason: `virtual_table_rejected:${obj.name}` };
-      }
-    }
-
-    const schemaRow = db
-      .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
-      .get() as { value: string } | undefined;
-    if (schemaRow && Number(schemaRow.value) !== manifest.schemaVersion) {
-      return { ok: false, reason: `schema_version_mismatch:${schemaRow.value}:${manifest.schemaVersion}` };
-    }
-    return { ok: true };
-  } finally {
-    db.close();
-  }
-}
-
 export class TraceDeskStore {
   readonly dbPath: string;
+  private readonly storeOptions: TraceDeskStoreOptions;
+  private lastMigrationResult: MigrationPreflightResult;
   private db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: TraceDeskStoreOptions = {}) {
     this.dbPath = dbPath;
+    this.storeOptions = options;
     mkdirSync(dirname(dbPath), { recursive: true });
+    // Unified preflight + staged conversion BEFORE opening live handle for writes.
+    this.lastMigrationResult = prepareDatabaseForCurrentSchema(dbPath, options);
     this.db = this.openDatabase(dbPath);
     this.initSchema();
+  }
+
+  getLastMigrationResult(): MigrationPreflightResult {
+    return this.lastMigrationResult;
   }
 
   private openDatabase(path: string): DatabaseSync {
@@ -356,352 +238,17 @@ export class TraceDeskStore {
     return db;
   }
 
-  private tableExists(name: string): boolean {
-    const row = this.db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(name) as { name: string } | undefined;
-    return Boolean(row);
-  }
-
-  private getTableColumns(name: string): Set<string> {
-    const rows = this.db.prepare(`PRAGMA table_info(${name})`).all() as { name: string }[];
-    return new Set(rows.map((r) => r.name));
-  }
-
   private initSchema(): void {
-    // Detect and smoothly migrate legacy v1–v3 databases before creating v4 tables.
-    const existingWs = this.tableExists('workspaces');
-    const existingSchemaRow = this.tableExists('meta')
-      ? (this.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | undefined)
-      : undefined;
-    const prevVersion = existingSchemaRow ? Number(existingSchemaRow.value) : existingWs ? 1 : 0;
-
-    if (existingWs && prevVersion < SCHEMA_VERSION) {
-      this.migrateLegacyToV4();
-    }
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS app_settings (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS workspaces (
-        workspace_id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        root_path TEXT NOT NULL,
-        real_root_path TEXT NOT NULL,
-        auth_generation INTEGER NOT NULL DEFAULT 1,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        paused INTEGER NOT NULL DEFAULT 0,
-        notifications_enabled INTEGER NOT NULL DEFAULT 1,
-        poll_interval_ms INTEGER,
-        project_scope_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        last_signal_at TEXT,
-        last_success_check_at TEXT,
-        last_snapshot_at TEXT,
-        last_check_state TEXT NOT NULL DEFAULT 'idle',
-        last_check_reason TEXT,
-        last_worktree_json TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS project_snapshots (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        workspace_id TEXT NOT NULL,
-        auth_generation INTEGER NOT NULL,
-        fingerprint TEXT NOT NULL,
-        via TEXT NOT NULL,
-        evaluator_version TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        worktree_json TEXT NOT NULL,
-        overview_json TEXT NOT NULL,
-        source_digests_json TEXT NOT NULL,
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_project_snapshots_ws_id ON project_snapshots(workspace_id, id);
-
-      CREATE TABLE IF NOT EXISTS project_snapshot_blobs (
-        workspace_id TEXT NOT NULL,
-        snapshot_id INTEGER NOT NULL,
-        relative_path TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        content_text TEXT NOT NULL,
-        PRIMARY KEY(workspace_id, snapshot_id, relative_path),
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS collection_checks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        workspace_id TEXT NOT NULL,
-        via TEXT NOT NULL,
-        state TEXT NOT NULL,
-        reason TEXT,
-        checked_at TEXT NOT NULL,
-        snapshot_id INTEGER,
-        source_fingerprint TEXT,
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_checks_ws_id ON collection_checks(workspace_id, id);
-
-      CREATE TABLE IF NOT EXISTS tasks (
-        task_id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'open',
-        priority TEXT NOT NULL DEFAULT 'normal',
-        branch_name TEXT,
-        commit_oid TEXT,
-        source_file TEXT,
-        source_line INTEGER,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_tasks_ws ON tasks(workspace_id, updated_at);
-
-      CREATE TABLE IF NOT EXISTS decisions (
-        decision_id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        rationale TEXT NOT NULL,
-        alternatives_rejected TEXT NOT NULL DEFAULT '',
-        constraints TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active',
-        linked_files_json TEXT NOT NULL DEFAULT '[]',
-        linked_commit TEXT,
-        baseline_digests_json TEXT NOT NULL DEFAULT '{}',
-        revisit_reason TEXT,
-        revisit_snapshot_id INTEGER,
-        changed_linked_files_json TEXT NOT NULL DEFAULT '[]',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_decisions_ws ON decisions(workspace_id, updated_at);
-
-      CREATE TABLE IF NOT EXISTS verification_runs (
-        run_id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        verdict TEXT NOT NULL,
-        command TEXT NOT NULL DEFAULT '',
-        commit_oid TEXT,
-        branch_name TEXT,
-        artifact_ref TEXT NOT NULL DEFAULT '',
-        output_excerpt TEXT NOT NULL DEFAULT '',
-        conclusion TEXT NOT NULL DEFAULT '',
-        is_counterexample INTEGER NOT NULL DEFAULT 0,
-        related_decision_id TEXT,
-        resolved_by_run_id TEXT,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_runs_ws ON verification_runs(workspace_id, created_at);
-    `);
-
+    ensureV5CoreTables(this.db);
     this.db
       .prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run('schema_version', String(SCHEMA_VERSION));
     this.db
       .prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run('evaluator_version', EVALUATOR_VERSION);
-  }
-
-  /**
-   * Smoothly migrates legacy v1–v3 databases into schema v4:
-   * - Preserves real project workspaces, snapshots, snapshot blobs, and tasks.
-   * - Drops synthetic_p1 toy workspaces, revoked zombie rows, and obsolete P1/P2b ceremony tables.
-   */
-  private migrateLegacyToV4(): void {
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      this.withImmediateTx(() => {
-        const wsCols = this.getTableColumns('workspaces');
-        const hasKind = wsCols.has('workspace_kind');
-        const hasRevoked = wsCols.has('revoked');
-
-        const legacyRows = this.db.prepare('SELECT * FROM workspaces').all() as Record<string, unknown>[];
-        const keepRows = legacyRows.filter((r) => {
-          if (hasRevoked && Number(r.revoked) === 1) return false;
-          if (hasKind && String(r.workspace_kind) === 'synthetic_p1') return false;
-          return typeof r.real_root_path === 'string' && r.real_root_path.length > 0;
-        });
-        const keptIds = new Set(keepRows.map((r) => String(r.workspace_id)));
-
-        // Capture legacy project_tasks before dropping obsolete tables
-        const legacyTasks: Record<string, unknown>[] = this.tableExists('project_tasks')
-          ? (this.db.prepare('SELECT * FROM project_tasks').all() as Record<string, unknown>[])
-          : [];
-
-        // Rebuild workspaces table in clean v4 shape
-        this.db.exec('DROP TABLE IF EXISTS workspaces_v4_tmp');
-        this.db.exec(`
-          CREATE TABLE workspaces_v4_tmp (
-            workspace_id TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            root_path TEXT NOT NULL,
-            real_root_path TEXT NOT NULL,
-            auth_generation INTEGER NOT NULL DEFAULT 1,
-            pinned INTEGER NOT NULL DEFAULT 0,
-            paused INTEGER NOT NULL DEFAULT 0,
-            notifications_enabled INTEGER NOT NULL DEFAULT 1,
-            poll_interval_ms INTEGER,
-            project_scope_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            last_signal_at TEXT,
-            last_success_check_at TEXT,
-            last_snapshot_at TEXT,
-            last_check_state TEXT NOT NULL DEFAULT 'idle',
-            last_check_reason TEXT,
-            last_worktree_json TEXT
-          )
-        `);
-
-        const insertWs = this.db.prepare(`
-          INSERT INTO workspaces_v4_tmp (
-            workspace_id, label, root_path, real_root_path, auth_generation, pinned, paused,
-            notifications_enabled, poll_interval_ms, project_scope_json, created_at, updated_at,
-            last_signal_at, last_success_check_at, last_snapshot_at, last_check_state, last_check_reason, last_worktree_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-
-        for (const r of keepRows) {
-          const scope = normalizeScopeJson(r.project_scope_json);
-          insertWs.run(
-            String(r.workspace_id),
-            String(r.label ?? 'Project'),
-            String(r.root_path),
-            String(r.real_root_path),
-            Number(r.auth_generation ?? 1),
-            wsCols.has('pinned') ? Number(r.pinned ?? 0) : 0,
-            Number(r.paused ?? 0),
-            Number(r.notifications_enabled ?? 1),
-            r.poll_interval_ms == null ? null : Number(r.poll_interval_ms),
-            JSON.stringify(scope),
-            String(r.created_at ?? nowIso()),
-            String(r.updated_at ?? nowIso()),
-            (r.last_signal_at as string | null) ?? null,
-            (r.last_success_check_at as string | null) ?? null,
-            (r.last_snapshot_at as string | null) ?? (r.last_review_at as string | null) ?? null,
-            String(r.last_check_state ?? 'idle'),
-            (r.last_check_reason as string | null) ?? null,
-            (r.last_worktree_json as string | null) ?? null,
-          );
-        }
-
-        this.db.exec('DROP TABLE workspaces');
-        this.db.exec('ALTER TABLE workspaces_v4_tmp RENAME TO workspaces');
-
-        // Replace legacy P1 `decisions` table if it has the old schema
-        if (this.tableExists('decisions')) {
-          const decCols = this.getTableColumns('decisions');
-          if (!decCols.has('decision_id')) {
-            this.db.exec('DROP TABLE decisions');
-          }
-        }
-
-        // Replace legacy `collection_checks` if it has old columns
-        if (this.tableExists('collection_checks')) {
-          const chkCols = this.getTableColumns('collection_checks');
-          if (!chkCols.has('snapshot_id')) {
-            this.db.exec('DROP TABLE collection_checks');
-          }
-        }
-
-        // Prune orphaned rows in project_snapshots / project_snapshot_blobs
-        if (this.tableExists('project_snapshots')) {
-          if (keptIds.size === 0) {
-            this.db.exec('DELETE FROM project_snapshots');
-          } else {
-            const rows = this.db.prepare('SELECT DISTINCT workspace_id FROM project_snapshots').all() as { workspace_id: string }[];
-            const del = this.db.prepare('DELETE FROM project_snapshots WHERE workspace_id = ?');
-            for (const row of rows) {
-              if (!keptIds.has(row.workspace_id)) del.run(row.workspace_id);
-            }
-          }
-        }
-        if (this.tableExists('project_snapshot_blobs')) {
-          if (keptIds.size === 0) {
-            this.db.exec('DELETE FROM project_snapshot_blobs');
-          } else {
-            const rows = this.db.prepare('SELECT DISTINCT workspace_id FROM project_snapshot_blobs').all() as { workspace_id: string }[];
-            const del = this.db.prepare('DELETE FROM project_snapshot_blobs WHERE workspace_id = ?');
-            for (const row of rows) {
-              if (!keptIds.has(row.workspace_id)) del.run(row.workspace_id);
-            }
-          }
-        }
-
-        // Create tasks table and migrate surviving legacy project_tasks
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS tasks (
-            task_id TEXT PRIMARY KEY,
-            workspace_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'open',
-            priority TEXT NOT NULL DEFAULT 'normal',
-            branch_name TEXT,
-            commit_oid TEXT,
-            source_file TEXT,
-            source_line INTEGER,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-          )
-        `);
-        const insTask = this.db.prepare(`
-          INSERT OR IGNORE INTO tasks (
-            task_id, workspace_id, title, description, status, priority,
-            branch_name, commit_oid, source_file, source_line, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'normal', NULL, NULL, NULL, NULL, ?, ?)
-        `);
-        for (const t of legacyTasks) {
-          const wsId = String(t.workspace_id ?? '');
-          if (!keptIds.has(wsId)) continue;
-          const oldStatus = String(t.status ?? 'active');
-          const status: TaskStatus =
-            Number(t.archived ?? 0) === 1
-              ? 'archived'
-              : oldStatus === 'accepted' || oldStatus === 'accepted_limited'
-                ? 'done'
-                : oldStatus === 'paused'
-                  ? 'blocked'
-                  : 'in_progress';
-          insTask.run(
-            String(t.task_id ?? `task-${randomUUID().slice(0, 8)}`),
-            wsId,
-            String(t.title ?? 'Migrated task'),
-            String(t.delivery_goal ?? ''),
-            status,
-            String(t.created_at ?? nowIso()),
-            String(t.updated_at ?? nowIso()),
-          );
-        }
-
-        for (const tbl of LEGACY_OBSOLETE_TABLES) {
-          this.db.exec(`DROP TABLE IF EXISTS ${tbl}`);
-        }
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON;');
-    }
+    this.withImmediateTx(() => {
+      repairDanglingRunLinksOnDb(this.db);
+    });
   }
 
   getSqliteInfo(): { sqliteVersion: string; journalMode: string; dbSizeBytes: number | null } {
@@ -1095,6 +642,23 @@ export class TraceDeskStore {
     return [...set].sort();
   }
 
+  /**
+   * Returns linked files across active AND pending-review decisions so reconciler
+   * fingerprints stay stable when a decision transitions from `active` to `needs_revisit`.
+   */
+  getMonitoredDecisionLinkedFiles(workspaceId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT linked_files_json FROM decisions WHERE workspace_id = ? AND status IN ('active', 'needs_revisit')")
+      .all(workspaceId) as { linked_files_json: string }[];
+    const set = new Set<string>();
+    for (const r of rows) {
+      for (const f of parseJson<string[]>(r.linked_files_json, [])) {
+        set.add(f);
+      }
+    }
+    return [...set].sort();
+  }
+
   applyProjectReconcileRead(
     workspaceId: string,
     expectedAuthGeneration: number,
@@ -1216,6 +780,9 @@ export class TraceDeskStore {
         SET status = 'needs_revisit',
             revisit_reason = ?,
             revisit_snapshot_id = ?,
+            revisit_baseline_snapshot_ids_json = ?,
+            revisit_baseline_digests_json = ?,
+            revisit_trigger_digests_json = ?,
             changed_linked_files_json = ?,
             updated_at = ?
         WHERE decision_id = ?
@@ -1225,18 +792,30 @@ export class TraceDeskStore {
         const linkedFiles = parseJson<string[]>(row.linked_files_json, []);
         if (linkedFiles.length === 0) continue;
         const baseline = parseJson<Record<string, string | null>>(row.baseline_digests_json, {});
+        const baselineSnapIds = parseJson<Record<string, number | null>>(row.baseline_snapshot_ids_json, {});
         const changed: string[] = [];
+        const revisitBaselineSnapIds: Record<string, number | null> = {};
+        const revisitBaselineDigests: Record<string, string | null> = {};
+        const revisitTriggerDigests: Record<string, string | null> = {};
         for (const rel of linkedFiles) {
           if (!(rel in mergedDigests)) continue;
           const prevHash = baseline[rel] ?? null;
           const curHash = mergedDigests[rel] ?? null;
-          if (prevHash !== curHash) changed.push(rel);
+          if (prevHash !== curHash) {
+            changed.push(rel);
+            revisitBaselineSnapIds[rel] = baselineSnapIds[rel] ?? null;
+            revisitBaselineDigests[rel] = prevHash;
+            revisitTriggerDigests[rel] = curHash;
+          }
         }
         if (changed.length > 0) {
           const snapLabel = currentSnap ? `（快照 #${currentSnap.id}）` : '';
           flagDecisionStmt.run(
             `关联文件已变更：${changed.join(', ')}${snapLabel}`,
             currentSnap?.id ?? null,
+            JSON.stringify(revisitBaselineSnapIds),
+            JSON.stringify(revisitBaselineDigests),
+            JSON.stringify(revisitTriggerDigests),
             JSON.stringify(changed),
             now,
             String(row.decision_id),
@@ -1303,17 +882,14 @@ export class TraceDeskStore {
     if (input.compareLive || input.afterSnapshotId === null) {
       const liveDigests: Record<string, string | null> = {};
       const liveBlobs: Record<string, string> = {};
+      const liveFiles: CapturedFileMeta[] = [];
+      // Strictly probe ONLY currently authorized paths; never probe excluded paths to settle status.
       for (const rel of ws.projectScope.allowedPaths) {
-        try {
-          const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, rel, MAX_PROJECT_DOC_BYTES);
-          if (!buf.includes(0)) {
-            liveDigests[rel] = sha256(buf);
-            liveBlobs[rel] = buf.toString('utf8');
-          } else {
-            liveDigests[rel] = null;
-          }
-        } catch {
-          liveDigests[rel] = null;
+        const probed = probeLiveTrackedFile(ws.rootPath, ws.realRootPath, rel);
+        liveFiles.push(probed.meta);
+        liveDigests[rel] = probed.meta.sha256;
+        if (probed.meta.readable && probed.text !== null) {
+          liveBlobs[rel] = probed.text;
         }
       }
       const liveWorktree = ws.projectScope.allowGit ? inspectGitWorktree(ws.realRootPath) : null;
@@ -1323,6 +899,8 @@ export class TraceDeskStore {
         beforeBlobs,
         afterBlobs: liveBlobs,
         liveDigests,
+        liveFiles,
+        liveAllowedPaths: ws.projectScope.allowedPaths,
         liveWorktree,
       });
     }
@@ -1339,6 +917,120 @@ export class TraceDeskStore {
     });
   }
 
+  getDecisionFileReview(input: {
+    workspaceId: string;
+    decisionId: string;
+    relativePath: string;
+  }): DecisionFileReviewView {
+    const ws = this.getWorkspace(input.workspaceId);
+    if (!ws) throw new Error(`workspace_not_found:${input.workspaceId}`);
+    const decRow = this.db
+      .prepare('SELECT * FROM decisions WHERE workspace_id = ? AND decision_id = ?')
+      .get(input.workspaceId, input.decisionId) as Record<string, unknown> | undefined;
+    if (!decRow) throw new Error(`decision_not_found:${input.decisionId}`);
+    const dec = this.mapDecision(decRow);
+    const relPath = normalizeRelativePath(input.relativePath);
+
+    const latestSnap = this.getLatestProjectSnapshot(input.workspaceId);
+    const isRevisitTarget =
+      dec.status === 'needs_revisit' &&
+      (dec.changedLinkedFiles.includes(relPath) || relPath in dec.revisitBaselineDigests);
+
+    const rawBaselineSnapId = isRevisitTarget
+      ? (dec.revisitBaselineSnapshotIds[relPath] ?? dec.baselineSnapshotIds[relPath] ?? null)
+      : (dec.baselineSnapshotIds[relPath] ?? null);
+    const rawTriggerSnapId = isRevisitTarget ? dec.revisitSnapshotId : (latestSnap?.id ?? null);
+
+    const baselineSnap =
+      rawBaselineSnapId !== null ? this.getProjectSnapshotById(input.workspaceId, rawBaselineSnapId) : null;
+    const triggerSnap =
+      rawTriggerSnapId !== null ? this.getProjectSnapshotById(input.workspaceId, rawTriggerSnapId) : null;
+
+    const baselineSha = isRevisitTarget
+      ? (dec.revisitBaselineDigests[relPath] ?? dec.baselineDigests[relPath] ?? baselineSnap?.sourceDigests[relPath] ?? null)
+      : (dec.baselineDigests[relPath] ?? baselineSnap?.sourceDigests[relPath] ?? null);
+    const triggerSha = isRevisitTarget
+      ? (dec.revisitTriggerDigests[relPath] ?? triggerSnap?.sourceDigests[relPath] ?? null)
+      : (triggerSnap?.sourceDigests[relPath] ?? null);
+
+    const retainHistory = ws.projectScope.allowRetainHistory;
+    const baselineBlobs = baselineSnap && retainHistory ? this.getSnapshotBlobs(input.workspaceId, baselineSnap.id) : {};
+    const triggerBlobs = triggerSnap && retainHistory ? this.getSnapshotBlobs(input.workspaceId, triggerSnap.id) : {};
+
+    const baselineTextAvailable = Boolean(baselineSnap && retainHistory && relPath in baselineBlobs);
+    const triggerTextAvailable = Boolean(triggerSnap && retainHistory && relPath in triggerBlobs);
+
+    let currentSha: string | null = null;
+    try {
+      const probed = probeLinkedFilesInScope(ws.rootPath, ws.realRootPath, [relPath])[relPath];
+      currentSha = probed?.readable ? probed.sha256 : null;
+    } catch {
+      currentSha = null;
+    }
+
+    const wt = latestSnap?.worktree ?? ws.lastWorktree;
+    const liveGitDirty = Boolean(
+      ws.projectScope.allowGit && wt?.isGitRepo && wt.dirtyFiles.some((f) => f.path === relPath),
+    );
+
+    const missingSides: Array<'baseline' | 'trigger'> = [];
+    if (!baselineTextAvailable) missingSides.push('baseline');
+    if (!triggerTextAvailable) missingSides.push('trigger');
+
+    const reasons: string[] = [];
+    if (!retainHistory) {
+      reasons.push('该项目已关闭快照正文历史留存，仅保留摘要记录，两侧历史正文均不可用。');
+    } else {
+      if (!baselineTextAvailable) {
+        if (rawBaselineSnapId === null) {
+          reasons.push('决策基线在快照之间采样或关联文件未纳入跟踪快照（仅记录基线摘要），缺少基线侧正文。');
+        } else if (!baselineSnap) {
+          reasons.push(`基线快照 #${rawBaselineSnapId} 已不存在，缺少基线侧正文。`);
+        } else {
+          reasons.push(`基线快照 #${baselineSnap.id} 未保留「${relPath}」的正文副本（仅记录摘要）。`);
+        }
+      }
+      if (!triggerTextAvailable) {
+        if (rawTriggerSnapId === null) {
+          reasons.push('尚未记录触发重审的目标快照，缺少对比侧正文。');
+        } else if (!triggerSnap) {
+          reasons.push(`触发快照 #${rawTriggerSnapId} 已不存在，缺少对比侧正文。`);
+        } else {
+          reasons.push(`触发快照 #${triggerSnap.id} 未保留「${relPath}」的正文副本（仅记录摘要）。`);
+        }
+      }
+    }
+
+    const diff =
+      baselineSnap && triggerSnap
+        ? buildSnapshotDiff({
+            beforeSnapshot: baselineSnap,
+            afterSnapshot: triggerSnap,
+            beforeBlobs: baselineBlobs,
+            afterBlobs: triggerBlobs,
+          })
+        : null;
+
+    return {
+      workspaceId: input.workspaceId,
+      decisionId: dec.decisionId,
+      decisionTitle: dec.title,
+      decisionStatus: dec.status,
+      relativePath: relPath,
+      baselineSnapshotId: baselineSnap?.id ?? null,
+      triggerSnapshotId: triggerSnap?.id ?? null,
+      baselineSha256: baselineSha,
+      triggerSha256: triggerSha,
+      currentSha256: currentSha,
+      baselineTextAvailable,
+      triggerTextAvailable,
+      missingSides,
+      reason: reasons.length > 0 ? reasons.join(' ') : null,
+      diff,
+      liveGitDirty,
+    };
+  }
+
   getProjectSnapshotEvidence(input: {
     workspaceId: string;
     snapshotId: number;
@@ -1353,48 +1045,87 @@ export class TraceDeskStore {
     if (!snap) throw new Error(`snapshot_not_found:${input.snapshotId}`);
 
     const relPath = normalizeRelativePath(input.relativePath);
-    const snapSha = snap.sourceDigests[relPath] ?? null;
+    const snapSha =
+      typeof snap.sourceDigests[relPath] === 'string' && snap.sourceDigests[relPath]!.length > 0
+        ? snap.sourceDigests[relPath]!
+        : null;
+    const isAuthorized = ws.projectScope.allowedPaths.includes(relPath);
 
     let currentSha: string | null = null;
     let liveText: string | null = null;
-    try {
-      const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
-      if (!buf.includes(0)) {
-        currentSha = sha256(buf);
-        liveText = buf.toString('utf8');
+    // Never probe unauthorized / excluded paths on disk.
+    if (isAuthorized) {
+      try {
+        const buf = readBoundedFileInScope(ws.rootPath, ws.realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
+        if (!buf.includes(0)) {
+          currentSha = sha256(buf);
+          liveText = buf.toString('utf8');
+        }
+      } catch {
+        currentSha = null;
       }
-    } catch {
-      currentSha = null;
     }
 
-    const changedSinceSnapshot = snapSha !== null && currentSha !== snapSha;
-    const blobRow = this.db
-      .prepare(
-        'SELECT content_text FROM project_snapshot_blobs WHERE workspace_id = ? AND snapshot_id = ? AND relative_path = ?',
-      )
-      .get(input.workspaceId, input.snapshotId, relPath) as { content_text: string } | undefined;
+    const changedSinceSnapshot = snapSha !== null && currentSha !== null && currentSha !== snapSha;
 
-    if (blobRow) {
-      return {
-        workspaceId: input.workspaceId,
-        snapshotId: snap.id,
-        snapshotCreatedAt: snap.createdAt,
-        relativePath: relPath,
-        locator: input.locator ?? null,
-        lineStart: input.lineStart ?? null,
-        lineEnd: input.lineEnd ?? null,
-        snapshotSha256: snapSha,
-        currentSha256: currentSha,
-        changedSinceSnapshot,
-        sourceKind: 'snapshot_blob',
-        content: blobRow.content_text,
-        warning: changedSinceSnapshot
-          ? '注意：磁盘上的现行文件在快照生成后已发生变化，下方展示的是当时冻结的历史版本。'
-          : null,
-      };
+    // 1. Prefer a verified stored snapshot copy when history retention is permitted.
+    if (ws.projectScope.allowRetainHistory) {
+      const blobRow = this.db
+        .prepare(
+          'SELECT sha256, content_text FROM project_snapshot_blobs WHERE workspace_id = ? AND snapshot_id = ? AND relative_path = ?',
+        )
+        .get(input.workspaceId, input.snapshotId, relPath) as
+        | { sha256: string; content_text: string }
+        | undefined;
+
+      if (blobRow) {
+        const computedBlobSha = sha256(Buffer.from(blobRow.content_text, 'utf8'));
+        const blobMatchesStored = Boolean(blobRow.sha256) && computedBlobSha === blobRow.sha256;
+        const blobMatchesSnap = snapSha === null || computedBlobSha === snapSha;
+        if (blobMatchesStored && blobMatchesSnap) {
+          return {
+            workspaceId: input.workspaceId,
+            snapshotId: snap.id,
+            snapshotCreatedAt: snap.createdAt,
+            relativePath: relPath,
+            locator: input.locator ?? null,
+            lineStart: input.lineStart ?? null,
+            lineEnd: input.lineEnd ?? null,
+            snapshotSha256: snapSha ?? blobRow.sha256,
+            currentSha256: currentSha,
+            changedSinceSnapshot: Boolean(isAuthorized && (snapSha ?? blobRow.sha256) !== currentSha),
+            sourceKind: 'snapshot_blob',
+            unavailableReason: null,
+            content: blobRow.content_text,
+            warning: !isAuthorized
+              ? '注意：该路径当前已移出授权跟踪范围，下方展示的是当时冻结的快照历史正文。'
+              : (snapSha ?? blobRow.sha256) !== currentSha
+                ? '注意：磁盘上的现行文件在快照生成后已发生变化，下方展示的是当时冻结的历史版本。'
+                : null,
+          };
+        }
+        return {
+          workspaceId: input.workspaceId,
+          snapshotId: snap.id,
+          snapshotCreatedAt: snap.createdAt,
+          relativePath: relPath,
+          locator: input.locator ?? null,
+          lineStart: input.lineStart ?? null,
+          lineEnd: input.lineEnd ?? null,
+          snapshotSha256: snapSha,
+          currentSha256: currentSha,
+          changedSinceSnapshot,
+          sourceKind: 'unavailable',
+          unavailableReason: 'blob_integrity_mismatch',
+          content: null,
+          warning: '留存的历史快照正文摘要校验不一致，拒绝展示未经核实的文本。',
+        };
+      }
     }
 
-    if (!changedSinceSnapshot && liveText !== null) {
+    // 2. Mark live text as `live_verified` ONLY if path is still authorized, snapshot digest is non-empty,
+    // and current readable file digest matches snapshot digest byte-for-byte.
+    if (isAuthorized && snapSha !== null && liveText !== null && currentSha === snapSha) {
       return {
         workspaceId: input.workspaceId,
         snapshotId: snap.id,
@@ -1407,9 +1138,27 @@ export class TraceDeskStore {
         currentSha256: currentSha,
         changedSinceSnapshot: false,
         sourceKind: 'live_verified',
+        unavailableReason: null,
         content: liveText,
         warning: null,
       };
+    }
+
+    // 3. Otherwise fail closed with an explicit unavailability reason.
+    let unavailableReason: EvidenceUnavailableReason;
+    let warning: string;
+    if (!isAuthorized) {
+      unavailableReason = 'path_not_authorized';
+      warning = '该路径已移出当前授权跟踪范围（未读取磁盘文件），且无可用的留存历史正文。';
+    } else if (snapSha === null) {
+      unavailableReason = 'missing_snapshot_digest';
+      warning = '该文件在快照生成时缺失、超限或不可读（快照无历史摘要），拒绝将现行文件内容当作历史原件。';
+    } else if (currentSha === null || liveText === null) {
+      unavailableReason = 'live_unreadable';
+      warning = '当前未保留该快照的历史正文，且现行磁盘文件缺失或不可读。';
+    } else {
+      unavailableReason = 'digest_mismatch';
+      warning = '当前未保留该快照的历史正文，且现行磁盘文件摘要与历史快照不一致，拒绝用新文件冒充历史原件。';
     }
 
     return {
@@ -1422,10 +1171,11 @@ export class TraceDeskStore {
       lineEnd: input.lineEnd ?? null,
       snapshotSha256: snapSha,
       currentSha256: currentSha,
-      changedSinceSnapshot,
+      changedSinceSnapshot: snapSha !== null && currentSha !== snapSha,
       sourceKind: 'unavailable',
+      unavailableReason,
       content: null,
-      warning: '当前未保留该快照的历史正文，且磁盘文件已变更或不可读，拒绝用新文件冒充旧快照。',
+      warning,
     };
   }
 
@@ -1618,12 +1368,47 @@ export class TraceDeskStore {
       linkedFiles: parseJson<string[]>(row.linked_files_json, []),
       linkedCommit: (row.linked_commit as string | null) ?? null,
       baselineDigests: parseJson<Record<string, string | null>>(row.baseline_digests_json, {}),
+      baselineSnapshotIds: parseJson<Record<string, number | null>>(row.baseline_snapshot_ids_json, {}),
       revisitReason: (row.revisit_reason as string | null) ?? null,
       revisitSnapshotId: row.revisit_snapshot_id == null ? null : Number(row.revisit_snapshot_id),
+      revisitBaselineSnapshotIds: parseJson<Record<string, number | null>>(
+        row.revisit_baseline_snapshot_ids_json,
+        {},
+      ),
+      revisitBaselineDigests: parseJson<Record<string, string | null>>(row.revisit_baseline_digests_json, {}),
+      revisitTriggerDigests: parseJson<Record<string, string | null>>(row.revisit_trigger_digests_json, {}),
       changedLinkedFiles: parseJson<string[]>(row.changed_linked_files_json, []),
+      lastAcknowledgedAt: (row.last_acknowledged_at as string | null) ?? null,
+      lastAcknowledgementReason: (row.last_acknowledgement_reason as string | null) ?? null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
+  }
+
+  private bindBaselineSnapshots(
+    workspaceId: string,
+    probes: Record<string, LinkedFileProbe>,
+  ): Record<string, number | null> {
+    const latestSnap = this.getLatestProjectSnapshot(workspaceId);
+    const snapCreatedMs = latestSnap ? Date.parse(latestSnap.createdAt) : Number.NaN;
+    const out: Record<string, number | null> = {};
+    for (const [relPath, probe] of Object.entries(probes)) {
+      if (
+        latestSnap &&
+        probe.readable &&
+        probe.sha256 &&
+        relPath in latestSnap.sourceDigests &&
+        latestSnap.sourceDigests[relPath] === probe.sha256 &&
+        probe.mtimeMs !== null &&
+        Number.isFinite(snapCreatedMs) &&
+        Math.floor(probe.mtimeMs) <= snapCreatedMs
+      ) {
+        out[relPath] = latestSnap.id;
+      } else {
+        out[relPath] = null;
+      }
+    }
+    return out;
   }
 
   listDecisions(workspaceId: string): DecisionRecord[] {
@@ -1634,6 +1419,35 @@ export class TraceDeskStore {
       )
       .all(workspaceId) as Record<string, unknown>[];
     return rows.map((r) => this.mapDecision(r));
+  }
+
+  listDecisionAcknowledgements(
+    workspaceId: string,
+    decisionId?: string,
+  ): DecisionAcknowledgementRecord[] {
+    const rows = (
+      decisionId
+        ? this.db
+            .prepare(
+              'SELECT * FROM decision_acknowledgements WHERE workspace_id = ? AND decision_id = ? ORDER BY id DESC',
+            )
+            .all(workspaceId, decisionId)
+        : this.db
+            .prepare('SELECT * FROM decision_acknowledgements WHERE workspace_id = ? ORDER BY id DESC')
+            .all(workspaceId)
+    ) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      workspaceId: String(r.workspace_id),
+      decisionId: String(r.decision_id),
+      action: String(r.action) as DecisionAcknowledgementRecord['action'],
+      reason: String(r.reason ?? ''),
+      previousStatus: String(r.previous_status) as DecisionStatus,
+      newStatus: String(r.new_status) as DecisionStatus,
+      baselineDigests: parseJson<Record<string, string | null>>(r.baseline_digests_json, {}),
+      revisitSnapshotId: r.revisit_snapshot_id == null ? null : Number(r.revisit_snapshot_id),
+      createdAt: String(r.created_at),
+    }));
   }
 
   createDecision(input: {
@@ -1659,8 +1473,14 @@ export class TraceDeskStore {
           .map((p) => normalizeRelativePath(p)),
       ),
     ].sort();
-    const baselineDigests =
-      linkedFiles.length > 0 ? hashLinkedFilesInScope(ws.rootPath, ws.realRootPath, linkedFiles) : {};
+    const probes =
+      linkedFiles.length > 0 ? probeLinkedFilesInScope(ws.rootPath, ws.realRootPath, linkedFiles) : {};
+    const baselineDigests: Record<string, string | null> = {};
+    for (const rel of linkedFiles) {
+      baselineDigests[rel] = probes[rel]?.readable ? probes[rel].sha256 : null;
+    }
+    const baselineSnapshotIds = this.bindBaselineSnapshots(input.workspaceId, probes);
+
     const now = nowIso();
     const decisionId = `dec-${randomUUID().slice(0, 10)}`;
 
@@ -1668,9 +1488,12 @@ export class TraceDeskStore {
       .prepare(
         `INSERT INTO decisions (
           decision_id, workspace_id, title, rationale, alternatives_rejected, constraints,
-          status, linked_files_json, linked_commit, baseline_digests_json,
-          revisit_reason, revisit_snapshot_id, changed_linked_files_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL, NULL, '[]', ?, ?)`,
+          status, linked_files_json, linked_commit, baseline_digests_json, baseline_snapshot_ids_json,
+          revisit_reason, revisit_snapshot_id, revisit_baseline_snapshot_ids_json,
+          revisit_baseline_digests_json, revisit_trigger_digests_json,
+          changed_linked_files_json, last_acknowledged_at, last_acknowledgement_reason,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, NULL, '{}', '{}', '{}', '[]', NULL, NULL, ?, ?)`,
       )
       .run(
         decisionId,
@@ -1682,6 +1505,7 @@ export class TraceDeskStore {
         JSON.stringify(linkedFiles),
         input.linkedCommit?.trim() || null,
         JSON.stringify(baselineDigests),
+        JSON.stringify(baselineSnapshotIds),
         now,
         now,
       );
@@ -1702,68 +1526,242 @@ export class TraceDeskStore {
     linkedFiles?: string[];
     linkedCommit?: string | null;
     reconfirmActive?: boolean;
+    acknowledgementReason?: string | null;
   }): DecisionRecord {
     const ws = this.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`workspace_not_found:${input.workspaceId}`);
-    const existing = this.db
-      .prepare('SELECT * FROM decisions WHERE workspace_id = ? AND decision_id = ?')
-      .get(input.workspaceId, input.decisionId) as Record<string, unknown> | undefined;
-    if (!existing) throw new Error(`decision_not_found:${input.decisionId}`);
-    const cur = this.mapDecision(existing);
 
-    const title = input.title !== undefined ? input.title.trim().slice(0, 200) : cur.title;
-    const rationale = input.rationale !== undefined ? input.rationale.trim().slice(0, 6000) : cur.rationale;
-    if (!title || !rationale) throw new Error('decision_title_and_rationale_required');
+    return this.withImmediateTx(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM decisions WHERE workspace_id = ? AND decision_id = ?')
+        .get(input.workspaceId, input.decisionId) as Record<string, unknown> | undefined;
+      if (!existing) throw new Error(`decision_not_found:${input.decisionId}`);
+      const cur = this.mapDecision(existing);
+      const now = nowIso();
 
-    const linkedFiles =
-      input.linkedFiles !== undefined
-        ? [...new Set(input.linkedFiles.map((p) => p.trim()).filter(Boolean).map((p) => normalizeRelativePath(p)))].sort()
-        : cur.linkedFiles;
+      // Strictly separate explicit reconfirmation from metadata/link edits.
+      if (input.reconfirmActive) {
+        if (
+          input.title !== undefined ||
+          input.rationale !== undefined ||
+          input.alternativesRejected !== undefined ||
+          input.constraints !== undefined ||
+          input.linkedFiles !== undefined ||
+          input.linkedCommit !== undefined
+        ) {
+          throw new Error('separate_metadata_edit_from_reconfirmation');
+        }
+        if (
+          input.acknowledgementReason !== undefined &&
+          input.acknowledgementReason !== null &&
+          !input.acknowledgementReason.trim()
+        ) {
+          throw new Error('acknowledgement_reason_required');
+        }
 
-    let status: DecisionStatus = input.reconfirmActive ? 'active' : (input.status ?? cur.status);
-    let baselineDigests = cur.baselineDigests;
-    let revisitReason = cur.revisitReason;
-    let revisitSnapshotId = cur.revisitSnapshotId;
-    let changedLinkedFiles = cur.changedLinkedFiles;
+        // Only advance baseline and clear review status when all linked evidence is currently readable.
+        const probes =
+          cur.linkedFiles.length > 0
+            ? probeLinkedFilesInScope(ws.rootPath, ws.realRootPath, cur.linkedFiles)
+            : {};
+        const unreadable: string[] = [];
+        const nextBaselineDigests: Record<string, string | null> = {};
+        for (const rel of cur.linkedFiles) {
+          const p = probes[rel];
+          if (!p || !p.readable || !p.sha256) {
+            unreadable.push(`${rel}:${p?.errorCode ?? 'unreadable'}`);
+          } else {
+            nextBaselineDigests[rel] = p.sha256;
+          }
+        }
+        if (unreadable.length > 0) {
+          throw new Error(`reconfirm_evidence_unreadable:${unreadable.join(',')}`);
+        }
 
-    if (input.reconfirmActive || input.linkedFiles !== undefined) {
-      baselineDigests = linkedFiles.length > 0 ? hashLinkedFilesInScope(ws.rootPath, ws.realRootPath, linkedFiles) : {};
-    }
-    if (input.reconfirmActive || status === 'superseded') {
-      revisitReason = null;
-      revisitSnapshotId = null;
-      changedLinkedFiles = [];
-    }
+        const nextBaselineSnapIds = this.bindBaselineSnapshots(input.workspaceId, probes);
+        const ackReason = input.acknowledgementReason?.trim().slice(0, 1000) || '';
 
-    this.db
-      .prepare(
-        `UPDATE decisions
-         SET title = ?, rationale = ?, alternatives_rejected = ?, constraints = ?,
-             status = ?, linked_files_json = ?, linked_commit = ?,
-             baseline_digests_json = ?, revisit_reason = ?, revisit_snapshot_id = ?,
-             changed_linked_files_json = ?, updated_at = ?
-         WHERE workspace_id = ? AND decision_id = ?`,
-      )
-      .run(
-        title,
-        rationale,
-        input.alternativesRejected !== undefined ? input.alternativesRejected.trim().slice(0, 4000) : cur.alternativesRejected,
-        input.constraints !== undefined ? input.constraints.trim().slice(0, 4000) : cur.constraints,
-        status,
-        JSON.stringify(linkedFiles),
-        input.linkedCommit !== undefined ? (input.linkedCommit?.trim() || null) : cur.linkedCommit,
-        JSON.stringify(baselineDigests),
-        revisitReason,
-        revisitSnapshotId,
-        JSON.stringify(changedLinkedFiles),
-        nowIso(),
-        input.workspaceId,
-        input.decisionId,
+        this.db
+          .prepare(
+            `UPDATE decisions
+             SET status = 'active',
+                 baseline_digests_json = ?,
+                 baseline_snapshot_ids_json = ?,
+                 revisit_reason = NULL,
+                 revisit_snapshot_id = NULL,
+                 revisit_baseline_snapshot_ids_json = '{}',
+                 revisit_baseline_digests_json = '{}',
+                 revisit_trigger_digests_json = '{}',
+                 changed_linked_files_json = '[]',
+                 last_acknowledged_at = ?,
+                 last_acknowledgement_reason = ?,
+                 updated_at = ?
+             WHERE workspace_id = ? AND decision_id = ?`,
+          )
+          .run(
+            JSON.stringify(nextBaselineDigests),
+            JSON.stringify(nextBaselineSnapIds),
+            now,
+            ackReason || null,
+            now,
+            input.workspaceId,
+            input.decisionId,
+          );
+
+        this.db
+          .prepare(
+            `INSERT INTO decision_acknowledgements (
+              workspace_id, decision_id, action, reason, previous_status, new_status,
+              baseline_digests_json, revisit_snapshot_id, created_at
+            ) VALUES (?, ?, 'reconfirm', ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(
+            input.workspaceId,
+            input.decisionId,
+            ackReason,
+            cur.status,
+            JSON.stringify(nextBaselineDigests),
+            cur.revisitSnapshotId,
+            now,
+          );
+
+        return this.mapDecision(
+          this.db.prepare('SELECT * FROM decisions WHERE decision_id = ?').get(input.decisionId) as Record<
+            string,
+            unknown
+          >,
+        );
+      }
+
+      const title = input.title !== undefined ? input.title.trim().slice(0, 200) : cur.title;
+      const rationale = input.rationale !== undefined ? input.rationale.trim().slice(0, 6000) : cur.rationale;
+      if (!title || !rationale) throw new Error('decision_title_and_rationale_required');
+
+      if (input.status === 'active' && cur.status === 'needs_revisit') {
+        throw new Error('reconfirm_required_to_clear_revisit');
+      }
+
+      const prevNormalizedFiles = [...new Set(cur.linkedFiles.map((p) => normalizeRelativePath(p)))].sort();
+      const nextLinkedFiles =
+        input.linkedFiles !== undefined
+          ? [...new Set(input.linkedFiles.map((p) => p.trim()).filter(Boolean).map((p) => normalizeRelativePath(p)))].sort()
+          : prevNormalizedFiles;
+
+      const prevSet = new Set(prevNormalizedFiles);
+      const nextSet = new Set(nextLinkedFiles);
+      const addedPaths = nextLinkedFiles.filter((p) => !prevSet.has(p));
+
+      // Preserve each retained path's original baseline digest & snapshot ID untouched.
+      const baselineDigests: Record<string, string | null> = {};
+      const baselineSnapshotIds: Record<string, number | null> = {};
+      for (const rel of nextLinkedFiles) {
+        if (prevSet.has(rel)) {
+          baselineDigests[rel] = rel in cur.baselineDigests ? cur.baselineDigests[rel] : null;
+          baselineSnapshotIds[rel] = rel in cur.baselineSnapshotIds ? cur.baselineSnapshotIds[rel] : null;
+        }
+      }
+      if (addedPaths.length > 0) {
+        const addedProbes = probeLinkedFilesInScope(ws.rootPath, ws.realRootPath, addedPaths);
+        const addedSnapIds = this.bindBaselineSnapshots(input.workspaceId, addedProbes);
+        for (const rel of addedPaths) {
+          baselineDigests[rel] = addedProbes[rel]?.readable ? addedProbes[rel].sha256 : null;
+          baselineSnapshotIds[rel] = addedSnapIds[rel] ?? null;
+        }
+      }
+
+      const status: DecisionStatus = input.status ?? cur.status;
+      let revisitReason = cur.revisitReason;
+      let revisitSnapshotId = cur.revisitSnapshotId;
+      let revisitBaselineSnapshotIds = { ...cur.revisitBaselineSnapshotIds };
+      let revisitBaselineDigests = { ...cur.revisitBaselineDigests };
+      let revisitTriggerDigests = { ...cur.revisitTriggerDigests };
+      let changedLinkedFiles = cur.changedLinkedFiles.filter((p) => nextSet.has(p));
+      let lastAcknowledgedAt = cur.lastAcknowledgedAt;
+      let lastAcknowledgementReason = cur.lastAcknowledgementReason;
+
+      // Explicitly drop removed links from revisit maps so released snapshot refs can be pruned.
+      for (const rel of Object.keys(revisitBaselineSnapshotIds)) {
+        if (!nextSet.has(rel)) delete revisitBaselineSnapshotIds[rel];
+      }
+      for (const rel of Object.keys(revisitBaselineDigests)) {
+        if (!nextSet.has(rel)) delete revisitBaselineDigests[rel];
+      }
+      for (const rel of Object.keys(revisitTriggerDigests)) {
+        if (!nextSet.has(rel)) delete revisitTriggerDigests[rel];
+      }
+
+      if (status === 'superseded') {
+        revisitReason = null;
+        revisitSnapshotId = null;
+        revisitBaselineSnapshotIds = {};
+        revisitBaselineDigests = {};
+        revisitTriggerDigests = {};
+        changedLinkedFiles = [];
+        const ackReason = input.acknowledgementReason?.trim().slice(0, 1000) || '';
+        if (cur.status !== 'superseded' && (ackReason || cur.status === 'needs_revisit')) {
+          lastAcknowledgedAt = now;
+          lastAcknowledgementReason = ackReason || lastAcknowledgementReason;
+          this.db
+            .prepare(
+              `INSERT INTO decision_acknowledgements (
+                workspace_id, decision_id, action, reason, previous_status, new_status,
+                baseline_digests_json, revisit_snapshot_id, created_at
+              ) VALUES (?, ?, 'supersede', ?, ?, 'superseded', ?, ?, ?)`,
+            )
+            .run(
+              input.workspaceId,
+              input.decisionId,
+              ackReason,
+              cur.status,
+              JSON.stringify(baselineDigests),
+              cur.revisitSnapshotId,
+              now,
+            );
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET title = ?, rationale = ?, alternatives_rejected = ?, constraints = ?,
+               status = ?, linked_files_json = ?, linked_commit = ?,
+               baseline_digests_json = ?, baseline_snapshot_ids_json = ?,
+               revisit_reason = ?, revisit_snapshot_id = ?,
+               revisit_baseline_snapshot_ids_json = ?, revisit_baseline_digests_json = ?,
+               revisit_trigger_digests_json = ?, changed_linked_files_json = ?,
+               last_acknowledged_at = ?, last_acknowledgement_reason = ?, updated_at = ?
+           WHERE workspace_id = ? AND decision_id = ?`,
+        )
+        .run(
+          title,
+          rationale,
+          input.alternativesRejected !== undefined ? input.alternativesRejected.trim().slice(0, 4000) : cur.alternativesRejected,
+          input.constraints !== undefined ? input.constraints.trim().slice(0, 4000) : cur.constraints,
+          status,
+          JSON.stringify(nextLinkedFiles),
+          input.linkedCommit !== undefined ? (input.linkedCommit?.trim() || null) : cur.linkedCommit,
+          JSON.stringify(baselineDigests),
+          JSON.stringify(baselineSnapshotIds),
+          revisitReason,
+          revisitSnapshotId,
+          JSON.stringify(revisitBaselineSnapshotIds),
+          JSON.stringify(revisitBaselineDigests),
+          JSON.stringify(revisitTriggerDigests),
+          JSON.stringify(changedLinkedFiles),
+          lastAcknowledgedAt,
+          lastAcknowledgementReason,
+          now,
+          input.workspaceId,
+          input.decisionId,
+        );
+
+      return this.mapDecision(
+        this.db.prepare('SELECT * FROM decisions WHERE decision_id = ?').get(input.decisionId) as Record<
+          string,
+          unknown
+        >,
       );
-
-    return this.mapDecision(
-      this.db.prepare('SELECT * FROM decisions WHERE decision_id = ?').get(input.decisionId) as Record<string, unknown>,
-    );
+    });
   }
 
   deleteDecision(workspaceId: string, decisionId: string): boolean {
@@ -1823,47 +1821,80 @@ export class TraceDeskStore {
     const runId = `run-${randomUUID().slice(0, 10)}`;
     const now = nowIso();
     const isCounterexample = input.isCounterexample ?? input.verdict === 'fail';
+    const resolvedByRunId = input.resolvedByRunId?.trim() || null;
+    const resolvesRunId = input.resolvesRunId?.trim() || null;
 
-    this.db
-      .prepare(
-        `INSERT INTO verification_runs (
-          run_id, workspace_id, title, verdict, command, commit_oid, branch_name,
-          artifact_ref, output_excerpt, conclusion, is_counterexample,
-          related_decision_id, resolved_by_run_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        runId,
-        input.workspaceId,
-        title,
-        input.verdict,
-        (input.command ?? '').trim().slice(0, 1000),
-        input.commitOid?.trim() || null,
-        input.branchName?.trim() || null,
-        (input.artifactRef ?? '').trim().slice(0, 500),
-        (input.outputExcerpt ?? '').trim().slice(0, 8000),
-        (input.conclusion ?? '').trim().slice(0, 4000),
-        isCounterexample ? 1 : 0,
-        input.relatedDecisionId || null,
-        input.resolvedByRunId || null,
-        now,
-      );
+    return this.withImmediateTx(() => {
+      if (resolvedByRunId) {
+        const existingRuns = indexRunsById(this.listRuns(input.workspaceId));
+        const check = validateRunResolutionLink(
+          {
+            runId,
+            workspaceId: input.workspaceId,
+            verdict: input.verdict,
+            resolvedByRunId,
+          },
+          existingRuns,
+        );
+        if (!check.valid) {
+          throw new Error(`invalid_resolution_link:${check.reason}`);
+        }
+      }
 
-    // If this follow-up PASS run resolves a prior failed counterexample, link it WITHOUT altering the original failure.
-    if (input.resolvesRunId && input.verdict === 'pass') {
-      const target = this.db
-        .prepare('SELECT run_id, verdict FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
-        .get(input.workspaceId, input.resolvesRunId) as { run_id: string; verdict: string } | undefined;
-      if (target && target.verdict === 'fail') {
+      if (resolvesRunId) {
+        if (input.verdict !== 'pass') {
+          throw new Error('invalid_resolution_link:target_not_pass');
+        }
+        const failTarget = this.db
+          .prepare('SELECT run_id, workspace_id, verdict FROM verification_runs WHERE run_id = ?')
+          .get(resolvesRunId) as { run_id: string; workspace_id: string; verdict: string } | undefined;
+        if (!failTarget) {
+          throw new Error('invalid_resolution_link:target_missing');
+        }
+        if (failTarget.workspace_id !== input.workspaceId) {
+          throw new Error('invalid_resolution_link:cross_workspace_target');
+        }
+        if (failTarget.verdict !== 'fail') {
+          throw new Error('invalid_resolution_link:non_fail_source');
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO verification_runs (
+            run_id, workspace_id, title, verdict, command, commit_oid, branch_name,
+            artifact_ref, output_excerpt, conclusion, is_counterexample,
+            related_decision_id, resolved_by_run_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          input.workspaceId,
+          title,
+          input.verdict,
+          (input.command ?? '').trim().slice(0, 1000),
+          input.commitOid?.trim() || null,
+          input.branchName?.trim() || null,
+          (input.artifactRef ?? '').trim().slice(0, 500),
+          (input.outputExcerpt ?? '').trim().slice(0, 8000),
+          (input.conclusion ?? '').trim().slice(0, 4000),
+          isCounterexample ? 1 : 0,
+          input.relatedDecisionId || null,
+          resolvedByRunId,
+          now,
+        );
+
+      // If this follow-up PASS run resolves a prior failed counterexample, link it WITHOUT altering the original failure.
+      if (resolvesRunId && input.verdict === 'pass') {
         this.db
           .prepare('UPDATE verification_runs SET resolved_by_run_id = ? WHERE workspace_id = ? AND run_id = ?')
-          .run(runId, input.workspaceId, target.run_id);
+          .run(runId, input.workspaceId, resolvesRunId);
       }
-    }
 
-    return this.mapRun(
-      this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(runId) as Record<string, unknown>,
-    );
+      return this.mapRun(
+        this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(runId) as Record<string, unknown>,
+      );
+    });
   }
 
   /**
@@ -1916,11 +1947,13 @@ export class TraceDeskStore {
   }
 
   /**
-   * Prunes older snapshots for a workspace while ALWAYS keeping the newest `keepLatest`
-   * snapshots and any snapshot currently referenced by a `needs_revisit` decision.
-   * Never touches tasks, decisions, or verification runs.
+   * Prunes older snapshots for a workspace while ALWAYS keeping:
+   * - the newest `keepLatest` snapshots,
+   * - baseline snapshots referenced by `active` decisions, and
+   * - BOTH ends (baseline + triggering snapshot) of pending `needs_revisit` decision comparisons.
+   * Reports how many extra snapshots were retained solely for decision baselines/reviews.
    */
-  pruneSnapshots(workspaceId: string, keepLatest = 20): { deletedCount: number; remainingCount: number } {
+  pruneSnapshots(workspaceId: string, keepLatest = 20): PruneSnapshotsResult {
     const ws = this.getWorkspace(workspaceId);
     if (!ws) throw new Error(`workspace_not_found:${workspaceId}`);
     const keep = Math.max(1, Math.min(200, Math.floor(keepLatest)));
@@ -1930,68 +1963,257 @@ export class TraceDeskStore {
         .prepare('SELECT id FROM project_snapshots WHERE workspace_id = ? ORDER BY id DESC')
         .all(workspaceId) as { id: number }[]
     ).map((r) => Number(r.id));
+    const allIdSet = new Set(allIds);
 
-    const protectedIds = new Set<number>(allIds.slice(0, keep));
-    const revisitRows = this.db
+    const latestWindowIds = new Set<number>(allIds.slice(0, keep));
+    const decisionProtectedIds = new Set<number>();
+
+    const decisionRows = this.db
       .prepare(
-        'SELECT revisit_snapshot_id FROM decisions WHERE workspace_id = ? AND revisit_snapshot_id IS NOT NULL',
+        `SELECT status, baseline_snapshot_ids_json, revisit_snapshot_id, revisit_baseline_snapshot_ids_json
+         FROM decisions
+         WHERE workspace_id = ? AND status IN ('active', 'needs_revisit')`,
       )
-      .all(workspaceId) as { revisit_snapshot_id: number }[];
-    for (const r of revisitRows) protectedIds.add(Number(r.revisit_snapshot_id));
+      .all(workspaceId) as Array<{
+      status: string;
+      baseline_snapshot_ids_json: string;
+      revisit_snapshot_id: number | null;
+      revisit_baseline_snapshot_ids_json: string;
+    }>;
+
+    for (const row of decisionRows) {
+      const baseMap = parseJson<Record<string, number | null>>(row.baseline_snapshot_ids_json, {});
+      for (const id of Object.values(baseMap)) {
+        if (typeof id === 'number' && Number.isInteger(id) && allIdSet.has(id)) {
+          decisionProtectedIds.add(id);
+        }
+      }
+      if (row.status === 'needs_revisit') {
+        if (row.revisit_snapshot_id != null && allIdSet.has(Number(row.revisit_snapshot_id))) {
+          decisionProtectedIds.add(Number(row.revisit_snapshot_id));
+        }
+        const revBaseMap = parseJson<Record<string, number | null>>(row.revisit_baseline_snapshot_ids_json, {});
+        for (const id of Object.values(revBaseMap)) {
+          if (typeof id === 'number' && Number.isInteger(id) && allIdSet.has(id)) {
+            decisionProtectedIds.add(id);
+          }
+        }
+      }
+    }
+
+    const extraProtectedIds = [...decisionProtectedIds]
+      .filter((id) => !latestWindowIds.has(id))
+      .sort((a, b) => a - b);
+    const protectedIds = new Set<number>([...latestWindowIds, ...extraProtectedIds]);
 
     const toDelete = allIds.filter((id) => !protectedIds.has(id));
     if (toDelete.length === 0) {
-      return { deletedCount: 0, remainingCount: allIds.length };
+      return {
+        deletedCount: 0,
+        remainingCount: allIds.length,
+        extraProtectedCount: extraProtectedIds.length,
+        protectedSnapshotIds: extraProtectedIds,
+      };
     }
 
-    this.db.exec('BEGIN');
-    try {
-      const delBlobs = this.db.prepare('DELETE FROM project_snapshot_blobs WHERE snapshot_id = ?');
+    this.withImmediateTx(() => {
+      const delBlobs = this.db.prepare('DELETE FROM project_snapshot_blobs WHERE workspace_id = ? AND snapshot_id = ?');
       const clearCheckRef = this.db.prepare(
         'UPDATE collection_checks SET snapshot_id = NULL WHERE workspace_id = ? AND snapshot_id = ?',
       );
       const delSnap = this.db.prepare('DELETE FROM project_snapshots WHERE workspace_id = ? AND id = ?');
       for (const id of toDelete) {
-        delBlobs.run(id);
+        delBlobs.run(workspaceId, id);
         clearCheckRef.run(workspaceId, id);
         delSnap.run(workspaceId, id);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
 
     try {
       this.db.exec('VACUUM');
     } catch {
       // non-fatal
     }
-    return { deletedCount: toDelete.length, remainingCount: allIds.length - toDelete.length };
+    return {
+      deletedCount: toDelete.length,
+      remainingCount: allIds.length - toDelete.length,
+      extraProtectedCount: extraProtectedIds.length,
+      protectedSnapshotIds: extraProtectedIds,
+    };
   }
 
   /**
-   * Links a historical failed counterexample to a subsequent follow-up pass run
+   * Links a historical failed counterexample to a distinct, existing PASS run in the SAME workspace
    * WITHOUT deleting, hiding, or mutating the original failure evidence.
    */
   markRunResolved(workspaceId: string, runId: string, resolvedByRunId: string | null): VerificationRunRecord {
-    const existing = this.db
-      .prepare('SELECT * FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
-      .get(workspaceId, runId);
-    if (!existing) throw new Error(`run_not_found:${runId}`);
-    this.db
-      .prepare('UPDATE verification_runs SET resolved_by_run_id = ? WHERE workspace_id = ? AND run_id = ?')
-      .run(resolvedByRunId, workspaceId, runId);
-    return this.mapRun(
-      this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(runId) as Record<string, unknown>,
-    );
+    const cleanTarget = resolvedByRunId?.trim() || null;
+    return this.withImmediateTx(() => {
+      const existingRow = this.db
+        .prepare('SELECT * FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
+        .get(workspaceId, runId) as Record<string, unknown> | undefined;
+      if (!existingRow) throw new Error(`run_not_found:${runId}`);
+      const existing = this.mapRun(existingRow);
+
+      if (cleanTarget !== null) {
+        // Query across ALL workspaces so cross-project links get an explicit cross_workspace_target error.
+        const targetRow = this.db
+          .prepare('SELECT run_id, workspace_id, verdict FROM verification_runs WHERE run_id = ?')
+          .get(cleanTarget) as { run_id: string; workspace_id: string; verdict: RunVerdict } | undefined;
+        const lookupMap = new Map<string, Pick<VerificationRunRecord, 'runId' | 'workspaceId' | 'verdict'>>();
+        if (targetRow) {
+          lookupMap.set(targetRow.run_id, {
+            runId: targetRow.run_id,
+            workspaceId: targetRow.workspace_id,
+            verdict: targetRow.verdict,
+          });
+        }
+        const check = validateRunResolutionLink(
+          {
+            runId: existing.runId,
+            workspaceId: existing.workspaceId,
+            verdict: existing.verdict,
+            resolvedByRunId: cleanTarget,
+          },
+          lookupMap,
+        );
+        if (!check.valid) {
+          throw new Error(`invalid_resolution_link:${check.reason}`);
+        }
+      }
+
+      this.db
+        .prepare('UPDATE verification_runs SET resolved_by_run_id = ? WHERE workspace_id = ? AND run_id = ?')
+        .run(cleanTarget, workspaceId, runId);
+      return this.mapRun(
+        this.db.prepare('SELECT * FROM verification_runs WHERE run_id = ?').get(runId) as Record<string, unknown>,
+      );
+    });
   }
 
+  /**
+   * Deletes a verification run and atomically clears all inbound `resolved_by_run_id` references
+   * in the same transaction so linked failures immediately return to unresolved.
+   */
   deleteRun(workspaceId: string, runId: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
-      .run(workspaceId, runId);
-    return Number(res.changes) > 0;
+    return this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          'UPDATE verification_runs SET resolved_by_run_id = NULL WHERE workspace_id = ? AND resolved_by_run_id = ?',
+        )
+        .run(workspaceId, runId);
+      const res = this.db
+        .prepare('DELETE FROM verification_runs WHERE workspace_id = ? AND run_id = ?')
+        .run(workspaceId, runId);
+      return Number(res.changes) > 0;
+    });
+  }
+
+  listRunLinkRepairs(workspaceId: string): RunLinkRepairRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM run_link_repairs WHERE workspace_id = ? ORDER BY id DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      workspaceId: String(r.workspace_id),
+      runId: String(r.run_id),
+      invalidResolvedByRunId: String(r.invalid_resolved_by_run_id),
+      reason: String(r.reason) as RunLinkRepairReason,
+      repairedAt: String(r.repaired_at),
+    }));
+  }
+
+  repairDanglingRunLinks(): number {
+    return this.withImmediateTx(() => repairDanglingRunLinksOnDb(this.db));
+  }
+
+  // ── Read-Only Legacy Evidence Archive & Recovery ────────────────────────────
+
+  listLegacyCandidates(workspaceId: string): LegacyCandidateArchiveRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM legacy_candidates_archive WHERE workspace_id = ? ORDER BY original_updated_at DESC, archive_id ASC',
+      )
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      archiveId: String(r.archive_id),
+      workspaceId: String(r.workspace_id),
+      candidateId: String(r.candidate_id),
+      taskId: (r.task_id as string | null) ?? null,
+      roundLabel: String(r.round_label ?? ''),
+      candidateLabel: String(r.candidate_label ?? ''),
+      revisionLabel: String(r.revision_label ?? ''),
+      ruleVersion: (r.rule_version as string | null) ?? null,
+      baselineCommit: (r.baseline_commit as string | null) ?? null,
+      frozenCodeCommit: (r.frozen_code_commit as string | null) ?? null,
+      workingCopyScope: String(r.working_copy_scope ?? ''),
+      integrationCommit: (r.integration_commit as string | null) ?? null,
+      handoffCommit: (r.handoff_commit as string | null) ?? null,
+      signoffOrArchiveCommit: (r.signoff_or_archive_commit as string | null) ?? null,
+      buildInputs: parseNullableJson<Record<string, unknown>>(r.build_inputs_json),
+      artifacts: parseJson<Array<Record<string, unknown>>>(r.artifacts_json, []),
+      ownerDecision: parseNullableJson<Record<string, unknown>>(r.owner_decision_json),
+      sourceSchemaVersion: Number(r.source_schema_version ?? 3),
+      archivedAt: String(r.archived_at),
+      originalCreatedAt: String(r.original_created_at),
+      originalUpdatedAt: String(r.original_updated_at),
+    }));
+  }
+
+  listLegacyRuns(workspaceId: string): LegacyRunArchiveRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM legacy_runs_archive WHERE workspace_id = ? ORDER BY original_created_at DESC, archive_id ASC',
+      )
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      archiveId: String(r.archive_id),
+      workspaceId: String(r.workspace_id),
+      sourceTable: String(r.source_table),
+      originalRowId: r.original_row_id == null ? null : Number(r.original_row_id),
+      candidateId: (r.candidate_id as string | null) ?? null,
+      candidateLabel: (r.candidate_label as string | null) ?? null,
+      revisionLabel: (r.revision_label as string | null) ?? null,
+      projectNs: String(r.project_ns ?? ''),
+      sourceNs: String(r.source_ns ?? ''),
+      runId: (r.run_id as string | null) ?? null,
+      batchId: (r.batch_id as string | null) ?? null,
+      contentSha256: String(r.content_sha256 ?? ''),
+      loadedArtifacts: parseJson<string[]>(r.loaded_artifacts_json, []),
+      originalVerdict: normalizeLegacyVerdict(r.original_verdict),
+      method: String(r.method ?? ''),
+      forwardedBy: parseJson<string[]>(r.forwarded_by_json, []),
+      importCount: Number(r.import_count ?? 1),
+      worktreeReusePermitted: Number(r.worktree_reuse_permitted) === 1,
+      scopeNote: String(r.scope_note ?? ''),
+      conflictFlag: Number(r.conflict_flag) === 1,
+      conflictDetail: (r.conflict_detail as string | null) ?? null,
+      sourceSchemaVersion: Number(r.source_schema_version ?? 3),
+      archivedAt: String(r.archived_at),
+      originalCreatedAt: String(r.original_created_at),
+      originalUpdatedAt: String(r.original_updated_at),
+    }));
+  }
+
+  getLegacyArchive(workspaceId: string): LegacyArchiveBundle {
+    return {
+      candidates: this.listLegacyCandidates(workspaceId),
+      runs: this.listLegacyRuns(workspaceId),
+    };
+  }
+
+  previewLegacyEvidenceImport(
+    sourceBackupPath: string,
+    sourceManifestPath?: string,
+  ): LegacyEvidenceImportPreview {
+    return previewLegacyEvidenceRecovery(this.db, sourceBackupPath, sourceManifestPath);
+  }
+
+  importMissingLegacyEvidence(
+    sourceBackupPath: string,
+    options: { sourceManifestPath?: string; confirmWorkspaceIds?: string[] } = {},
+  ): LegacyEvidenceImportResult {
+    return importMissingLegacyEvidenceFromBackup(this.db, sourceBackupPath, options);
   }
 
   // ── Dashboard Summaries ─────────────────────────────────────────────────────
@@ -2032,8 +2254,15 @@ export class TraceDeskStore {
       }
 
       const runs = this.listRuns(ws.workspaceId);
-      const unresolvedFailCount = runs.filter((r) => r.verdict === 'fail' && !r.resolvedByRunId).length;
+      const runsById = indexRunsById(runs);
+      const unresolvedFailCount = runs.filter((r) => isUnresolvedFailure(r, runsById)).length;
       const latestRun = runs[0] ?? null;
+
+      const legacyCandidates = this.listLegacyCandidates(ws.workspaceId);
+      const legacyRuns = this.listLegacyRuns(ws.workspaceId);
+      const legacyArchivedFailCount = legacyRuns.filter((r) => r.originalVerdict === 'fail').length;
+      const legacyArchivedBlockedCount = legacyRuns.filter((r) => r.originalVerdict === 'blocked').length;
+      const legacyArchivedUnverifiedCount = legacyRuns.filter((r) => r.originalVerdict === 'unverified').length;
 
       const needsAttention =
         ws.lastCheckState === 'unknown' ||
@@ -2055,6 +2284,11 @@ export class TraceDeskStore {
         unresolvedFailCount,
         totalRunCount: runs.length,
         latestRun,
+        legacyArchivedCandidateCount: legacyCandidates.length,
+        legacyArchivedRunCount: legacyRuns.length,
+        legacyArchivedFailCount,
+        legacyArchivedBlockedCount,
+        legacyArchivedUnverifiedCount,
         needsAttention,
       };
     });
@@ -2099,8 +2333,10 @@ export class TraceDeskStore {
         });
       }
 
-      for (const r of this.listRuns(ws.workspaceId)) {
-        if (r.verdict !== 'fail' || r.resolvedByRunId) continue;
+      const wsRuns = this.listRuns(ws.workspaceId);
+      const wsRunsById = indexRunsById(wsRuns);
+      for (const r of wsRuns) {
+        if (!isUnresolvedFailure(r, wsRunsById)) continue;
         items.push({
           kind: 'unresolved_fail',
           workspaceId: ws.workspaceId,
@@ -2296,7 +2532,9 @@ export class TraceDeskStore {
         }
       }
 
-      for (const r of this.listRuns(ws.workspaceId)) {
+      const wsRuns = this.listRuns(ws.workspaceId);
+      const wsRunsById = indexRunsById(wsRuns);
+      for (const r of wsRuns) {
         const s = scoreFields([
           { text: r.title, weight: 10 },
           { text: r.conclusion, weight: 6 },
@@ -2308,7 +2546,7 @@ export class TraceDeskStore {
           { text: r.verdict, weight: 2 },
         ]);
         if (s > 0) {
-          const unresolvedFail = r.verdict === 'fail' && !r.resolvedByRunId;
+          const unresolvedFail = isUnresolvedFailure(r, wsRunsById);
           scored.push({
             score: s + (unresolvedFail ? 4 : 0),
             hit: {
@@ -2322,6 +2560,71 @@ export class TraceDeskStore {
               snippet: clip(r.conclusion || r.outputExcerpt || r.artifactRef || ''),
               badge: unresolvedFail ? '未解反证 · FAIL' : `验证 · ${r.verdict.toUpperCase()}`,
               severity: unresolvedFail ? 'error' : r.verdict === 'partial' ? 'warn' : 'normal',
+              snapshotId: null,
+              relativePath: null,
+              lineStart: null,
+            },
+          });
+        }
+      }
+
+      for (const c of this.listLegacyCandidates(ws.workspaceId)) {
+        const s = scoreFields([
+          { text: c.candidateLabel, weight: 9 },
+          { text: c.candidateId, weight: 8 },
+          { text: c.revisionLabel, weight: 5 },
+          { text: c.roundLabel, weight: 4 },
+          { text: c.workingCopyScope, weight: 3 },
+        ]);
+        if (s > 0) {
+          scored.push({
+            score: s,
+            hit: {
+              kind: 'legacy_candidate',
+              workspaceId: ws.workspaceId,
+              workspaceLabel: ws.label,
+              targetTab: 'memory',
+              itemId: c.archiveId,
+              title: `${c.candidateLabel || c.candidateId}${c.revisionLabel ? ` · ${c.revisionLabel}` : ''}`,
+              subtitle: `历史归档候选 · ${c.candidateId}`,
+              snippet: clip(`${c.roundLabel} ${c.workingCopyScope}`.trim()),
+              badge: `历史候选 (v${c.sourceSchemaVersion})`,
+              severity: 'normal',
+              snapshotId: null,
+              relativePath: null,
+              lineStart: null,
+            },
+          });
+        }
+      }
+
+      for (const lr of this.listLegacyRuns(ws.workspaceId)) {
+        const s = scoreFields([
+          { text: lr.runId ?? '', weight: 9 },
+          { text: lr.candidateLabel ?? '', weight: 7 },
+          { text: lr.candidateId ?? '', weight: 7 },
+          { text: lr.revisionLabel ?? '', weight: 5 },
+          { text: lr.sourceNs, weight: 5 },
+          { text: lr.batchId ?? '', weight: 5 },
+          { text: lr.originalVerdict, weight: 4 },
+          { text: lr.scopeNote, weight: 4 },
+          { text: lr.conflictDetail ?? '', weight: 4 },
+          { text: lr.contentSha256, weight: 3 },
+        ]);
+        if (s > 0) {
+          scored.push({
+            score: s + (lr.originalVerdict === 'fail' ? 2 : 0),
+            hit: {
+              kind: 'legacy_run',
+              workspaceId: ws.workspaceId,
+              workspaceLabel: ws.label,
+              targetTab: 'memory',
+              itemId: lr.archiveId,
+              title: lr.runId || lr.candidateLabel || lr.archiveId,
+              subtitle: `历史归档 · ${lr.sourceNs}${lr.batchId ? ` · 批次 ${lr.batchId}` : ''}`,
+              snippet: clip(lr.conflictDetail || lr.scopeNote || lr.contentSha256),
+              badge: `历史归档 · ${lr.originalVerdict.toUpperCase()}`,
+              severity: lr.originalVerdict === 'fail' ? 'error' : lr.originalVerdict === 'blocked' || lr.conflictFlag ? 'warn' : 'normal',
               snapshotId: null,
               relativePath: null,
               lineStart: null,
@@ -2441,74 +2744,25 @@ export class TraceDeskStore {
     appVersion: string,
     electronVersion: string | null = null,
   ): { backupPath: string; manifestPath: string; manifest: BackupManifest } {
-    mkdirSync(backupDir, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const baseName = `tracedesk-backup-${stamp}-${randomUUID().slice(0, 6)}`;
-    const partPath = join(backupDir, `${baseName}.sqlite.part`);
-    const backupPath = join(backupDir, `${baseName}.sqlite`);
-    const manifestPath = join(backupDir, `${baseName}.manifest.json`);
-
-    if (existsSync(partPath)) rmSync(partPath, { force: true });
-    this.db.exec(`VACUUM INTO '${escapeSqlString(partPath)}'`);
-
-    const checkDb = new DatabaseSync(partPath, { readOnly: true });
-    let manifest: BackupManifest;
-    try {
-      const integrity = checkDb.prepare('PRAGMA integrity_check').get() as { integrity_check: string };
-      if (integrity.integrity_check !== 'ok') {
-        throw new Error(`backup integrity_check failed: ${integrity.integrity_check}`);
-      }
-      const count = (tbl: string) =>
-        Number((checkDb.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get() as { c: number }).c);
-      const sqliteInfo = this.getSqliteInfo();
-      const verifiedAt = nowIso();
-      const wsCount = count('workspaces');
-      const snapCount = count('project_snapshots');
-      const taskCount = count('tasks');
-      const decCount = count('decisions');
-      const runCount = count('verification_runs');
-      checkDb.close();
-
-      renameSync(partPath, backupPath);
-      const dbSha256 = streamHashAndOptionalCopy(backupPath).sha256;
-
-      manifest = {
-        schemaVersion: SCHEMA_VERSION,
-        evaluatorVersion: EVALUATOR_VERSION,
-        appVersion,
-        electronVersion,
-        nodeVersion: process.versions.node,
-        sqliteVersion: sqliteInfo.sqliteVersion,
-        journalMode: sqliteInfo.journalMode,
-        createdAt: verifiedAt,
-        verifiedAt,
-        backupFile: `${baseName}.sqlite`,
-        dbSha256,
-        workspaceCount: wsCount,
-        snapshotCount: snapCount,
-        taskCount,
-        decisionCount: decCount,
-        runCount,
-        integrityCheck: integrity.integrity_check,
-      };
-      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-    } catch (err) {
-      try { checkDb.close(); } catch { /* ignore */ }
-      rmSync(partPath, { force: true });
-      throw err;
-    }
+    const res = createVerifiedConsistentBackup({
+      sourceDb: this.db,
+      backupDir,
+      filePrefix: 'tracedesk-backup',
+      appVersion,
+      electronVersion,
+    });
 
     this.withImmediateTx(() => {
       const upsert = this.db.prepare(
         'INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       );
-      upsert.run('last_verified_backup_at', manifest.verifiedAt);
-      upsert.run('last_verified_backup_path', backupPath);
-      upsert.run('last_verified_backup_manifest', manifestPath);
-      upsert.run('last_verified_backup_sha256', manifest.dbSha256);
+      upsert.run('last_verified_backup_at', res.manifest.verifiedAt);
+      upsert.run('last_verified_backup_path', res.backupPath);
+      upsert.run('last_verified_backup_manifest', res.manifestPath);
+      upsert.run('last_verified_backup_sha256', res.manifest.dbSha256);
     });
 
-    return { backupPath, manifestPath, manifest };
+    return res;
   }
 
   static listBackups(backupDir: string): BackupListItem[] {
@@ -2538,22 +2792,7 @@ export class TraceDeskStore {
     backupPath: string,
     manifestPath: string,
   ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
-    try {
-      if (!existsSync(backupPath) || !existsSync(manifestPath)) {
-        return { ok: false, reason: 'backup_or_manifest_missing' };
-      }
-      const manifest = readBoundedManifestJson(manifestPath);
-      if (manifest.schemaVersion < 1 || manifest.schemaVersion > SCHEMA_VERSION) {
-        return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
-      }
-      const { sha256: actualSha } = streamHashAndOptionalCopy(backupPath);
-      if (actualSha !== manifest.dbSha256) return { ok: false, reason: 'backup_sha256_mismatch' };
-      const check = verifySqliteSnapshotAllowlistAndIntegrity(backupPath, manifest);
-      if (!check.ok) return check;
-      return { ok: true, manifest };
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
+    return verifyBackupPair(backupPath, manifestPath);
   }
 
   static stageAndVerifyBackup(
@@ -2567,7 +2806,7 @@ export class TraceDeskStore {
         return { ok: false, reason: 'backup_or_manifest_missing' };
       }
       const manifest = readBoundedManifestJson(manifestPath);
-      if (manifest.schemaVersion < 1 || manifest.schemaVersion > SCHEMA_VERSION) {
+      if (!Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion < 1 || manifest.schemaVersion > SCHEMA_VERSION) {
         return { ok: false, reason: `unsupported_schema_version:${manifest.schemaVersion}` };
       }
       const { sha256: actualSha } = streamHashAndOptionalCopy(backupPath, stagedPath);
@@ -2575,7 +2814,7 @@ export class TraceDeskStore {
         rmSync(stagedPath, { force: true });
         return { ok: false, reason: 'backup_sha256_mismatch' };
       }
-      const check = verifySqliteSnapshotAllowlistAndIntegrity(stagedPath, manifest);
+      const check = verifySqliteAllowlistAndIntegrity(stagedPath, manifest.schemaVersion);
       if (!check.ok) {
         rmSync(stagedPath, { force: true });
         return check;
@@ -2594,6 +2833,7 @@ export class TraceDeskStore {
     backupPath: string,
     manifestPath: string,
     preStaged?: StagedVerifiedBackup,
+    options: TraceDeskStoreOptions = {},
   ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
     const ownedStaging = !preStaged;
     let staged: StagedVerifiedBackup | null = preStaged ?? null;
@@ -2608,6 +2848,12 @@ export class TraceDeskStore {
     let hadExisting = false;
     let restoredStore: TraceDeskStore | null = null;
     try {
+      // Run unified preflight & staged conversion on the staged backup BEFORE touching dbPath.
+      prepareDatabaseForCurrentSchema(staged.stagedPath, {
+        ...options,
+        preUpgradeBackupDir: options.preUpgradeBackupDir ?? join(dirname(dbPath), 'pre-upgrade-backups'),
+      });
+
       if (existsSync(dbPath)) {
         copyFileSync(dbPath, preRestoreCopy);
         hadExisting = true;
@@ -2616,7 +2862,7 @@ export class TraceDeskStore {
         if (existsSync(dbPath + suffix)) rmSync(dbPath + suffix, { force: true });
       }
       copyFileSync(staged.stagedPath, dbPath);
-      restoredStore = new TraceDeskStore(dbPath);
+      restoredStore = new TraceDeskStore(dbPath, options);
       restoredStore.close();
       restoredStore = null;
       if (existsSync(preRestoreCopy)) rmSync(preRestoreCopy, { force: true });
@@ -2648,6 +2894,7 @@ export class TraceDeskStore {
     backupPath: string,
     manifestPath: string,
     preStaged?: StagedVerifiedBackup,
+    options: TraceDeskStoreOptions = {},
   ): { ok: true; manifest: BackupManifest } | { ok: false; reason: string } {
     const ownedStaging = !preStaged;
     let staged: StagedVerifiedBackup | null = preStaged ?? null;
@@ -2660,6 +2907,16 @@ export class TraceDeskStore {
     const rollbackCopy = `${this.dbPath}.pre-restore.${Date.now()}`;
     let closedLive = false;
     try {
+      // Run unified preflight & staged conversion on the staged copy BEFORE closing/replacing live DB.
+      const migResult = prepareDatabaseForCurrentSchema(staged.stagedPath, {
+        ...this.storeOptions,
+        ...options,
+        preUpgradeBackupDir:
+          options.preUpgradeBackupDir ??
+          this.storeOptions.preUpgradeBackupDir ??
+          join(dirname(this.dbPath), 'pre-upgrade-backups'),
+      });
+
       this.db.close();
       closedLive = true;
       if (existsSync(this.dbPath)) {
@@ -2672,22 +2929,26 @@ export class TraceDeskStore {
       this.db = this.openDatabase(this.dbPath);
       closedLive = false;
       this.initSchema();
+      this.lastMigrationResult = migResult;
       if (existsSync(rollbackCopy)) rmSync(rollbackCopy, { force: true });
       return { ok: true, manifest: staged.manifest };
     } catch (err) {
-      if (!closedLive) {
+      if (!closedLive && existsSync(rollbackCopy)) {
         try { this.db.close(); } catch { /* ignore */ }
+        closedLive = true;
       }
-      for (const suffix of ['-journal', '-wal', '-shm']) {
-        if (existsSync(this.dbPath + suffix)) {
-          try { rmSync(this.dbPath + suffix, { force: true }); } catch { /* ignore */ }
+      if (closedLive) {
+        for (const suffix of ['-journal', '-wal', '-shm']) {
+          if (existsSync(this.dbPath + suffix)) {
+            try { rmSync(this.dbPath + suffix, { force: true }); } catch { /* ignore */ }
+          }
         }
+        if (existsSync(rollbackCopy)) {
+          try { copyFileSync(rollbackCopy, this.dbPath); } catch { /* ignore */ }
+          try { rmSync(rollbackCopy, { force: true }); } catch { /* ignore */ }
+        }
+        this.db = this.openDatabase(this.dbPath);
       }
-      if (existsSync(rollbackCopy)) {
-        try { copyFileSync(rollbackCopy, this.dbPath); } catch { /* ignore */ }
-        try { rmSync(rollbackCopy, { force: true }); } catch { /* ignore */ }
-      }
-      this.db = this.openDatabase(this.dbPath);
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     } finally {
       if (ownedStaging && staged && existsSync(staged.stagedPath)) {

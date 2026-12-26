@@ -5,18 +5,22 @@ import type {
   BackupManifest,
   BackupStatus,
   CollectionCheck,
+  DecisionFileReviewView,
   DecisionRecord,
   DecisionStatus,
   GitPatchView,
   GlobalDigestOptions,
   GlobalSearchHit,
   HandoffExportOptions,
+  LegacyArchiveBundle,
   ManualDocMapping,
   ProjectEvidenceView,
   ProjectScopePreview,
   ProjectSnapshot,
+  PruneSnapshotsResult,
   ReconcileResult,
   RepoGitOverview,
+  RunLinkRepairRecord,
   RunVerdict,
   SnapshotDiffResult,
   TaskPriority,
@@ -110,7 +114,7 @@ export type WorkerMethodMap = {
   listSnapshots: { params: { workspaceId: string }; result: ProjectSnapshot[] };
   pruneSnapshots: {
     params: { workspaceId: string; keepLatest?: number };
-    result: { deletedCount: number; remainingCount: number };
+    result: PruneSnapshotsResult;
   };
   listChecks: { params: { workspaceId: string }; result: CollectionCheck[] };
   diffSnapshots: {
@@ -121,6 +125,14 @@ export type WorkerMethodMap = {
       compareLive?: boolean;
     };
     result: SnapshotDiffResult;
+  };
+  getDecisionFileReview: {
+    params: {
+      workspaceId: string;
+      decisionId: string;
+      relativePath: string;
+    };
+    result: DecisionFileReviewView;
   };
   getEvidence: {
     params: {
@@ -212,12 +224,15 @@ export type WorkerMethodMap = {
       linkedFiles?: string[];
       linkedCommit?: string | null;
       reconfirmActive?: boolean;
+      acknowledgementReason?: string | null;
     };
     result: DecisionRecord;
   };
   deleteDecision: { params: { workspaceId: string; decisionId: string }; result: { ok: boolean } };
 
   listRuns: { params: { workspaceId: string }; result: VerificationRunRecord[] };
+  listRunLinkRepairs: { params: { workspaceId: string }; result: RunLinkRepairRecord[] };
+  listLegacyArchive: { params: { workspaceId: string }; result: LegacyArchiveBundle };
   createRun: {
     params: {
       workspaceId: string;

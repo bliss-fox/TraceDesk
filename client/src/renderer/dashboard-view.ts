@@ -94,6 +94,7 @@ export function renderDashboardView(
             ${openTasks > 0 ? `<span class="pill gray">未完任务 ${openTasks}</span>` : ''}
             ${s.revisitDecisionCount > 0 ? `<span class="pill amber">待重审决策 ${s.revisitDecisionCount}</span>` : ''}
             ${s.unresolvedFailCount > 0 ? `<span class="pill red">未解反证 ${s.unresolvedFailCount}</span>` : ''}
+            ${s.legacyArchivedFailCount > 0 ? `<span class="pill gray">历史归档失败 ${s.legacyArchivedFailCount}</span>` : ''}
           </div>
 
           <div class="between xs muted">

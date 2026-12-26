@@ -136,7 +136,11 @@ function dispatch<M extends WorkerMethod>(
       store.close();
       store = null;
     }
-    store = new TraceDeskStore(cfg.dbPath);
+    store = new TraceDeskStore(cfg.dbPath, {
+      preUpgradeBackupDir: cfg.backupDir,
+      appVersion: cfg.appVersion,
+      electronVersion: cfg.electronVersion,
+    });
     reconciler = startFreshReconciler(store, cfg);
     return buildReadyPayload(store) as WorkerMethodMap[M]['result'];
   }
@@ -151,16 +155,26 @@ function dispatch<M extends WorkerMethod>(
     const p = params as WorkerMethodMap['restoreBackup']['params'];
     const staged = TraceDeskStore.stageAndVerifyBackup(p.backupPath, p.manifestPath, dirname(initConfig.dbPath));
     if (!staged.ok) return staged as WorkerMethodMap[M]['result'];
+    const preflightOpts = {
+      preUpgradeBackupDir: initConfig.backupDir,
+      appVersion: initConfig.appVersion,
+      electronVersion: initConfig.electronVersion,
+    };
     try {
       if (reconciler) {
         reconciler.closeAll();
         reconciler = null;
       }
       if (store) {
-        const res = store.restoreFromVerifiedBackup(p.backupPath, p.manifestPath, {
-          manifest: staged.manifest,
-          stagedPath: staged.stagedPath,
-        });
+        const res = store.restoreFromVerifiedBackup(
+          p.backupPath,
+          p.manifestPath,
+          {
+            manifest: staged.manifest,
+            stagedPath: staged.stagedPath,
+          },
+          preflightOpts,
+        );
         if (!res.ok) {
           reconciler = startFreshReconciler(store, initConfig);
           return res as WorkerMethodMap[M]['result'];
@@ -170,12 +184,18 @@ function dispatch<M extends WorkerMethod>(
         emitStateChanged('backup_restored');
         return { ok: true, manifest: res.manifest, ready } as WorkerMethodMap[M]['result'];
       }
-      const cold = TraceDeskStore.restoreColdFromVerifiedBackup(initConfig.dbPath, p.backupPath, p.manifestPath, {
-        manifest: staged.manifest,
-        stagedPath: staged.stagedPath,
-      });
+      const cold = TraceDeskStore.restoreColdFromVerifiedBackup(
+        initConfig.dbPath,
+        p.backupPath,
+        p.manifestPath,
+        {
+          manifest: staged.manifest,
+          stagedPath: staged.stagedPath,
+        },
+        preflightOpts,
+      );
       if (!cold.ok) return cold as WorkerMethodMap[M]['result'];
-      store = new TraceDeskStore(initConfig.dbPath);
+      store = new TraceDeskStore(initConfig.dbPath, preflightOpts);
       reconciler = startFreshReconciler(store, initConfig);
       const ready = buildReadyPayload(store);
       emitStateChanged('backup_restored_cold');
@@ -311,6 +331,11 @@ function dispatch<M extends WorkerMethod>(
       return s.diffProjectSnapshots(p) as WorkerMethodMap[M]['result'];
     }
 
+    case 'getDecisionFileReview': {
+      const p = params as WorkerMethodMap['getDecisionFileReview']['params'];
+      return s.getDecisionFileReview(p) as WorkerMethodMap[M]['result'];
+    }
+
     case 'getEvidence': {
       const p = params as WorkerMethodMap['getEvidence']['params'];
       return s.getProjectSnapshotEvidence(p) as WorkerMethodMap[M]['result'];
@@ -419,6 +444,16 @@ function dispatch<M extends WorkerMethod>(
       return s.listRuns(p.workspaceId) as WorkerMethodMap[M]['result'];
     }
 
+    case 'listRunLinkRepairs': {
+      const p = params as WorkerMethodMap['listRunLinkRepairs']['params'];
+      return s.listRunLinkRepairs(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
+    case 'listLegacyArchive': {
+      const p = params as WorkerMethodMap['listLegacyArchive']['params'];
+      return s.getLegacyArchive(p.workspaceId) as WorkerMethodMap[M]['result'];
+    }
+
     case 'createRun': {
       const p = params as WorkerMethodMap['createRun']['params'];
       const created = s.createRun(p);
@@ -476,6 +511,7 @@ function dispatch<M extends WorkerMethod>(
         tasks: s.listTasks(p.workspaceId),
         decisions: s.listDecisions(p.workspaceId),
         runs: s.listRuns(p.workspaceId),
+        legacyArchive: s.getLegacyArchive(p.workspaceId),
         options: p.options,
       });
       return { markdown } as WorkerMethodMap[M]['result'];

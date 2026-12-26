@@ -1,0 +1,44 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with LF line endings
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pinned Node.js 24 patch version
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.20.0'
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install dependencies from lockfile
+        run: npm --prefix client ci
+
+      - name: Typecheck Node and renderer projects
+        run: npm --prefix client run typecheck
+
+      - name: Run all regression test suites
+        run: npm --prefix client test
+
+      - name: Build client
+        run: npm --prefix client run build
+
+      - name: Package Windows executable and portable ZIP
+        run: npm --prefix client run package
+
+      - name: Run isolated packaged desktop smoke test and ZIP manifest check
+        run: npm --prefix client run smoke:packaged
+
+      - name: Check whitespace and diff hygiene
+        run: git diff --check

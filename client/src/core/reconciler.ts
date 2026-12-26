@@ -297,7 +297,7 @@ export class WorkspaceReconciler {
 
     const prevState = ws.lastCheckState;
     const prevReason = ws.lastCheckReason;
-    const extraLinkedFiles = this.store.getActiveDecisionLinkedFiles(workspaceId);
+    const extraLinkedFiles = this.store.getMonitoredDecisionLinkedFiles(workspaceId);
     const outcome = readProjectScopeDoubleCheck(ws.rootPath, ws.realRootPath, ws.projectScope, extraLinkedFiles);
     const result = this.store.applyProjectReconcileRead(workspaceId, gen, via, outcome);
 

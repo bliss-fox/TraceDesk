@@ -1,6 +1,6 @@
 {
   "name": "tracedesk-client",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "TraceDesk local-first personal engineering workbench for Markdown projects, Git worktrees, decisions, and counterexamples",
   "main": "dist/main/index.js",
@@ -8,7 +8,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p tsconfig.renderer.json --noEmit --noUnusedLocals --noUnusedParameters",
     "build": "node scripts/build.mjs",
     "start": "npm run build && electron .",
-    "test": "npm run build && node --test test/core-security.test.mjs test/project-diff.test.mjs test/store-memory.test.mjs test/git-worktrees.test.mjs",
+    "test": "npm run build && node --test test/core-security.test.mjs test/project-diff.test.mjs test/store-memory.test.mjs test/git-worktrees.test.mjs test/renderer-guards.test.mjs",
+    "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "icon": "node scripts/gen-icon.mjs",
     "package": "npm run build && node scripts/gen-icon.mjs && node scripts/package.mjs"
   },

@@ -30,6 +30,7 @@ const api: TraceDeskApi = Object.freeze({
     ipcRenderer.invoke('tracedesk:pruneSnapshots', workspaceId, keepLatest),
   listChecks: (workspaceId) => ipcRenderer.invoke('tracedesk:listChecks', workspaceId),
   diffSnapshots: (input) => ipcRenderer.invoke('tracedesk:diffSnapshots', input),
+  getDecisionFileReview: (input) => ipcRenderer.invoke('tracedesk:getDecisionFileReview', input),
   getEvidence: (input) => ipcRenderer.invoke('tracedesk:getEvidence', input),
   getRepoGitOverview: (workspaceId, commitLimit) =>
     ipcRenderer.invoke('tracedesk:getRepoGitOverview', workspaceId, commitLimit),
@@ -50,6 +51,8 @@ const api: TraceDeskApi = Object.freeze({
   deleteDecision: (workspaceId, decisionId) => ipcRenderer.invoke('tracedesk:deleteDecision', workspaceId, decisionId),
 
   listRuns: (workspaceId) => ipcRenderer.invoke('tracedesk:listRuns', workspaceId),
+  listRunLinkRepairs: (workspaceId) => ipcRenderer.invoke('tracedesk:listRunLinkRepairs', workspaceId),
+  listLegacyArchive: (workspaceId) => ipcRenderer.invoke('tracedesk:listLegacyArchive', workspaceId),
   createRun: (input) => ipcRenderer.invoke('tracedesk:createRun', input),
   updateRun: (input) => ipcRenderer.invoke('tracedesk:updateRun', input),
   markRunResolved: (input) => ipcRenderer.invoke('tracedesk:markRunResolved', input),

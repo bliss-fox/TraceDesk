@@ -8,6 +8,7 @@
     "rootDir": "src/renderer",
     "outDir": "dist/renderer",
     "strict": true,
+    "newLine": "lf",
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "sourceMap": false

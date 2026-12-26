@@ -494,7 +494,9 @@ export function openEvidenceModal(
         <div class="row xs muted mono">
           <span class="pill blue">快照 #${ev.snapshotId}</span>
           <span>${esc(fmtTime(ev.snapshotCreatedAt))}</span>
-          <span>来源：${ev.sourceKind === 'snapshot_blob' ? '冻结快照正文' : ev.sourceKind === 'live_verified' ? '现行文件（摘要一致）' : '不可用'}</span>
+          <span>来源：${ev.sourceKind === 'snapshot_blob' ? '冻结快照正文' : ev.sourceKind === 'live_verified' ? '现行文件（摘要一致）' : '不可用（未核实原件）'}</span>
+          ${ev.snapshotSha256 ? `<span>快照摘要：${esc(ev.snapshotSha256.slice(0, 12))}</span>` : '<span>快照摘要：无</span>'}
+          ${ev.currentSha256 ? `<span>现行摘要：${esc(ev.currentSha256.slice(0, 12))}</span>` : ''}
         </div>
         <div class="row">
           <button id="evCopyPath" type="button" class="btn quiet btn-sm">复制路径</button>

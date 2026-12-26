@@ -189,7 +189,7 @@ export function openGlobalSearchModal(handlers: {
         id="globalSearchInput"
         class="input search-palette-input"
         type="search"
-        placeholder="输入关键词检索所有项目、工程决策、验证反证、任务、文档与标题…"
+        placeholder="输入关键词检索项目、决策、反证、任务、历史归档，以及文档路径/标题/章节名/摘要…"
         autocomplete="off"
         aria-label="跨项目全局检索"
       >
@@ -214,13 +214,13 @@ export function openGlobalSearchModal(handlers: {
   const renderResults = (query: string) => {
     if (currentHits.length === 0) {
       countEl.textContent = query.trim() ? '无匹配结果' : '暂无已接入项目';
-      resultsEl.innerHTML = `<p class="small muted pad-md">${query.trim() ? '没有找到匹配的项目、任务、决策、反证或文档标题。' : '请先点击顶部「+ 添加项目」接入本地目录。'}</p>`;
+      resultsEl.innerHTML = `<p class="small muted pad-md">${query.trim() ? '没有找到匹配的项目、任务、决策、反证、历史归档或文档路径/标题/章节名/摘要。' : '请先点击顶部「+ 添加项目」接入本地目录。'}</p>`;
       return;
     }
 
     countEl.textContent = query.trim()
       ? `找到 ${currentHits.length} 条匹配结果`
-      : `快速导航 · ${currentHits.length} 项（输入关键词可跨项目全文过滤）`;
+      : `快速导航 · ${currentHits.length} 项（文档检索覆盖路径、标题、章节名与摘要）`;
 
     resultsEl.innerHTML = currentHits
       .map((hit, idx) => {
@@ -315,6 +315,9 @@ export function openGlobalSearchModal(handlers: {
     'close',
     () => {
       if (debounceTimer) window.clearTimeout(debounceTimer);
+      reqSeq += 1;
+      currentHits = [];
+      resultsEl.innerHTML = '';
     },
     { once: true },
   );

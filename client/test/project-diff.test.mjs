@@ -419,4 +419,184 @@ describe('Universal Markdown discovery, analysis, line diff & handoff export', (
     assert.match(md, /`feat\/exp`/);
     assert.match(md, /`1234567` feat: initial core/);
   });
+
+  it('G & B fixtures: buildSnapshotDiff separates removed/excluded/unreadable/ambiguous and handoff rejects invalid follow-up links', () => {
+    const emptyWt = {
+      isGitRepo: false,
+      gitAvailable: false,
+      worktreeRoot: null,
+      gitDir: null,
+      head: null,
+      branch: null,
+      detached: false,
+      upstreamRef: null,
+      aheadCount: null,
+      behindCount: null,
+      dirty: false,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      conflictedCount: 0,
+      dirtyFiles: [],
+      dirtyFilesTruncated: false,
+      statusDigest: 'none',
+      error: null,
+    };
+
+    const beforeSnap = {
+      id: 1,
+      workspaceId: 'ws-1',
+      authGeneration: 1,
+      fingerprint: 'fp1',
+      via: 'start',
+      evaluatorVersion: 'v1-universal',
+      createdAt: '2026-01-01T00:00:00Z',
+      worktree: emptyWt,
+      overview: {
+        projectName: 'Fix',
+        analyzedAt: '2026-01-01T00:00:00Z',
+        trackedFiles: [
+          { relativePath: 'oversize.md', exists: true, readable: true, sha256: 'h1', sizeBytes: 524288, errorCode: null, errorMessage: null },
+          { relativePath: 'excluded.md', exists: true, readable: true, sha256: 'h2', sizeBytes: 10, errorCode: null, errorMessage: null },
+          { relativePath: 'deleted.md', exists: true, readable: true, sha256: 'h3', sizeBytes: 10, errorCode: null, errorMessage: null },
+        ],
+        docs: [],
+        checklists: [],
+        mappedSections: [],
+        gaps: [],
+        checklistTotal: 0,
+        checklistDone: 0,
+        hasErrors: false,
+      },
+      sourceDigests: { 'oversize.md': 'h1', 'excluded.md': 'h2', 'deleted.md': 'h3' },
+    };
+
+    const afterSnap = {
+      ...beforeSnap,
+      id: 2,
+      fingerprint: 'fp2',
+      overview: {
+        ...beforeSnap.overview,
+        trackedFiles: [
+          { relativePath: 'oversize.md', exists: true, readable: false, sha256: null, sizeBytes: 524289, errorCode: 'file_too_large', errorMessage: 'file_too_large' },
+          { relativePath: 'deleted.md', exists: false, readable: false, sha256: null, sizeBytes: null, errorCode: 'file_missing', errorMessage: 'missing' },
+        ],
+      },
+      sourceDigests: { 'oversize.md': null, 'deleted.md': null },
+    };
+
+    const diff = buildSnapshotDiff({
+      beforeSnapshot: beforeSnap,
+      afterSnapshot: afterSnap,
+      beforeBlobs: { 'deleted.md': '# gone\n' },
+      afterBlobs: {},
+    });
+    assert.equal(diff.removedCount, 1);
+    assert.equal(diff.unreadableCount, 1);
+    assert.equal(diff.excludedCount, 1);
+    assert.equal(diff.ambiguousCount, 0);
+    assert.equal(diff.files.find((f) => f.relativePath === 'deleted.md').changeType, 'removed');
+    assert.equal(diff.files.find((f) => f.relativePath === 'oversize.md').changeType, 'unreadable');
+    assert.equal(diff.files.find((f) => f.relativePath === 'excluded.md').changeType, 'excluded');
+
+    // Ambiguous legacy snapshot lacking trackedFiles metadata must NOT count as removed
+    const ambiguousAfter = {
+      ...beforeSnap,
+      id: 3,
+      overview: { ...beforeSnap.overview, trackedFiles: [] },
+      sourceDigests: { 'oversize.md': null },
+    };
+    const ambDiff = buildSnapshotDiff({
+      beforeSnapshot: beforeSnap,
+      afterSnapshot: ambiguousAfter,
+      beforeBlobs: {},
+      afterBlobs: {},
+    });
+    assert.equal(ambDiff.removedCount, 0);
+    assert.equal(ambDiff.ambiguousCount, 3);
+
+    // Handoff brief must ignore dangling / non-pass / cross-workspace resolvedByRunId
+    const brief = buildProjectHandoffBrief({
+      workspace: {
+        workspaceId: 'ws-1',
+        label: 'Fix',
+        rootPath: 'E:\\fix',
+        realRootPath: 'E:\\fix',
+        authGeneration: 1,
+        pinned: false,
+        paused: false,
+        notificationsEnabled: true,
+        pollIntervalMs: null,
+        projectScope: { allowedPaths: ['deleted.md'], manualMappings: [], allowGit: false, allowRetainHistory: true },
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+        lastSignalAt: null,
+        lastSuccessCheckAt: null,
+        lastSnapshotAt: null,
+        lastCheckState: 'readable',
+        lastCheckReason: null,
+        lastWorktree: null,
+      },
+      latestSnapshot: afterSnap,
+      recentDiff: diff,
+      commits: [],
+      tasks: [],
+      decisions: [],
+      runs: [
+        {
+          runId: 'r-fail-dangling',
+          workspaceId: 'ws-1',
+          title: 'Dangling ref fail',
+          verdict: 'fail',
+          command: 'npm test',
+          commitOid: null,
+          branchName: null,
+          artifactRef: '',
+          outputExcerpt: '',
+          conclusion: 'Must remain unresolved',
+          isCounterexample: true,
+          relatedDecisionId: null,
+          resolvedByRunId: 'deleted-pass-id',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        {
+          runId: 'r-partial',
+          workspaceId: 'ws-1',
+          title: 'Partial run',
+          verdict: 'partial',
+          command: '',
+          commitOid: null,
+          branchName: null,
+          artifactRef: '',
+          outputExcerpt: '',
+          conclusion: '',
+          isCounterexample: false,
+          relatedDecisionId: null,
+          resolvedByRunId: null,
+          createdAt: '2026-01-02T00:00:00Z',
+        },
+        {
+          runId: 'r-fail-partial',
+          workspaceId: 'ws-1',
+          title: 'Linked to partial',
+          verdict: 'fail',
+          command: '',
+          commitOid: null,
+          branchName: null,
+          artifactRef: '',
+          outputExcerpt: '',
+          conclusion: 'Partial cannot resolve fail',
+          isCounterexample: true,
+          relatedDecisionId: null,
+          resolvedByRunId: 'r-partial',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    assert.match(brief, /移出范围 1/);
+    assert.match(brief, /不可读 1/);
+    assert.match(brief, /Dangling ref fail/);
+    assert.match(brief, /Linked to partial/);
+    assert.doesNotMatch(brief, /已有后续通过验证/);
+  });
 });

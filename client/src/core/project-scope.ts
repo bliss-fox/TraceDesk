@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { extractMarkdownHeadings, parseMarkdownDocument } from './markdown.js';
 import {
@@ -322,6 +322,165 @@ function readSingleApprovedFile(
 }
 
 /**
+ * Probes a single authorized path for live-disk snapshot comparison without conflating
+ * oversized, binary/NUL, symlink/hardlink, or read errors with actual file deletion.
+ */
+export function probeLiveTrackedFile(
+  rootPath: string,
+  realRootPath: string,
+  relPath: string,
+): CapturedProjectFile {
+  try {
+    const buf = readBoundedFileInScope(rootPath, realRootPath, relPath, MAX_PROJECT_DOC_BYTES);
+    if (buf.includes(0)) {
+      return {
+        meta: {
+          relativePath: relPath,
+          exists: true,
+          readable: false,
+          sha256: null,
+          sizeBytes: buf.length,
+          errorCode: 'half_write_or_binary_corrupt',
+          errorMessage: `文件含 NUL 字节，疑似半写或二进制文件：${relPath}`,
+        },
+        text: null,
+      };
+    }
+    return {
+      meta: {
+        relativePath: relPath,
+        exists: true,
+        readable: true,
+        sha256: sha256(buf),
+        sizeBytes: buf.length,
+        errorCode: null,
+        errorMessage: null,
+      },
+      text: buf.toString('utf8'),
+    };
+  } catch (err) {
+    if (err instanceof ScopeSecurityError) {
+      if (err.code === 'root_offline' || err.code === 'root_identity_changed') {
+        throw err;
+      }
+      if (err.code === 'file_missing') {
+        return {
+          meta: {
+            relativePath: relPath,
+            exists: false,
+            readable: false,
+            sha256: null,
+            sizeBytes: null,
+            errorCode: 'file_missing',
+            errorMessage: err.message,
+          },
+          text: null,
+        };
+      }
+      return {
+        meta: {
+          relativePath: relPath,
+          exists: true,
+          readable: false,
+          sha256: null,
+          sizeBytes: null,
+          errorCode: err.code,
+          errorMessage: err.message,
+        },
+        text: null,
+      };
+    }
+    return {
+      meta: {
+        relativePath: relPath,
+        exists: true,
+        readable: false,
+        sha256: null,
+        sizeBytes: null,
+        errorCode: 'read_error',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      },
+      text: null,
+    };
+  }
+}
+
+export type LinkedFileProbe = {
+  relativePath: string;
+  readable: boolean;
+  sha256: string | null;
+  mtimeMs: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
+/**
+ * Safely hashes decision-linked files inside the authorized root while also recording
+ * file mtime and exact readability error codes so baseline snapshot binding and strict
+ * reconfirmation can verify evidence without silent fallbacks.
+ */
+export function probeLinkedFilesInScope(
+  rootPath: string,
+  realRootPath: string,
+  relPaths: string[],
+): Record<string, LinkedFileProbe> {
+  const result: Record<string, LinkedFileProbe> = {};
+  for (const raw of relPaths) {
+    let norm: string;
+    try {
+      norm = normalizeRelativePath(raw);
+    } catch {
+      continue;
+    }
+    try {
+      const { targetReal } = inspectBoundedFileInScope(rootPath, realRootPath, norm, MAX_PROJECT_DOC_BYTES);
+      const buf = readBoundedFileInScope(rootPath, realRootPath, norm, MAX_PROJECT_DOC_BYTES);
+      if (buf.includes(0)) {
+        result[norm] = {
+          relativePath: norm,
+          readable: false,
+          sha256: null,
+          mtimeMs: null,
+          errorCode: 'half_write_or_binary_corrupt',
+          errorMessage: `文件含 NUL 字节，不可作为文本证据：${norm}`,
+        };
+        continue;
+      }
+      const mtimeMs = statSync(targetReal).mtimeMs;
+      result[norm] = {
+        relativePath: norm,
+        readable: true,
+        sha256: sha256(buf),
+        mtimeMs,
+        errorCode: null,
+        errorMessage: null,
+      };
+    } catch (err) {
+      if (err instanceof ScopeSecurityError) {
+        result[norm] = {
+          relativePath: norm,
+          readable: false,
+          sha256: null,
+          mtimeMs: null,
+          errorCode: err.code,
+          errorMessage: err.message,
+        };
+      } else {
+        result[norm] = {
+          relativePath: norm,
+          readable: false,
+          sha256: null,
+          mtimeMs: null,
+          errorCode: 'read_error',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * Safely hashes an arbitrary decision-linked repository file (source code or doc)
  * inside the authorized root so TraceDesk can flag engineering decisions for revisit
  * when linked files change.
@@ -391,7 +550,10 @@ function readProjectOnce(
     )
     .join('\n');
   const mappingSig = JSON.stringify(scopeConfig.manualMappings ?? []);
+  // Only include extra linked files that are NOT already tracked in sourceDigests
+  // so transitioning a tracked-doc decision out of active never creates spurious empty snapshots.
   const linkedSig = Object.entries(linkedFileDigests)
+    .filter(([k]) => !(k in sourceDigests))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}:${v ?? 'missing'}`)
     .join('\n');

@@ -254,9 +254,16 @@ export type DiffHunk = {
   lines: DiffLine[];
 };
 
+export type FileDiffSideStatus = 'readable' | 'missing' | 'excluded' | 'unreadable' | 'ambiguous';
+
+export type FileDiffChangeType = 'added' | 'modified' | 'removed' | 'excluded' | 'unreadable' | 'ambiguous';
+
 export type FileTextDiff = {
   relativePath: string;
-  changeType: 'added' | 'modified' | 'removed';
+  changeType: FileDiffChangeType;
+  beforeStatus?: FileDiffSideStatus;
+  afterStatus?: FileDiffSideStatus;
+  afterErrorCode?: string | null;
   beforeSha256: string | null;
   afterSha256: string | null;
   addedLines: number;
@@ -279,8 +286,19 @@ export type SnapshotDiffResult = {
   addedCount: number;
   modifiedCount: number;
   removedCount: number;
+  excludedCount: number;
+  unreadableCount: number;
+  ambiguousCount: number;
   files: FileTextDiff[];
 };
+
+export type EvidenceUnavailableReason =
+  | 'path_not_authorized'
+  | 'missing_snapshot_digest'
+  | 'digest_mismatch'
+  | 'live_unreadable'
+  | 'history_retention_disabled'
+  | 'blob_integrity_mismatch';
 
 export type ProjectEvidenceView = {
   workspaceId: string;
@@ -294,6 +312,7 @@ export type ProjectEvidenceView = {
   currentSha256: string | null;
   changedSinceSnapshot: boolean;
   sourceKind: 'snapshot_blob' | 'live_verified' | 'unavailable';
+  unavailableReason?: EvidenceUnavailableReason | null;
   content: string | null;
   warning: string | null;
 };
@@ -364,11 +383,56 @@ export type DecisionRecord = {
   linkedFiles: string[];
   linkedCommit: string | null;
   baselineDigests: Record<string, string | null>;
+  baselineSnapshotIds: Record<string, number | null>;
   revisitReason: string | null;
   revisitSnapshotId: number | null;
+  revisitBaselineSnapshotIds: Record<string, number | null>;
+  revisitBaselineDigests: Record<string, string | null>;
+  revisitTriggerDigests: Record<string, string | null>;
   changedLinkedFiles: string[];
+  lastAcknowledgedAt: string | null;
+  lastAcknowledgementReason: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type DecisionAcknowledgementRecord = {
+  id: number;
+  workspaceId: string;
+  decisionId: string;
+  action: 'reconfirm' | 'supersede';
+  reason: string;
+  previousStatus: DecisionStatus;
+  newStatus: DecisionStatus;
+  baselineDigests: Record<string, string | null>;
+  revisitSnapshotId: number | null;
+  createdAt: string;
+};
+
+export type DecisionFileReviewView = {
+  workspaceId: string;
+  decisionId: string;
+  decisionTitle: string;
+  decisionStatus: DecisionStatus;
+  relativePath: string;
+  baselineSnapshotId: number | null;
+  triggerSnapshotId: number | null;
+  baselineSha256: string | null;
+  triggerSha256: string | null;
+  currentSha256: string | null;
+  baselineTextAvailable: boolean;
+  triggerTextAvailable: boolean;
+  missingSides: Array<'baseline' | 'trigger'>;
+  reason: string | null;
+  diff: SnapshotDiffResult | null;
+  liveGitDirty: boolean;
+};
+
+export type PruneSnapshotsResult = {
+  deletedCount: number;
+  remainingCount: number;
+  extraProtectedCount: number;
+  protectedSnapshotIds: number[];
 };
 
 export type RunVerdict = 'pass' | 'fail' | 'partial';
@@ -390,6 +454,115 @@ export type VerificationRunRecord = {
   createdAt: string;
 };
 
+export type RunLinkRepairReason =
+  | 'target_missing'
+  | 'target_not_pass'
+  | 'self_reference'
+  | 'non_fail_source'
+  | 'cross_workspace_target';
+
+export type RunLinkRepairRecord = {
+  id: number;
+  workspaceId: string;
+  runId: string;
+  invalidResolvedByRunId: string;
+  reason: RunLinkRepairReason;
+  repairedAt: string;
+};
+
+export type LegacyVerdict = 'pass' | 'fail' | 'blocked' | 'unverified';
+
+export type LegacyCandidateArchiveRecord = {
+  archiveId: string;
+  workspaceId: string;
+  candidateId: string;
+  taskId: string | null;
+  roundLabel: string;
+  candidateLabel: string;
+  revisionLabel: string;
+  ruleVersion: string | null;
+  baselineCommit: string | null;
+  frozenCodeCommit: string | null;
+  workingCopyScope: string;
+  integrationCommit: string | null;
+  handoffCommit: string | null;
+  signoffOrArchiveCommit: string | null;
+  buildInputs: Record<string, unknown> | null;
+  artifacts: Array<Record<string, unknown>>;
+  ownerDecision: Record<string, unknown> | null;
+  sourceSchemaVersion: number;
+  archivedAt: string;
+  originalCreatedAt: string;
+  originalUpdatedAt: string;
+};
+
+export type LegacyRunArchiveRecord = {
+  archiveId: string;
+  workspaceId: string;
+  sourceTable: string;
+  originalRowId: number | null;
+  candidateId: string | null;
+  candidateLabel: string | null;
+  revisionLabel: string | null;
+  projectNs: string;
+  sourceNs: string;
+  runId: string | null;
+  batchId: string | null;
+  contentSha256: string;
+  loadedArtifacts: string[];
+  originalVerdict: LegacyVerdict;
+  method: string;
+  forwardedBy: string[];
+  importCount: number;
+  worktreeReusePermitted: boolean;
+  scopeNote: string;
+  conflictFlag: boolean;
+  conflictDetail: string | null;
+  sourceSchemaVersion: number;
+  archivedAt: string;
+  originalCreatedAt: string;
+  originalUpdatedAt: string;
+};
+
+export type LegacyArchiveBundle = {
+  candidates: LegacyCandidateArchiveRecord[];
+  runs: LegacyRunArchiveRecord[];
+};
+
+export type LegacyEvidenceImportProjectPreview = {
+  sourceWorkspaceId: string;
+  targetWorkspaceId: string | null;
+  label: string;
+  realRootPath: string;
+  identityConfirmed: boolean;
+  mismatchReason: string | null;
+  missingCandidateCount: number;
+  existingCandidateCount: number;
+  missingRunCount: number;
+  existingRunCount: number;
+};
+
+export type LegacyEvidenceImportPreview = {
+  ok: boolean;
+  reason: string | null;
+  sourceSchemaVersion: number | null;
+  projects: LegacyEvidenceImportProjectPreview[];
+  totalMissingCandidates: number;
+  totalMissingRuns: number;
+  totalExistingCandidates: number;
+  totalExistingRuns: number;
+};
+
+export type LegacyEvidenceImportResult = {
+  ok: boolean;
+  reason: string | null;
+  importedCandidates: number;
+  importedRuns: number;
+  skippedExistingCandidates: number;
+  skippedExistingRuns: number;
+  skippedUnmatchedProjects: number;
+};
+
 export type WorkspaceSummary = {
   workspace: WorkspaceRecord;
   latestSnapshot: ProjectSnapshot | null;
@@ -403,6 +576,11 @@ export type WorkspaceSummary = {
   unresolvedFailCount: number;
   totalRunCount: number;
   latestRun: VerificationRunRecord | null;
+  legacyArchivedCandidateCount: number;
+  legacyArchivedRunCount: number;
+  legacyArchivedFailCount: number;
+  legacyArchivedBlockedCount: number;
+  legacyArchivedUnverifiedCount: number;
   needsAttention: boolean;
 };
 
@@ -437,6 +615,9 @@ export type BackupManifest = {
   taskCount: number;
   decisionCount: number;
   runCount: number;
+  legacyCandidateCount?: number;
+  legacyRunCount?: number;
+  runLinkRepairCount?: number;
   integrityCheck: string;
 };
 
@@ -475,7 +656,14 @@ export type RuntimeHealth = {
   preferences: AppPreferences;
 };
 
-export type GlobalSearchHitKind = 'workspace' | 'decision' | 'run' | 'task' | 'doc';
+export type GlobalSearchHitKind =
+  | 'workspace'
+  | 'decision'
+  | 'run'
+  | 'task'
+  | 'doc'
+  | 'legacy_candidate'
+  | 'legacy_run';
 
 export type GlobalSearchHit = {
   kind: GlobalSearchHitKind;
@@ -575,7 +763,7 @@ export type TraceDeskApi = {
 
   // Snapshots, diffs, evidence, git worktrees & commits
   listSnapshots: (workspaceId: string) => Promise<ProjectSnapshot[]>;
-  pruneSnapshots: (workspaceId: string, keepLatest?: number) => Promise<{ deletedCount: number; remainingCount: number }>;
+  pruneSnapshots: (workspaceId: string, keepLatest?: number) => Promise<PruneSnapshotsResult>;
   listChecks: (workspaceId: string) => Promise<CollectionCheck[]>;
   diffSnapshots: (input: {
     workspaceId: string;
@@ -583,6 +771,11 @@ export type TraceDeskApi = {
     afterSnapshotId: number | null;
     compareLive?: boolean;
   }) => Promise<SnapshotDiffResult>;
+  getDecisionFileReview: (input: {
+    workspaceId: string;
+    decisionId: string;
+    relativePath: string;
+  }) => Promise<DecisionFileReviewView>;
   getEvidence: (input: {
     workspaceId: string;
     snapshotId: number;
@@ -647,11 +840,14 @@ export type TraceDeskApi = {
     linkedFiles?: string[];
     linkedCommit?: string | null;
     reconfirmActive?: boolean;
+    acknowledgementReason?: string | null;
   }) => Promise<DecisionRecord>;
   deleteDecision: (workspaceId: string, decisionId: string) => Promise<{ ok: boolean }>;
 
-  // Verification runs & counterexamples
+  // Verification runs, counterexamples & legacy read-only archive
   listRuns: (workspaceId: string) => Promise<VerificationRunRecord[]>;
+  listRunLinkRepairs: (workspaceId: string) => Promise<RunLinkRepairRecord[]>;
+  listLegacyArchive: (workspaceId: string) => Promise<LegacyArchiveBundle>;
   createRun: (input: {
     workspaceId: string;
     title: string;

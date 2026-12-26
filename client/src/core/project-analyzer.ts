@@ -10,8 +10,10 @@ import type { CapturedProjectFile, ProjectReadBatch } from './project-scope.js';
 import { computeUnifiedLineDiff } from './text-diff.js';
 import type {
   AnalyzedDocSummary,
+  CapturedFileMeta,
   DocChecklistItem,
   EvidenceCitation,
+  FileDiffSideStatus,
   FileTextDiff,
   ManualMappingRole,
   MappedSectionExtract,
@@ -267,8 +269,117 @@ export function analyzeProjectBatch(batch: ProjectReadBatch, projectName: string
   };
 }
 
+type ResolvedSide = {
+  status: FileDiffSideStatus;
+  sha256: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
+function resolveSnapshotSide(
+  snapshot: ProjectSnapshot | null,
+  relPath: string,
+  trackedMap: Map<string, CapturedFileMeta>,
+): ResolvedSide {
+  if (!snapshot) {
+    return { status: 'missing', sha256: null, errorCode: null, errorMessage: null };
+  }
+  const meta = trackedMap.get(relPath);
+  if (meta) {
+    if (meta.readable && meta.sha256) {
+      return { status: 'readable', sha256: meta.sha256, errorCode: null, errorMessage: null };
+    }
+    if (!meta.exists && meta.errorCode === 'file_missing') {
+      return {
+        status: 'missing',
+        sha256: null,
+        errorCode: 'file_missing',
+        errorMessage: meta.errorMessage,
+      };
+    }
+    return {
+      status: 'unreadable',
+      sha256: null,
+      errorCode: meta.errorCode ?? 'read_failure',
+      errorMessage: meta.errorMessage,
+    };
+  }
+
+  const hasScopeMetadata = snapshot.overview.trackedFiles.length > 0;
+  if (relPath in snapshot.sourceDigests) {
+    const sha = snapshot.sourceDigests[relPath] ?? null;
+    if (sha) {
+      return { status: 'readable', sha256: sha, errorCode: null, errorMessage: null };
+    }
+    return {
+      status: 'ambiguous',
+      sha256: null,
+      errorCode: 'missing_read_metadata',
+      errorMessage: null,
+    };
+  }
+  if (hasScopeMetadata) {
+    return { status: 'excluded', sha256: null, errorCode: 'out_of_scope', errorMessage: null };
+  }
+  return {
+    status: 'ambiguous',
+    sha256: null,
+    errorCode: 'missing_scope_metadata',
+    errorMessage: null,
+  };
+}
+
+function resolveLiveSide(
+  relPath: string,
+  liveFilesMap: Map<string, CapturedFileMeta> | null,
+  liveAllowedSet: Set<string> | null,
+  liveDigests: Record<string, string | null>,
+): ResolvedSide {
+  if (liveAllowedSet && !liveAllowedSet.has(relPath)) {
+    return { status: 'excluded', sha256: null, errorCode: 'out_of_scope', errorMessage: null };
+  }
+  if (liveFilesMap) {
+    const meta = liveFilesMap.get(relPath);
+    if (!meta) {
+      return { status: 'excluded', sha256: null, errorCode: 'out_of_scope', errorMessage: null };
+    }
+    if (meta.readable && meta.sha256) {
+      return { status: 'readable', sha256: meta.sha256, errorCode: null, errorMessage: null };
+    }
+    if (!meta.exists && meta.errorCode === 'file_missing') {
+      return {
+        status: 'missing',
+        sha256: null,
+        errorCode: 'file_missing',
+        errorMessage: meta.errorMessage,
+      };
+    }
+    return {
+      status: 'unreadable',
+      sha256: null,
+      errorCode: meta.errorCode ?? 'read_failure',
+      errorMessage: meta.errorMessage,
+    };
+  }
+  if (!(relPath in liveDigests)) {
+    return { status: 'excluded', sha256: null, errorCode: 'out_of_scope', errorMessage: null };
+  }
+  const sha = liveDigests[relPath] ?? null;
+  if (sha) {
+    return { status: 'readable', sha256: sha, errorCode: null, errorMessage: null };
+  }
+  return {
+    status: 'ambiguous',
+    sha256: null,
+    errorCode: 'missing_read_metadata',
+    errorMessage: null,
+  };
+}
+
 /**
  * Computes a complete snapshot-to-snapshot (or snapshot-to-live-disk) line-by-line diff.
+ * Distinguishes confirmed in-scope deletion from scope exclusion, unreadable files, and
+ * ambiguous legacy metadata so non-deletion states never inflate `removedCount`.
  */
 export function buildSnapshotDiff(input: {
   beforeSnapshot: ProjectSnapshot | null;
@@ -276,89 +387,63 @@ export function buildSnapshotDiff(input: {
   beforeBlobs: Record<string, string>;
   afterBlobs: Record<string, string>;
   liveDigests?: Record<string, string | null>;
+  liveFiles?: CapturedFileMeta[];
+  liveAllowedPaths?: string[];
   liveWorktree?: WorktreeIdentity | null;
 }): SnapshotDiffResult {
   const comparingWithLive = input.afterSnapshot === null;
-  const beforeDigests = input.beforeSnapshot?.sourceDigests ?? {};
-  const afterDigests = input.afterSnapshot?.sourceDigests ?? input.liveDigests ?? {};
+  const beforeTrackedMap = new Map(
+    (input.beforeSnapshot?.overview.trackedFiles ?? []).map((m) => [m.relativePath, m]),
+  );
+  const afterTrackedMap = new Map(
+    (input.afterSnapshot?.overview.trackedFiles ?? []).map((m) => [m.relativePath, m]),
+  );
+  const liveFilesMap = input.liveFiles
+    ? new Map(input.liveFiles.map((m) => [m.relativePath, m]))
+    : null;
+  const liveAllowedSet = input.liveAllowedPaths ? new Set(input.liveAllowedPaths) : null;
+  const liveDigests = input.liveDigests ?? {};
 
-  const allPaths = [...new Set([...Object.keys(beforeDigests), ...Object.keys(afterDigests)])].sort();
+  const allPaths = [
+    ...new Set([
+      ...Object.keys(input.beforeSnapshot?.sourceDigests ?? {}),
+      ...beforeTrackedMap.keys(),
+      ...Object.keys(input.afterSnapshot?.sourceDigests ?? {}),
+      ...afterTrackedMap.keys(),
+      ...Object.keys(liveDigests),
+      ...(input.liveFiles?.map((m) => m.relativePath) ?? []),
+    ]),
+  ].sort();
+
   const files: FileTextDiff[] = [];
   let addedCount = 0;
   let modifiedCount = 0;
   let removedCount = 0;
+  let excludedCount = 0;
+  let unreadableCount = 0;
+  let ambiguousCount = 0;
 
   for (const relPath of allPaths) {
-    const beforeSha = beforeDigests[relPath] ?? null;
-    const afterSha = afterDigests[relPath] ?? null;
+    const beforeSide = resolveSnapshotSide(input.beforeSnapshot, relPath, beforeTrackedMap);
+    const afterSide = comparingWithLive
+      ? resolveLiveSide(relPath, liveFilesMap, liveAllowedSet, liveDigests)
+      : resolveSnapshotSide(input.afterSnapshot, relPath, afterTrackedMap);
 
-    if (beforeSha === afterSha) continue;
+    const beforeSha = beforeSide.sha256;
+    const afterSha = afterSide.sha256;
 
-    const beforeText = relPath in input.beforeBlobs ? input.beforeBlobs[relPath] : null;
-    const afterText = relPath in input.afterBlobs ? input.afterBlobs[relPath] : null;
-
-    if (beforeSha === null && afterSha !== null) {
-      addedCount++;
-      if (afterText === null) {
-        files.push({
-          relativePath: relPath,
-          changeType: 'added',
-          beforeSha256: null,
-          afterSha256: afterSha,
-          addedLines: 0,
-          removedLines: 0,
-          truncated: false,
-          note: '未保留历史正文，仅记录新增摘要。',
-          hunks: [],
-        });
-      } else {
-        const diff = computeUnifiedLineDiff('', afterText);
-        files.push({
-          relativePath: relPath,
-          changeType: 'added',
-          beforeSha256: null,
-          afterSha256: afterSha,
-          addedLines: diff.addedLines,
-          removedLines: diff.removedLines,
-          truncated: diff.truncated,
-          note: diff.note,
-          hunks: diff.hunks,
-        });
-      }
-    } else if (beforeSha !== null && afterSha === null) {
-      removedCount++;
-      if (beforeText === null) {
-        files.push({
-          relativePath: relPath,
-          changeType: 'removed',
-          beforeSha256: beforeSha,
-          afterSha256: null,
-          addedLines: 0,
-          removedLines: 0,
-          truncated: false,
-          note: '未保留旧正文，仅记录文件删除。',
-          hunks: [],
-        });
-      } else {
-        const diff = computeUnifiedLineDiff(beforeText, '');
-        files.push({
-          relativePath: relPath,
-          changeType: 'removed',
-          beforeSha256: beforeSha,
-          afterSha256: null,
-          addedLines: diff.addedLines,
-          removedLines: diff.removedLines,
-          truncated: diff.truncated,
-          note: diff.note,
-          hunks: diff.hunks,
-        });
-      }
-    } else {
+    if (beforeSide.status === 'readable' && afterSide.status === 'readable') {
+      if (beforeSha === afterSha) continue;
       modifiedCount++;
+      const beforeText = relPath in input.beforeBlobs ? input.beforeBlobs[relPath] : null;
+      const afterText = relPath in input.afterBlobs ? input.afterBlobs[relPath] : null;
       if (beforeText === null || afterText === null) {
         files.push({
           relativePath: relPath,
           changeType: 'modified',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: null,
           beforeSha256: beforeSha,
           afterSha256: afterSha,
           addedLines: 0,
@@ -375,6 +460,9 @@ export function buildSnapshotDiff(input: {
         files.push({
           relativePath: relPath,
           changeType: 'modified',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: null,
           beforeSha256: beforeSha,
           afterSha256: afterSha,
           addedLines: diff.addedLines,
@@ -384,6 +472,158 @@ export function buildSnapshotDiff(input: {
           hunks: diff.hunks,
         });
       }
+      continue;
+    }
+
+    if (afterSide.status === 'readable') {
+      addedCount++;
+      const afterText = relPath in input.afterBlobs ? input.afterBlobs[relPath] : null;
+      const priorContext =
+        beforeSide.status === 'excluded'
+          ? '此前未纳入跟踪范围，现已可读。'
+          : beforeSide.status === 'unreadable'
+            ? `此前不可读（${beforeSide.errorCode ?? 'read_failure'}），现已可读。`
+            : beforeSide.status === 'ambiguous'
+              ? '此前历史记录缺少读取状态，现已可读。'
+              : null;
+      if (afterText === null) {
+        files.push({
+          relativePath: relPath,
+          changeType: 'added',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: null,
+          beforeSha256: null,
+          afterSha256: afterSha,
+          addedLines: 0,
+          removedLines: 0,
+          truncated: false,
+          note: priorContext ? `${priorContext} 未保留历史正文，仅记录摘要。` : '未保留历史正文，仅记录新增摘要。',
+          hunks: [],
+        });
+      } else {
+        const diff = computeUnifiedLineDiff('', afterText);
+        files.push({
+          relativePath: relPath,
+          changeType: 'added',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: null,
+          beforeSha256: null,
+          afterSha256: afterSha,
+          addedLines: diff.addedLines,
+          removedLines: diff.removedLines,
+          truncated: diff.truncated,
+          note: diff.note ?? priorContext,
+          hunks: diff.hunks,
+        });
+      }
+      continue;
+    }
+
+    // Only confirmed in-scope absence (`afterSide.status === 'missing'`) reports deletion.
+    if (
+      afterSide.status === 'missing' &&
+      (beforeSide.status === 'readable' || beforeSide.status === 'unreadable')
+    ) {
+      removedCount++;
+      const beforeText = relPath in input.beforeBlobs ? input.beforeBlobs[relPath] : null;
+      if (beforeText === null) {
+        files.push({
+          relativePath: relPath,
+          changeType: 'removed',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: afterSide.errorCode,
+          beforeSha256: beforeSha,
+          afterSha256: null,
+          addedLines: 0,
+          removedLines: 0,
+          truncated: false,
+          note: '已在授权跟踪范围内确认文件不存在（未保留旧正文，仅记录删除）。',
+          hunks: [],
+        });
+      } else {
+        const diff = computeUnifiedLineDiff(beforeText, '');
+        files.push({
+          relativePath: relPath,
+          changeType: 'removed',
+          beforeStatus: beforeSide.status,
+          afterStatus: afterSide.status,
+          afterErrorCode: afterSide.errorCode,
+          beforeSha256: beforeSha,
+          afterSha256: null,
+          addedLines: diff.addedLines,
+          removedLines: diff.removedLines,
+          truncated: diff.truncated,
+          note: diff.note,
+          hunks: diff.hunks,
+        });
+      }
+      continue;
+    }
+
+    if (
+      afterSide.status === 'excluded' &&
+      (beforeSide.status === 'readable' || beforeSide.status === 'unreadable')
+    ) {
+      excludedCount++;
+      files.push({
+        relativePath: relPath,
+        changeType: 'excluded',
+        beforeStatus: beforeSide.status,
+        afterStatus: afterSide.status,
+        afterErrorCode: 'out_of_scope',
+        beforeSha256: beforeSha,
+        afterSha256: null,
+        addedLines: 0,
+        removedLines: 0,
+        truncated: false,
+        note: '该文件已移出跟踪范围（未探测磁盘状态，不计为已删除）。',
+        hunks: [],
+      });
+      continue;
+    }
+
+    if (
+      afterSide.status === 'unreadable' &&
+      (beforeSide.status !== 'unreadable' || beforeSide.errorCode !== afterSide.errorCode)
+    ) {
+      unreadableCount++;
+      const detail = afterSide.errorMessage || afterSide.errorCode || 'read_failure';
+      files.push({
+        relativePath: relPath,
+        changeType: 'unreadable',
+        beforeStatus: beforeSide.status,
+        afterStatus: afterSide.status,
+        afterErrorCode: afterSide.errorCode,
+        beforeSha256: beforeSha,
+        afterSha256: null,
+        addedLines: 0,
+        removedLines: 0,
+        truncated: false,
+        note: `当前版本不可读（${detail}），证据缺失，不计为文件删除。`,
+        hunks: [],
+      });
+      continue;
+    }
+
+    if (afterSide.status === 'ambiguous' && beforeSide.status === 'readable') {
+      ambiguousCount++;
+      files.push({
+        relativePath: relPath,
+        changeType: 'ambiguous',
+        beforeStatus: beforeSide.status,
+        afterStatus: afterSide.status,
+        afterErrorCode: afterSide.errorCode,
+        beforeSha256: beforeSha,
+        afterSha256: null,
+        addedLines: 0,
+        removedLines: 0,
+        truncated: false,
+        note: '历史快照缺少范围或读取状态记录，无法确认该文件是已删除、已排除还是读取失败（不计为已删除）。',
+        hunks: [],
+      });
     }
   }
 
@@ -400,6 +640,9 @@ export function buildSnapshotDiff(input: {
     addedCount,
     modifiedCount,
     removedCount,
+    excludedCount,
+    unreadableCount,
+    ambiguousCount,
     files,
   };
 }

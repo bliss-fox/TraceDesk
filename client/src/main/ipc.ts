@@ -321,6 +321,16 @@ export function registerIpcHandlers(options: {
     });
   });
 
+  handle('tracedesk:getDecisionFileReview', (_e, raw: unknown) => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_decision_review_request');
+    const obj = raw as Record<string, unknown>;
+    return worker.call('getDecisionFileReview', {
+      workspaceId: assertWorkspaceId(obj.workspaceId),
+      decisionId: assertBoundedString(obj.decisionId, 'decisionId', 80),
+      relativePath: normalizeRelativePath(assertBoundedString(obj.relativePath, 'relativePath', 260)),
+    });
+  });
+
   handle('tracedesk:getEvidence', (_e, raw: unknown) => {
     if (!raw || typeof raw !== 'object') throw new Error('invalid_evidence_request');
     const obj = raw as Record<string, unknown>;
@@ -489,6 +499,12 @@ export function registerIpcHandlers(options: {
             ? assertBoundedString(obj.linkedCommit, 'linkedCommit', 60)
             : undefined,
       reconfirmActive: Boolean(obj.reconfirmActive),
+      acknowledgementReason:
+        obj.acknowledgementReason === null
+          ? null
+          : typeof obj.acknowledgementReason === 'string'
+            ? assertBoundedString(obj.acknowledgementReason, 'acknowledgementReason', 1000)
+            : undefined,
     });
   });
 
@@ -499,9 +515,17 @@ export function registerIpcHandlers(options: {
     }),
   );
 
-  // Verification Runs
+  // Verification Runs & Legacy Archive
   handle('tracedesk:listRuns', (_e, workspaceId: unknown) =>
     worker.call('listRuns', { workspaceId: assertWorkspaceId(workspaceId) }),
+  );
+
+  handle('tracedesk:listRunLinkRepairs', (_e, workspaceId: unknown) =>
+    worker.call('listRunLinkRepairs', { workspaceId: assertWorkspaceId(workspaceId) }),
+  );
+
+  handle('tracedesk:listLegacyArchive', (_e, workspaceId: unknown) =>
+    worker.call('listLegacyArchive', { workspaceId: assertWorkspaceId(workspaceId) }),
   );
 
   handle('tracedesk:createRun', (_e, raw: unknown) => {

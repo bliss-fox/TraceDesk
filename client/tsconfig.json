@@ -8,6 +8,7 @@
     "rootDir": "src",
     "outDir": "dist",
     "strict": true,
+    "newLine": "lf",
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,

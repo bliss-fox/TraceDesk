@@ -1,6 +1,9 @@
 import type {
   DecisionRecord,
   DecisionStatus,
+  LegacyArchiveBundle,
+  LegacyVerdict,
+  RunLinkRepairRecord,
   RunVerdict,
   TaskPriority,
   TaskRecord,
@@ -17,6 +20,37 @@ import {
   TASK_STATUS_LABELS,
   VERDICT_LABELS,
 } from './shared.js';
+
+const LEGACY_VERDICT_BADGE: Record<LegacyVerdict, [string, string]> = {
+  fail: ['历史失败 (FAIL)', 'red'],
+  blocked: ['历史阻断 (BLOCKED)', 'amber'],
+  unverified: ['历史未验 (UNVERIFIED)', 'gray'],
+  pass: ['历史通过 (PASS)', 'green'],
+};
+
+function resolveValidFollowUpPassInView(
+  run: VerificationRunRecord,
+  runsById: Map<string, VerificationRunRecord>,
+): VerificationRunRecord | null {
+  if (run.verdict !== 'fail' || !run.resolvedByRunId || run.resolvedByRunId === run.runId) {
+    return null;
+  }
+  const target = runsById.get(run.resolvedByRunId);
+  if (!target || target.workspaceId !== run.workspaceId || target.verdict !== 'pass') {
+    return null;
+  }
+  return target;
+}
+
+function normalizePathSetForCompare(paths: string[]): string[] {
+  return [
+    ...new Set(
+      paths
+        .map((p) => p.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, ''))
+        .filter(Boolean),
+    ),
+  ].sort();
+}
 
 export type TasksTabHandlers = {
   onCreateTask: (input: {
@@ -307,9 +341,11 @@ export type MemoryTabHandlers = {
     linkedFiles?: string[];
     linkedCommit?: string | null;
     reconfirmActive?: boolean;
+    acknowledgementReason?: string | null;
   }) => void;
+  onReconfirmDecision: (decisionId: string, title: string) => void;
   onDeleteDecision: (decisionId: string, title: string) => void;
-  onInspectLinkedFileDiff: (relativePath: string) => void;
+  onInspectLinkedFileDiff: (decisionId: string, relativePath: string) => void;
   onCreateRun: (input: {
     title: string;
     verdict: RunVerdict;
@@ -347,13 +383,22 @@ export function renderMemoryTab(
   runs: VerificationRunRecord[],
   filters: MemoryFilterState,
   handlers: MemoryTabHandlers,
+  extras?: {
+    legacyArchive?: LegacyArchiveBundle | null;
+    runLinkRepairs?: RunLinkRepairRecord[];
+  },
 ): void {
   const ws = summary.workspace;
   const wt = summary.latestSnapshot?.worktree ?? ws.lastWorktree;
   const trackedPaths = ws.projectScope.allowedPaths;
   const revisitCount = decisions.filter((d) => d.status === 'needs_revisit').length;
+  const runsById = new Map(runs.map((r) => [r.runId, r]));
   const passRuns = runs.filter((r) => r.verdict === 'pass');
-  const unresolvedFailCount = runs.filter((r) => r.verdict === 'fail' && !r.resolvedByRunId).length;
+  const unresolvedFailCount = runs.filter(
+    (r) => r.verdict === 'fail' && resolveValidFollowUpPassInView(r, runsById) === null,
+  ).length;
+  const legacyArchive = extras?.legacyArchive ?? { candidates: [], runs: [] };
+  const runLinkRepairs = extras?.runLinkRepairs ?? [];
 
   const decFilterButtons: { key: DecisionStatus | 'all'; label: string }[] = [
     { key: 'all', label: `全部 (${decisions.length})` },
@@ -428,6 +473,11 @@ export function renderMemoryTab(
             <div class="small mt-xs"><strong>为什么这样设计：</strong>${esc(d.rationale)}</div>
             ${d.alternativesRejected ? `<div class="small mt-xs"><strong>放弃的替代方案：</strong>${esc(d.alternativesRejected)}</div>` : ''}
             ${d.constraints ? `<div class="small mt-xs"><strong>前提与约束：</strong>${esc(d.constraints)}</div>` : ''}
+            ${
+              d.lastAcknowledgementReason
+                ? `<div class="xs muted mt-xs"><strong>最近确认理由${d.lastAcknowledgedAt ? `（${esc(fmtTime(d.lastAcknowledgedAt))}）` : ''}：</strong>${esc(d.lastAcknowledgementReason)}</div>`
+                : ''
+            }
 
             <div class="row xs mt-xs">
               ${d.linkedFiles
@@ -485,8 +535,9 @@ export function renderMemoryTab(
   const renderRunCards = (rawQuery: string): string => {
     const q = rawQuery.trim().toLowerCase();
     const filtered = runs.filter((r) => {
+      const validFollowUp = resolveValidFollowUpPassInView(r, runsById);
       if (filters.runFilter === 'unresolved_fail') {
-        if (r.verdict !== 'fail' || r.resolvedByRunId) return false;
+        if (r.verdict !== 'fail' || validFollowUp !== null) return false;
       } else if (filters.runFilter !== 'all' && r.verdict !== filters.runFilter) {
         return false;
       }
@@ -508,9 +559,9 @@ export function renderMemoryTab(
         const relatedDec = r.relatedDecisionId
           ? decisions.find((d) => d.decisionId === r.relatedDecisionId)
           : null;
-        const resolvedBy = r.resolvedByRunId ? runs.find((x) => x.runId === r.resolvedByRunId) : null;
+        const resolvedBy = resolveValidFollowUpPassInView(r, runsById);
         return `
-          <div class="item-card ${r.verdict === 'fail' && !r.resolvedByRunId ? 'fail' : ''}" data-run-id="${esc(r.runId)}">
+          <div class="item-card ${r.verdict === 'fail' && !resolvedBy ? 'fail' : ''}" data-run-id="${esc(r.runId)}">
             <div class="between">
               <div class="row">
                 <span class="pill ${vTone}">${esc(vLabel)}</span>
@@ -520,7 +571,7 @@ export function renderMemoryTab(
               </div>
               <div class="row">
                 ${
-                  r.verdict === 'fail' && !r.resolvedByRunId
+                  r.verdict === 'fail' && !resolvedBy
                     ? '<button type="button" class="btn primary btn-sm run-followup-btn">登记后续验证</button>'
                     : ''
                 }
@@ -532,7 +583,7 @@ export function renderMemoryTab(
                         ${passRuns
                           .map(
                             (p) =>
-                              `<option value="${esc(p.runId)}" ${r.resolvedByRunId === p.runId ? 'selected' : ''}>后续通过：${esc(p.title.slice(0, 28))}</option>`,
+                              `<option value="${esc(p.runId)}" ${resolvedBy?.runId === p.runId ? 'selected' : ''}>后续通过：${esc(p.title.slice(0, 28))}</option>`,
                           )
                           .join('')}
                       </select>
@@ -798,7 +849,115 @@ export function renderMemoryTab(
       </details>
 
       <div id="runListContainer" class="stack mt-md"></div>
+      ${
+        runLinkRepairs.length > 0
+          ? `
+            <details class="mt-md">
+              <summary class="link-btn">已自动修复的悬空后续关联记录 (${runLinkRepairs.length})</summary>
+              <div class="stack mt-xs">
+                ${runLinkRepairs
+                  .map(
+                    (rep) =>
+                      `<div class="xs muted mono">运行 ${esc(rep.runId)} 原指向无效目标 ${esc(rep.invalidResolvedByRunId)}（${esc(rep.reason)}），已于 ${esc(fmtTime(rep.repairedAt))} 解除关联并保留原始结论。</div>`,
+                  )
+                  .join('')}
+              </div>
+            </details>
+          `
+          : ''
+      }
     </div>
+
+    ${
+      legacyArchive.candidates.length > 0 || legacyArchive.runs.length > 0
+        ? (() => {
+            const legFails = legacyArchive.runs.filter((r) => r.originalVerdict === 'fail').length;
+            const legBlocked = legacyArchive.runs.filter((r) => r.originalVerdict === 'blocked').length;
+            const legUnverified = legacyArchive.runs.filter((r) => r.originalVerdict === 'unverified').length;
+            return `
+              <div class="panel">
+                <div class="between">
+                  <div>
+                    <h3>历史归档证据（只读档案 · 与本轮未解失败分列）</h3>
+                    <p class="xs muted mt-xs">从旧版数据库迁移保留的只读候选与运行记录，阻断 (BLOCKED) 与未验 (UNVERIFIED) 独立留存，不与本轮未解反证混算。</p>
+                  </div>
+                  <div class="row">
+                    <span class="pill gray">历史候选 ${legacyArchive.candidates.length}</span>
+                    ${legFails > 0 ? `<span class="pill red">历史失败 ${legFails}</span>` : ''}
+                    ${legBlocked > 0 ? `<span class="pill amber">阻断 ${legBlocked}</span>` : ''}
+                    ${legUnverified > 0 ? `<span class="pill gray">未验 ${legUnverified}</span>` : ''}
+                  </div>
+                </div>
+                ${
+                  legacyArchive.candidates.length > 0
+                    ? `
+                      <div class="stack mt-sm">
+                        ${legacyArchive.candidates
+                          .map(
+                            (c) => `
+                              <div class="item-card" data-legacy-id="${esc(c.archiveId)}">
+                                <div class="between">
+                                  <div class="row">
+                                    <span class="pill blue">历史候选 (v${c.sourceSchemaVersion})</span>
+                                    <strong>${esc(c.candidateLabel || c.candidateId)}</strong>
+                                    ${c.revisionLabel ? `<span class="pill gray mono">${esc(c.revisionLabel)}</span>` : ''}
+                                  </div>
+                                  <span class="xs muted mono">${esc(c.candidateId)}</span>
+                                </div>
+                                <div class="row xs muted mt-xs mono">
+                                  ${c.roundLabel ? `<span>轮次：${esc(c.roundLabel)}</span>` : ''}
+                                  ${c.workingCopyScope ? `<span>范围：${esc(c.workingCopyScope)}</span>` : ''}
+                                  ${c.baselineCommit ? `<span>基线：${esc(shortHash(c.baselineCommit))}</span>` : ''}
+                                  <span>原时间：${esc(fmtTime(c.originalUpdatedAt))}</span>
+                                </div>
+                              </div>
+                            `,
+                          )
+                          .join('')}
+                      </div>
+                    `
+                    : ''
+                }
+                ${
+                  legacyArchive.runs.length > 0
+                    ? `
+                      <div class="stack mt-sm">
+                        ${legacyArchive.runs
+                          .map((lr) => {
+                            const [lLabel, lTone] = LEGACY_VERDICT_BADGE[lr.originalVerdict];
+                            return `
+                              <div class="item-card ${lr.originalVerdict === 'fail' ? 'fail' : lr.conflictFlag || lr.originalVerdict === 'blocked' ? 'revisit' : ''}" data-legacy-id="${esc(lr.archiveId)}">
+                                <div class="between">
+                                  <div class="row">
+                                    <span class="pill ${lTone}">${esc(lLabel)}</span>
+                                    ${lr.conflictFlag ? '<span class="pill amber">冲突标记</span>' : ''}
+                                    <strong>${esc(lr.runId || lr.candidateLabel || lr.archiveId)}</strong>
+                                  </div>
+                                  <span class="xs muted mono">schema v${lr.sourceSchemaVersion} · ${esc(lr.sourceTable)}</span>
+                                </div>
+                                <div class="row xs muted mt-xs mono">
+                                  ${lr.candidateLabel || lr.candidateId ? `<span>候选：${esc(lr.candidateLabel || lr.candidateId)}${lr.revisionLabel ? ` (${esc(lr.revisionLabel)})` : ''}</span>` : ''}
+                                  ${lr.sourceNs ? `<span>来源：${esc(lr.sourceNs)}</span>` : ''}
+                                  ${lr.batchId ? `<span>批次：${esc(lr.batchId)}</span>` : ''}
+                                  ${lr.contentSha256 ? `<span>摘要：${esc(shortHash(lr.contentSha256))}</span>` : ''}
+                                  <span>原时间：${esc(fmtTime(lr.originalCreatedAt))}</span>
+                                </div>
+                                ${lr.loadedArtifacts.length > 0 ? `<div class="xs muted mt-xs mono">加载产物：${esc(lr.loadedArtifacts.join(', '))}</div>` : ''}
+                                ${lr.scopeNote ? `<div class="small mt-xs">${esc(lr.scopeNote)}</div>` : ''}
+                                ${lr.conflictDetail ? `<div class="xs text-warn-strong mt-xs">冲突详情：${esc(lr.conflictDetail)}</div>` : ''}
+                              </div>
+                            `;
+                          })
+                          .join('')}
+                      </div>
+                    `
+                    : ''
+                }
+              </div>
+            `;
+          })()
+        : ''
+    }
   `;
 
   const decListEl = container.querySelector('#decisionListContainer') as HTMLElement;
@@ -807,9 +966,10 @@ export function renderMemoryTab(
   const wireDecisionEvents = () => {
     for (const card of decListEl.querySelectorAll<HTMLElement>('[data-dec-id]')) {
       const decisionId = card.dataset.decId!;
+      const decObj = decisions.find((d) => d.decisionId === decisionId);
       const titleText = card.querySelector('strong')?.textContent ?? '';
       card.querySelector('.dec-reconfirm')?.addEventListener('click', () => {
-        handlers.onUpdateDecision({ decisionId, reconfirmActive: true });
+        handlers.onReconfirmDecision(decisionId, titleText);
       });
       card.querySelector('.dec-supersede')?.addEventListener('click', () => {
         handlers.onUpdateDecision({ decisionId, status: 'superseded' });
@@ -835,24 +995,29 @@ export function renderMemoryTab(
         const nextAlt = (card.querySelector('.dec-edit-alt') as HTMLTextAreaElement).value.trim();
         const nextConstraints = (card.querySelector('.dec-edit-constraints') as HTMLTextAreaElement).value.trim();
         const nextCommit = (card.querySelector('.dec-edit-commit') as HTMLInputElement).value.trim() || null;
-        const nextFiles = (card.querySelector('.dec-edit-files') as HTMLInputElement).value
-          .split(/[,;\n]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const nextFiles = normalizePathSetForCompare(
+          (card.querySelector('.dec-edit-files') as HTMLInputElement).value
+            .split(/[,;\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+        const prevFiles = normalizePathSetForCompare(decObj?.linkedFiles ?? []);
+        const filesChanged =
+          nextFiles.length !== prevFiles.length || nextFiles.some((p, i) => p !== prevFiles[i]);
         handlers.onUpdateDecision({
           decisionId,
           title: nextTitle,
           rationale: nextRationale,
           alternativesRejected: nextAlt,
           constraints: nextConstraints,
-          linkedFiles: [...new Set(nextFiles)],
+          ...(filesChanged ? { linkedFiles: nextFiles } : {}),
           linkedCommit: nextCommit,
         });
       });
 
       for (const diffBtn of card.querySelectorAll<HTMLButtonElement>('[data-dec-diff-path]')) {
         diffBtn.addEventListener('click', () => {
-          handlers.onInspectLinkedFileDiff(diffBtn.dataset.decDiffPath!);
+          handlers.onInspectLinkedFileDiff(decisionId, diffBtn.dataset.decDiffPath!);
         });
       }
     }

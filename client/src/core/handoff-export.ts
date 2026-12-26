@@ -1,9 +1,12 @@
+import { indexRunsById, isUnresolvedFailure, resolveValidFollowUpPass } from './run-links.js';
 import type {
   AttentionFeedItem,
   CommitHistoryEntry,
   DecisionRecord,
   GlobalDigestOptions,
   HandoffExportOptions,
+  LegacyArchiveBundle,
+  LegacyVerdict,
   LinkedWorktreeInfo,
   ProjectSnapshot,
   SnapshotDiffResult,
@@ -22,7 +25,15 @@ export type HandoffBriefInput = {
   tasks: TaskRecord[];
   decisions: DecisionRecord[];
   runs: VerificationRunRecord[];
+  legacyArchive?: LegacyArchiveBundle;
   options?: HandoffExportOptions;
+};
+
+const LEGACY_VERDICT_LABEL: Record<LegacyVerdict, string> = {
+  fail: '历史失败 (FAIL)',
+  blocked: '历史阻断 (BLOCKED)',
+  unverified: '历史未验 (UNVERIFIED)',
+  pass: '历史通过 (PASS)',
 };
 
 const TASK_STATUS_LABEL: Record<TaskRecord['status'], string> = {
@@ -99,14 +110,23 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
 
   // Recent snapshot changes
   if (recentDiff && recentDiff.files.length > 0) {
+    const extraDiffBits: string[] = [];
+    if (recentDiff.excludedCount > 0) extraDiffBits.push(`移出范围 ${recentDiff.excludedCount}`);
+    if (recentDiff.unreadableCount > 0) extraDiffBits.push(`不可读 ${recentDiff.unreadableCount}`);
+    if (recentDiff.ambiguousCount > 0) extraDiffBits.push(`状态不明 ${recentDiff.ambiguousCount}`);
+    const extraSummary = extraDiffBits.length ? ` / ${extraDiffBits.join(' / ')}` : '';
     lines.push(`## 最近快照变更（${recentDiff.beforeLabel} → ${recentDiff.afterLabel}）`);
     lines.push('');
     lines.push(
-      `共变更 ${recentDiff.files.length} 份跟踪文件（新增 ${recentDiff.addedCount} / 修改 ${recentDiff.modifiedCount} / 删除 ${recentDiff.removedCount}）：`,
+      `共变更 ${recentDiff.files.length} 份跟踪文件（新增 ${recentDiff.addedCount} / 修改 ${recentDiff.modifiedCount} / 删除 ${recentDiff.removedCount}${extraSummary}）：`,
     );
     lines.push('');
     for (const f of recentDiff.files) {
-      lines.push(`- **${f.changeType.toUpperCase()}** \`${f.relativePath}\` (+${f.addedLines} / -${f.removedLines})`);
+      const noteBit =
+        f.changeType === 'excluded' || f.changeType === 'unreadable' || f.changeType === 'ambiguous'
+          ? ` — ${f.note ?? f.changeType}`
+          : ` (+${f.addedLines} / -${f.removedLines})`;
+      lines.push(`- **${f.changeType.toUpperCase()}** \`${f.relativePath}\`${noteBit}`);
     }
     lines.push('');
   }
@@ -184,6 +204,11 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
       if (d.constraints.trim()) {
         lines.push(`  - 约束：${d.constraints.replace(/\r?\n/g, ' ')}`);
       }
+      if (d.lastAcknowledgementReason?.trim()) {
+        lines.push(
+          `  - 最近确认理由${d.lastAcknowledgedAt ? `（${d.lastAcknowledgedAt}）` : ''}：${d.lastAcknowledgementReason.replace(/\r?\n/g, ' ')}`,
+        );
+      }
     }
     lines.push('');
   } else if (revisitDecisions.length === 0) {
@@ -191,9 +216,12 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
     lines.push('');
   }
 
-  // Verification runs & counterexamples
-  const unresolvedFails = runs.filter((r) => r.verdict === 'fail' && !r.resolvedByRunId);
-  const recentRuns = opts.includeResolvedRuns ? runs.slice(0, 12) : runs.filter((r) => !r.resolvedByRunId).slice(0, 12);
+  // Verification runs & counterexamples (strict single-rule resolution check)
+  const runsById = indexRunsById(runs);
+  const unresolvedFails = runs.filter((r) => isUnresolvedFailure(r, runsById));
+  const recentRuns = opts.includeResolvedRuns
+    ? runs.slice(0, 12)
+    : runs.filter((r) => resolveValidFollowUpPass(r, runsById) === null).slice(0, 12);
 
   lines.push('## 验证运行与失败反证');
   lines.push('');
@@ -217,7 +245,8 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
     lines.push('');
     for (const r of recentRuns) {
       const commitBit = r.commitOid ? ` · \`${r.commitOid.slice(0, 7)}\`` : '';
-      const resolvedBit = r.resolvedByRunId ? ` · 已有后续关联运行` : '';
+      const validFollowUp = resolveValidFollowUpPass(r, runsById);
+      const resolvedBit = validFollowUp ? ` · 已有后续通过验证（${validFollowUp.title}）` : '';
       lines.push(`- **[${VERDICT_LABEL[r.verdict]}]** ${r.title}${commitBit}${resolvedBit} (${r.createdAt})`);
       if (r.conclusion.trim()) lines.push(`  - 结论：${r.conclusion.trim().replace(/\r?\n/g, ' ')}`);
     }
@@ -225,6 +254,58 @@ export function buildProjectHandoffBrief(input: HandoffBriefInput): string {
   } else if (unresolvedFails.length === 0) {
     lines.push('- 暂未登记验证运行记录。');
     lines.push('');
+  }
+
+  // Read-only legacy archive (kept strictly separate from current unresolved failures)
+  const legacyCands = input.legacyArchive?.candidates ?? [];
+  const legacyRuns = input.legacyArchive?.runs ?? [];
+  if (legacyCands.length > 0 || legacyRuns.length > 0) {
+    const legacyFails = legacyRuns.filter((r) => r.originalVerdict === 'fail');
+    const legacyBlocked = legacyRuns.filter((r) => r.originalVerdict === 'blocked');
+    const legacyUnverified = legacyRuns.filter((r) => r.originalVerdict === 'unverified');
+    lines.push('## 历史归档证据（旧版迁移只读档案，与本轮未解反证分列）');
+    lines.push('');
+    lines.push(
+      `- 归档统计：历史候选 ${legacyCands.length} · 历史运行 ${legacyRuns.length}（历史失败 ${legacyFails.length} / 阻断 ${legacyBlocked.length} / 未验 ${legacyUnverified.length}）`,
+    );
+    lines.push('');
+    if (legacyCands.length > 0) {
+      lines.push('### 归档候选记录');
+      lines.push('');
+      for (const c of legacyCands) {
+        const revBit = c.revisionLabel ? ` · ${c.revisionLabel}` : '';
+        const roundBit = c.roundLabel ? ` · ${c.roundLabel}` : '';
+        lines.push(`- **${c.candidateLabel || c.candidateId}**${revBit}${roundBit} (\`${c.candidateId}\`, schema v${c.sourceSchemaVersion})`);
+      }
+      lines.push('');
+    }
+    if (legacyRuns.length > 0) {
+      lines.push('### 归档历史运行记录');
+      lines.push('');
+      for (const r of legacyRuns) {
+        const candBit = r.candidateLabel
+          ? ` · 候选 ${r.candidateLabel}${r.revisionLabel ? ` (${r.revisionLabel})` : ''}`
+          : r.candidateId
+            ? ` · 候选 \`${r.candidateId}\``
+            : '';
+        const batchBit = r.batchId ? ` · 批次 \`${r.batchId}\`` : '';
+        const srcBit = r.sourceNs ? ` · 来源 \`${r.sourceNs}\`` : '';
+        const conflictBit = r.conflictFlag ? ` · ⚠ 冲突${r.conflictDetail ? `：${r.conflictDetail}` : ''}` : '';
+        lines.push(
+          `- **[${LEGACY_VERDICT_LABEL[r.originalVerdict]}]** \`${r.runId ?? r.archiveId}\`${candBit}${srcBit}${batchBit}${conflictBit} (${r.originalCreatedAt})`,
+        );
+        if (r.contentSha256) {
+          lines.push(`  - 摘要：\`${r.contentSha256}\``);
+        }
+        if (r.loadedArtifacts.length > 0) {
+          lines.push(`  - 加载产物：${r.loadedArtifacts.map((a) => `\`${a}\``).join(', ')}`);
+        }
+        if (r.scopeNote.trim()) {
+          lines.push(`  - 说明：${r.scopeNote.trim().replace(/\r?\n/g, ' ')}`);
+        }
+      }
+      lines.push('');
+    }
   }
 
   // Linked worktrees (when multiple worktrees exist)
